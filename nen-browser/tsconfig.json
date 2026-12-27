@@ -1,8 +1,0 @@
-{
-  "extends": "../app/tsconfig.json",
-  "include": ["*.ts"],
-  "compilerOptions": {
-    "allowJs": true,
-    "typeRoots": ["../app/node_modules/@types"]
-  }
-}
