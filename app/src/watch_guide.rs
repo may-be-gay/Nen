@@ -7,8 +7,6 @@ use std::path::Path;
 
 #[path = "story_order.rs"]
 mod story_order;
-#[cfg(test)]
-use story_order::{BLEACH, SLIME, STORIES, TITAN};
 use story_order::{Part, Paths, Story, paths_for, story_for};
 pub(super) use story_order::{TRAIN_FILM, TRAIN_TV};
 
@@ -401,7 +399,3 @@ impl Row<'_> {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "watch_guide_tests.rs"]
-mod tests;

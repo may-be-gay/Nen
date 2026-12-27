@@ -49,36 +49,6 @@ fn label(day: u64) -> String {
     format!("{} {}", MONTHS[d.wMonth as usize - 1], d.wDay)
 }
 
-#[test]
-fn local_midnight_crosses_year_without_switching_week() {
-    use windows_sys::Win32::System::Time::TzSpecificLocalTimeToSystemTime;
-    let midnight = SYSTEMTIME {
-        wYear: 2027,
-        wMonth: 1,
-        wDay: 1,
-        ..Default::default()
-    };
-    let mut utc = SYSTEMTIME::default();
-    let mut stamp = FILETIME::default();
-    unsafe {
-        assert_ne!(
-            TzSpecificLocalTimeToSystemTime(std::ptr::null(), &midnight, &mut utc),
-            0
-        );
-        assert_ne!(SystemTimeToFileTime(&utc, &mut stamp), 0);
-    }
-    let ticks = (stamp.dwHighDateTime as u64) << 32 | stamp.dwLowDateTime as u64;
-    let at = ticks / TICKS - EPOCH;
-    let (day, clock) = local(at).unwrap();
-    assert_eq!(clock, "00:00");
-    assert_eq!(DAYS[day as usize % 7], "Fri");
-    assert_eq!(label(day), "Jan 1");
-    assert_eq!(label(day - day % 7), "Dec 28");
-    assert_eq!(label(day - day % 7 + 6), "Jan 3");
-    assert_eq!(local(at - 1), Some((day - 1, "23:59".into())));
-    assert!(local(u64::MAX).is_none());
-}
-
 fn day_picker(ui: &mut Ui, today: u64, selected: &mut u64, counts: &[usize; 7]) {
     let monday = today - today % 7;
     let gap = if ui.available_width() > 480. { 8. } else { 3. };

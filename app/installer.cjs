@@ -68,7 +68,7 @@ async function pack() {
   // Older builds left these generated copies in the staging directory.
   for (const file of ["README.md", "WATCH-ORDER.md", "WATCH-TOGETHER.md", "EDITED-EPISODES.md", "PACKAGING.md", "rqbit-LICENSE.txt"])
     fs.rmSync(path.join(payload, file), { force: true });
-  // Only include release files. Do not package test profiles or caches.
+  // Only include release files.
   const inputs = {
     "Nen.exe": path.join(target, "release", "nen-desktop.exe"),
     "mpv.exe": process.argv[2],
@@ -132,8 +132,20 @@ async function pack() {
   });
   fs.mkdirSync(output, { recursive: true });
   const setup = path.join(output, setupName);
-  fs.renameSync(path.join(projectDir, "nsis", setupName), setup);
-  assert.ok(fs.statSync(setup).size > 0);
+  const staged = path.join(projectDir, "nsis", setupName);
+  // The updater reads only the first 128 KiB to identify a new build.
+  const header = Buffer.alloc(128 * 1024);
+  const fd = fs.openSync(staged, "r");
+  try {
+    assert.equal(fs.readSync(fd, header), header.length, "Incomplete Windows installer");
+  } finally {
+    fs.closeSync(fd);
+  }
+  assert.equal(header.readUInt16LE(), 0x5a4d, "Invalid Windows installer");
+  const text = header.toString("utf16le");
+  assert.ok(text.includes(stamp + "\0"), "Missing installer build stamp");
+  assert.equal(text.indexOf("Nen Rust "), text.lastIndexOf("Nen Rust "), "Ambiguous installer build stamp");
+  fs.renameSync(staged, setup);
   // The installed Electron app requires this exact name *inside* its update
   // archive. The one public installer always has the stable name above.
   const legacy = { ...manifest, installer: `Nen-Setup-${version}.exe` };

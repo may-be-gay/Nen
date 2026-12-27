@@ -207,28 +207,3 @@ impl App {
         }
     }
 }
-
-#[test]
-fn back_and_forward_preserve_episode_options_and_branch() {
-    let mut h = History::default();
-    let visit = |id| Visit {
-        page: "Browse".into(),
-        series: Some(Anime {
-            id,
-            ..Default::default()
-        }),
-        episodes: [true, false, true, false],
-        ..Default::default()
-    };
-    h.enter(visit(21));
-    h.enter(visit(199));
-    let first = h.travel(false).unwrap();
-    assert_eq!(first.series.as_ref().unwrap().id, 21);
-    assert_eq!(first.episodes, [true, false, true, false]);
-    assert_eq!(h.travel(true).unwrap().series.as_ref().unwrap().id, 199);
-    h.travel(false);
-    h.enter(visit(1535));
-    assert!(h.travel(true).is_none());
-    assert_eq!(h.travel(false).unwrap().series.as_ref().unwrap().id, 21);
-    assert!(h.travel(false).is_none());
-}

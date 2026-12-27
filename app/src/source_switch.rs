@@ -19,10 +19,6 @@ pub(super) struct SourceSwitch {
 impl App {
     pub(super) fn switching_hash(&self) -> Option<&str> {
         let previous = self.source_switch.as_ref()?;
-        #[cfg(all(debug_assertions, feature = "player-fixture"))]
-        if self.fixture_active() {
-            return Some(self.fixture_hash(previous.file));
-        }
         previous.torrent.as_ref().map(|t| t.hash.as_str())
     }
 
@@ -190,14 +186,8 @@ impl App {
                     );
                 }
             });
-        #[cfg(all(debug_assertions, feature = "player-fixture"))]
-        let capture = previous.backdrop.is_some() && !starting;
         if let Some(dialog) = self.dialog {
             self.show_dialog(ctx, dialog);
-            #[cfg(all(debug_assertions, feature = "player-fixture"))]
-            if capture && self.fixture_active() {
-                self.capture_picker(ctx);
-            }
         } else if !starting || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.return_to_source();
         }

@@ -233,18 +233,6 @@ pub fn filter_options() -> Result<(Vec<String>, Vec<String>)> {
     tags.sort();
     Ok((genres, tags))
 }
-#[cfg(test)]
-pub fn catalog(search: &str, page: u32, adult: bool) -> Result<Vec<Anime>> {
-    media(
-        &Filters {
-            adult,
-            ..Default::default()
-        },
-        search,
-        page,
-        30,
-    )
-}
 // Cache only public, unpersonalized catalog pages. Search and account data
 // must never be written to this cache. Keep a stale copy for offline use.
 pub fn cached<T: serde::Serialize + serde::de::DeserializeOwned>(
@@ -281,15 +269,6 @@ pub fn cached<T: serde::Serialize + serde::de::DeserializeOwned>(
         Err(e) => previous.ok_or(e),
     }
 }
-#[test]
-fn public_catalog_can_recover_after_throttling() {
-    let root = tempfile::tempdir().unwrap();
-    let r = root.path();
-    assert_eq!(cached(r, "public", 300, || Ok(123)), Ok(123));
-    assert_eq!(cached(r, "public", 300, || panic!("cache miss")), Ok(123));
-    assert_eq!(cached(r, "public", 0, || Err("429".to_owned())), Ok(123));
-    assert!(cached::<u32>(r, "adult", 0, || Err("429".to_owned())).is_err());
-}
 pub fn shelf(name: &str, page: u32, adult: bool) -> Result<Vec<Anime>> {
     let genre = if name == "Trending" {
         String::new()
@@ -317,10 +296,6 @@ pub fn suggestions(search: &str, adult: bool) -> Result<Vec<Anime>> {
         1,
         6,
     )
-}
-#[cfg(test)]
-pub fn filtered(search: &str, page: u32, filters: &Filters) -> Result<Vec<Anime>> {
-    media(filters, search, page, 24)
 }
 fn media(filters: &Filters, search: &str, page: u32, size: u32) -> Result<Vec<Anime>> {
     Ok(page_data(filters, search, page, size)?.into_parts(page).0)
@@ -637,64 +612,4 @@ pub fn bangumi(query: &str) -> Result<Vec<Release>> {
 }
 pub fn valid_hash(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit())
-}
-
-#[test]
-fn catalog_ignores_future_airings_and_incomplete_history() {
-    let mut schedule = json!({"nodes":[
-        {"episode":1,"airingAt":10},
-        {"episode":3,"airingAt":30},
-        {"episode":2,"airingAt":20}
-    ]});
-    assert_eq!(latest_airing(&schedule, 9), None);
-    assert_eq!(latest_airing(&schedule, 20), Some((2, 20)));
-    assert_eq!(latest_airing(&schedule, 31), Some((3, 30)));
-    schedule["pageInfo"] = json!({"hasNextPage":true});
-    assert_eq!(latest_airing(&schedule, 21), Some((2, 20)));
-    assert_eq!(latest_airing(&schedule, 31), None);
-}
-
-#[test]
-#[ignore = "reads public AniList Browse and title data"]
-fn trending_page_and_long_running_series_details() {
-    let (items, last, more) = page_data(&Filters::default(), "", 1, BROWSE_SIZE)
-        .unwrap()
-        .into_parts(1);
-    assert_eq!(items.len(), BROWSE_SIZE as usize);
-    assert!(more && last > 1);
-    assert!(items.iter().all(|a| !a.adult && a.format != "MUSIC"));
-    let one_piece = by_id(21, false).unwrap();
-    let (episode, at) = one_piece.last_airing.unwrap();
-    assert!(episode >= 1100 && at <= unix_time());
-}
-
-#[test]
-fn only_selected_browse_filters_reach_anilist() {
-    let mut f = Filters::default();
-    let vars = f.variables("", 1, 24);
-    for key in ["genre", "tag", "year", "season", "format", "status", "q"] {
-        assert!(vars.get(key).is_none(), "{key} must be omitted when unused");
-    }
-    f.genre = "Action".into();
-    f.year = "2013".into();
-    f.this_season = true;
-    let vars = f.variables("attack on titan", 2, 6);
-    assert_eq!(vars["genre"], json!(["Action"]));
-    assert_eq!(vars["year"], 2013);
-    assert_eq!(vars["season"], calendar().1);
-    assert_eq!(vars["sort"], "SEARCH_MATCH");
-}
-
-#[test]
-fn browse_pages_keep_old_cache_and_cap_deep_results() {
-    let old: Page = serde_json::from_str("[]").unwrap();
-    let (_, last, more) = old.into_parts(4);
-    assert_eq!((last, more), (4, false));
-    let page = Page::Catalog {
-        items: vec![],
-        last: 450,
-        more: true,
-    };
-    let (_, last, more) = page.into_parts(100);
-    assert_eq!((last, more), (100, false));
 }

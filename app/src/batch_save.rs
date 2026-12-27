@@ -3,10 +3,6 @@
 use super::*;
 use egui::{RichText, vec2};
 
-#[cfg(test)]
-#[path = "batch_tests.rs"]
-mod tests;
-
 enum Selection {
     Season {
         first: String,

@@ -22,19 +22,6 @@ pub(super) struct Settings {
 }
 
 impl Settings {
-    #[cfg(test)]
-    pub(super) fn example_device(&mut self) {
-        let mut nic = adapter::test_adapter();
-        nic.name = "Example VPN".into();
-        nic.addresses = vec![
-            "192.0.2.7".parse().unwrap(),
-            "2001:db8::10".parse().unwrap(),
-        ];
-        self.devices = vec![nic];
-        self.due = Some(Instant::now() + Duration::from_secs(60));
-        self.scan = None;
-    }
-
     pub(super) fn open(&mut self, current: Option<Binding>) {
         if self.change.is_none() {
             self.draft = current;

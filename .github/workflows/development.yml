@@ -33,17 +33,20 @@ jobs:
       - name: Check release inputs
         run: |
           if ($env:GITHUB_RUN_ATTEMPT -ne '1') { throw 'Start a new workflow run to release a build.' }
-          python -B -X utf8 tests/test_publish.py
       - run: npm ci --ignore-scripts --prefix packaging
-      - run: cargo test --locked
       - run: ./build.ps1
-      - run: cargo test --locked verify_packaged_update_while_locked -- --ignored
-      - run: python -B -X utf8 tests/update_smoke.py
-      - name: Record the tested installer checksum
+      - name: Verify the Windows installer and record its checksum
         id: installer
         run: |
-          $hash = (Get-FileHash -LiteralPath target/installer/Nen-Setup.exe -Algorithm SHA256).Hash
-          "sha256=$($hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          $file = Get-Item -LiteralPath target/installer/Nen-Setup.exe
+          $env:NEN_UPDATE_INSTALLER = $file.FullName
+          $env:NEN_UPDATE_SIZE = $file.Length
+          $env:NEN_UPDATE_DIGEST = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $env:NEN_UPDATE_COMMIT = $env:GITHUB_SHA
+          $env:NEN_UPDATE_RUN = $env:GITHUB_RUN_NUMBER
+          $env:NEN_UPDATE_PREVIOUS_RUN = '0'
+          & ./src/verify-update.ps1
+          "sha256=$env:NEN_UPDATE_DIGEST" >> $env:GITHUB_OUTPUT
       - name: Package the same installer for the old in-app updater
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

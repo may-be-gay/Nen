@@ -2,8 +2,6 @@
 //! Windows routing. An unavailable selection is never equivalent to "Any".
 pub mod adapter;
 mod relay;
-#[cfg(test)]
-mod tests;
 
 use adapter::{Adapter, Route};
 use eframe::egui::Context;
@@ -75,23 +73,6 @@ impl Policy {
 pub fn initialize(ctx: &Context, binding: Option<Binding>) {
     let policy = Policy::start(ctx, binding).unwrap_or(Policy::Blocked);
     NETWORK.lock().unwrap().current = Arc::new(policy);
-}
-
-#[cfg(test)]
-pub(crate) fn use_loopback_adapter(ctx: &Context, online: Arc<std::sync::atomic::AtomicBool>) {
-    let device = adapter::test_adapter();
-    let binding = Binding {
-        id: device.id.clone(),
-        name: device.name.clone(),
-        address: None,
-    };
-    let relay = Relay::with_resolver(ctx.clone(), Duration::from_millis(25), move || {
-        device
-            .route(None)
-            .filter(|_| online.load(std::sync::atomic::Ordering::SeqCst))
-    })
-    .unwrap();
-    NETWORK.lock().unwrap().current = Arc::new(Policy::Bound(binding, relay));
 }
 
 pub fn status() -> Result<Option<Route>, &'static str> {

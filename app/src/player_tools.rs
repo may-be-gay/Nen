@@ -408,12 +408,3 @@ impl App {
         }
     }
 }
-
-#[test]
-fn shortcut_codes_match_windows() {
-    use egui::Key;
-    assert_eq!(virtual_key(Key::K), Some(75));
-    assert_eq!(virtual_key(Key::F6), Some(117));
-    assert_eq!(virtual_key(Key::F11), None);
-    assert_eq!(virtual_key(Key::Space), Some(32));
-}

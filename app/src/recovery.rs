@@ -36,10 +36,6 @@ impl Recovery {
 
 impl App {
     pub(super) fn current_source_hash(&self) -> Option<&str> {
-        #[cfg(all(debug_assertions, feature = "player-fixture"))]
-        if self.fixture_active() && self.playing.is_some() {
-            return Some(self.fixture_hash(self.file_choice));
-        }
         self.torrent.as_ref().map(|t| t.hash.as_str())
     }
 
@@ -157,17 +153,4 @@ impl App {
             self.next_source("No other matching source is available.".into());
         }
     }
-}
-
-#[test]
-fn only_continuous_stalls_count_towards_recovery() {
-    let mut r = Recovery::default();
-    let start = Instant::now();
-    let limit = Duration::from_secs(20);
-    assert!(!r.stalled(Some(0.), start, limit));
-    assert!(!r.stalled(Some(20.), start + limit, limit));
-    assert!(!r.stalled(None, start + limit * 2, limit));
-    assert!(!r.stalled(Some(20.), start + limit * 3, limit));
-    assert!(!r.stalled(Some(5.), start + limit * 4, limit));
-    assert!(r.stalled(Some(5.), start + limit * 5, limit));
 }

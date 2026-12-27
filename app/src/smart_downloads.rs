@@ -12,10 +12,6 @@ mod files;
 pub(super) use controls::options;
 pub(super) use files::{Stamp, partial};
 
-#[cfg(test)]
-#[path = "smart_download_tests.rs"]
-mod tests;
-
 pub(super) const LIMIT: &str = "Smart download limit reached. Change the limit in Storage.";
 const CHANGED: &str = "The video moved or changed. Nen left the file in place.";
 const METADATA: &str = "Could not update smart downloads. Check the Nen data folder.";

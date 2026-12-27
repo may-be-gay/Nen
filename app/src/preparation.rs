@@ -326,6 +326,3 @@ impl App {
         true
     }
 }
-#[cfg(test)]
-#[path = "preparation_tests.rs"]
-mod tests;

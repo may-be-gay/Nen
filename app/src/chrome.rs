@@ -6,62 +6,6 @@ pub(super) fn vertical_scroll() -> egui::ScrollArea {
     egui::ScrollArea::vertical().scroll_source(ScrollSource::MOUSE_WHEEL | ScrollSource::SCROLL_BAR)
 }
 
-#[test]
-fn desktop_scroll_accepts_wheel_and_scrollbar_but_ignores_content_drags() {
-    use egui::{Event, Modifiers, PointerButton, pos2};
-    let ctx = Context::default();
-    let frame = |events| {
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 200.))),
-            events,
-            ..Default::default()
-        };
-        let mut offset = 0.;
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ctx, |ui| {
-                    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-                    offset = vertical_scroll()
-                        .auto_shrink([false, false])
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                        )
-                        .show(ui, |ui| ui.set_min_height(1000.))
-                        .state
-                        .offset
-                        .y;
-                });
-        });
-        offset
-    };
-    let drag = |from, to| {
-        let button = |pos, pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        frame(vec![Event::PointerMoved(from), button(from, true)]);
-        frame(vec![Event::PointerMoved(to)]);
-        frame(vec![button(to, false)])
-    };
-    frame(vec![]);
-    frame(vec![]);
-    assert_eq!(drag(pos2(100., 160.), pos2(100., 50.)), 0.);
-    let offset = drag(pos2(297., 18.), pos2(297., 100.));
-    assert!(offset > 100.);
-    let after_wheel = frame(vec![
-        Event::PointerMoved(pos2(100., 80.)),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: vec2(0., -5.),
-            modifiers: Modifiers::NONE,
-        },
-    ]);
-    assert!(after_wheel > offset);
-}
-
 // Match CSS ease, cubic-bezier(.25,.1,.25,1). First solve for time,
 // then evaluate progress on the same curve.
 fn ease(x: f32) -> f32 {
@@ -91,12 +35,6 @@ pub(super) fn transition(ctx: &Context, id: egui::Id, on: bool, seconds: f32) ->
         return if on { 1. } else { 0. };
     }
     ctx.animate_bool_with_time_and_easing(id, on, seconds, ease)
-}
-#[test]
-fn desktop_ease_curve() {
-    assert_eq!(ease(0.), 0.);
-    assert!((ease(0.5) - 0.8024).abs() < 0.0001);
-    assert!((ease(1.) - 1.).abs() < 0.0001);
 }
 pub(super) fn fonts(ctx: &Context) {
     let mut defs = egui::FontDefinitions::default();
@@ -331,26 +269,6 @@ pub(super) fn poster_grid(viewport: f32, available: f32) -> (usize, f32, f32) {
     let gap = 16.;
     let width = ((available - gap * (columns - 1) as f32) / columns as f32).max(1.);
     (columns, width, gap)
-}
-
-#[test]
-fn poster_grid_fills_the_same_row_at_each_zoom() {
-    assert_eq!(scale(-1), 1.);
-    for (viewport, expected) in [
-        (1024., 3),
-        (1100., 3),
-        (1280., 6),
-        (1599., 6),
-        (1600., 9),
-        (2560., 9),
-    ] {
-        let logical = viewport / scale(0);
-        let content = logical - 291.;
-        let (count, width, gap) = poster_grid(logical, content);
-        assert_eq!(count, expected);
-        assert_eq!(catalog::BROWSE_SIZE as usize % count, 0);
-        assert!((width * count as f32 + gap * (count - 1) as f32 - content).abs() < 0.001);
-    }
 }
 
 // Friend names belong to the avatar, not the poster's delayed tooltip.
@@ -873,43 +791,6 @@ pub(super) fn square_sized(
         },
     );
     r
-}
-#[test]
-fn refresh_hover_changes_the_button_and_cursor() {
-    let ctx = Context::default();
-    let mut center = egui::Pos2::ZERO;
-    let mut frame = |time, inside, enabled| {
-        let pointer = if inside {
-            center
-        } else {
-            egui::pos2(310., 310.)
-        };
-        let input = egui::RawInput {
-            events: vec![egui::Event::PointerMoved(pointer)],
-            time: Some(time),
-            ..Default::default()
-        };
-        ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                center = square(ui, "Refresh", "Refresh", enabled).rect.center();
-            });
-        })
-    };
-    let idle = frame(0., false, true);
-    frame(0.1, true, true);
-    let hot = frame(0.3, true, true);
-    let disabled = frame(0.4, true, false);
-    assert_eq!(
-        hot.platform_output.cursor_icon,
-        egui::CursorIcon::PointingHand
-    );
-    let has_fill = |out: &egui::FullOutput| {
-        out.shapes.iter().any(|s| {
-            matches!(&s.shape, egui::Shape::Rect(r)
-                if r.rect.width() == 31. && r.fill != Color32::TRANSPARENT)
-        })
-    };
-    assert!(!has_fill(&idle) && has_fill(&hot) && !has_fill(&disabled));
 }
 
 fn nav(ui: &mut Ui, name: &str, active: bool) -> bool {

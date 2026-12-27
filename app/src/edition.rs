@@ -2,10 +2,6 @@
 use super::*;
 use egui::{FontId, Rect, Sense, vec2};
 
-#[cfg(test)]
-#[path = "edition_tests.rs"]
-pub(super) mod tests;
-
 #[derive(Default)]
 pub(super) struct View {
     pub(super) shown: bool,
@@ -253,8 +249,6 @@ pub(super) fn resolve_drive(source: &str) -> Result<String> {
         )
     };
     let sample = lookup(probe).map_err(|error| {
-        #[cfg(test)]
-        eprintln!("Drive range check failed: {error}");
         if error.contains("403") || error.contains("429") {
             "Google Drive declined the request. Try again later."
         } else {

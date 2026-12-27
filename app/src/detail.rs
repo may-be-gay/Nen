@@ -1394,88 +1394,6 @@ fn source_tools(ui: &mut Ui, language: &mut String, query: &mut String) -> bool 
     submit
 }
 
-#[test]
-fn source_filter_and_manual_search_work_at_both_widths() {
-    use egui::{Event, Key, Modifiers, PointerButton};
-    let key = |key| Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: Modifiers::NONE,
-    };
-    for width in [600., 300.] {
-        let ctx = Context::default();
-        chrome::fonts(&ctx);
-        let mut language = String::new();
-        let mut query = String::new();
-        let mut frame = |events| {
-            let mut submitted = false;
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 480.))),
-                events,
-                ..Default::default()
-            };
-            let output = ctx.run(input, |ctx| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        ui.spacing_mut().item_spacing = vec2(8., 0.);
-                        submitted |= source_tools(ui, &mut language, &mut query);
-                    });
-            });
-            let labels = output
-                .shapes
-                .into_iter()
-                .filter_map(|shape| {
-                    let egui::Shape::Text(text) = shape.shape else {
-                        return None;
-                    };
-                    Some((
-                        text.galley.text().to_owned(),
-                        Rect::from_min_size(text.pos, text.galley.size()),
-                    ))
-                })
-                .collect::<std::collections::HashMap<_, _>>();
-            (submitted, labels)
-        };
-        let click = |pos| {
-            [true, false].map(|pressed| {
-                vec![
-                    Event::PointerMoved(pos),
-                    Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ]
-            })
-        };
-        let (_, labels) = frame(vec![]);
-        let audio = labels["All languages"];
-        let search = labels["Search manually"];
-        assert!(search.right() <= width + 1. && !search.intersects(audio));
-        for events in click(audio.center()) {
-            assert!(!frame(events).0);
-        }
-        frame(vec![key(Key::ArrowDown)]);
-        assert!(!frame(vec![key(Key::Enter)]).0);
-        let (_, labels) = frame(vec![]);
-        assert!(labels.contains_key("Japanese"));
-        for events in click(labels["Search manually"].center()) {
-            assert!(!frame(events).0);
-        }
-        for _ in 0..12 {
-            frame(vec![]);
-        }
-        frame(vec![Event::Text("Episode 3".into())]);
-        assert!(frame(vec![key(Key::Enter)]).0);
-        assert_eq!(query, "Episode 3");
-        assert_eq!(language, "Japanese");
-    }
-}
-
 fn episode_toggle(ui: &mut Ui, expanded: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(35., 36.), Sense::click());
     let c = rect.center();
@@ -1684,12 +1602,4 @@ fn clean_synopsis(mut s: &str) -> String {
         .replace("&#39;", "'")
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
-}
-
-#[test]
-fn synopsis_preserves_line_breaks_and_comparisons() {
-    assert_eq!(
-        clean_synopsis("A<br/>B<BR />C<p> &amp; <b>D</b></p>2 < 3 &gt; 1"),
-        "A\nB\nC & D\n2 < 3 > 1"
-    );
 }

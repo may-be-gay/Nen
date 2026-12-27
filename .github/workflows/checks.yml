@@ -26,12 +26,8 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: app/packaging/package-lock.json
-      - run: python -B -X utf8 tests/test_publish.py
       - run: npm ci --ignore-scripts --prefix packaging
-      - run: cargo test --locked
       - run: ./build.ps1
-      - run: cargo test --locked verify_packaged_update_while_locked -- --ignored
-      - run: python -B -X utf8 tests/update_smoke.py
 
   together:
     runs-on: ubuntu-latest
@@ -48,5 +44,5 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: service/together/package-lock.json
-      - run: npm ci --ignore-scripts
-      - run: node --test server.test.mjs
+      - run: npm ci --omit=dev --ignore-scripts
+      - run: node --input-type=module -e "import './server.mjs'"

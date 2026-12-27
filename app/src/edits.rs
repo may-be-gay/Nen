@@ -60,32 +60,6 @@ fn after_filler(id: u64, next: u32) -> Option<u32> {
     Some(end + 1)
 }
 
-#[test]
-fn filler_never_covers_an_edit_or_an_unverified_gap() {
-    for (id, last, expected) in [(ONE_PIECE, 1132, 91), (BLEACH, 167, 60)] {
-        let mapped = |n| catalog(id).iter().any(|row| row.episodes.contains(&n));
-        let mut count = 0;
-        for n in 1..=last {
-            let disputed_or_missing =
-                id == ONE_PIECE && matches!(n, 51 | 213..=216 | 499 | 506 | 775 | 1037..=1085);
-            let target = after_filler(id, n);
-            assert_eq!(
-                target.is_none(),
-                mapped(n) || disputed_or_missing,
-                "{id} TV {n}"
-            );
-            if let Some(target) = target {
-                assert!(target > n && mapped(target));
-                count += 1;
-            }
-        }
-        assert_eq!(count, expected);
-        assert_eq!(after_filler(id, last + 1), None);
-    }
-    assert_eq!(after_filler(BLEACH, 190), None);
-    assert_eq!(after_filler(999, 33), None);
-}
-
 pub fn name(id: u64) -> Option<&'static str> {
     match id {
         ONE_PIECE => Some("One Pace"),

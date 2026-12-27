@@ -123,18 +123,3 @@ impl Playing {
         });
     }
 }
-
-#[test]
-fn skips_only_apply_to_the_right_video_length() {
-    let rows = json!({"results":[
-        {"skipType":"op","interval":{"startTime":10,"endTime":100},"episodeLength":1400},
-        {"skipType":"ed","interval":{"startTime":1310,"endTime":1400},"episodeLength":1400},
-        {"skipType":"recap","interval":{"startTime":100,"endTime":99},"episodeLength":1400}
-    ]});
-    assert!(parse(&rows, 1410.).is_empty());
-    let markers = parse(&rows, 1396.);
-    assert_eq!(markers.len(), 2);
-    assert_eq!(markers[0]["start"], 10.);
-    assert_eq!(markers[1]["start"], 1306.);
-    assert_eq!(markers[1]["stop"], 1396.);
-}

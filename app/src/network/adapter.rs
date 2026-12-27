@@ -34,29 +34,6 @@ pub struct Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Route(pub [Option<Source>; 2]);
 
-#[cfg(test)]
-pub(crate) fn test_adapter() -> Adapter {
-    let mut index = 0;
-    let mut luid = NET_LUID_LH::default();
-    // SAFETY: these calls only fill the supplied interface index and LUID.
-    let value = unsafe {
-        assert_eq!(
-            GetBestInterface(u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()), &mut index),
-            0
-        );
-        assert_eq!(ConvertInterfaceIndexToLuid(index, &mut luid), 0);
-        luid.Value
-    };
-    Adapter {
-        id: "test-loopback".into(),
-        name: "Test adapter".into(),
-        addresses: vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()],
-        up: true,
-        indices: [index; 2],
-        luid: value,
-    }
-}
-
 pub fn unavailable() -> io::Error {
     io::Error::new(
         io::ErrorKind::AddrNotAvailable,

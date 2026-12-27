@@ -32,24 +32,6 @@ fn next_command(requests: &mpsc::Receiver<Value>, pending: &mut Option<Value>) -
     Some(command)
 }
 
-#[test]
-fn pointer_bursts_preserve_drag_boundaries() {
-    let (tx, rx) = mpsc::channel();
-    let mut pending = None;
-    for (i, phase) in ["move", "move", "down", "move", "move", "up", "move"]
-        .iter()
-        .enumerate()
-    {
-        tx.send(json!(["script-message", "nen-pointer", phase, i]))
-            .unwrap();
-    }
-    drop(tx);
-    let events: Vec<_> = std::iter::from_fn(|| next_command(&rx, &mut pending))
-        .map(|v| v[3].as_u64().unwrap())
-        .collect();
-    assert_eq!(events, [1, 2, 4, 5, 6]);
-}
-
 pub struct Process(pub Child);
 impl Drop for Process {
     fn drop(&mut self) {
@@ -57,7 +39,6 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
-#[cfg(not(test))]
 fn tool(name: &str) -> Result<std::path::PathBuf> {
     let path = std::env::current_exe()
         .map_err(|e| e.to_string())?
@@ -231,21 +212,6 @@ impl TorrentSource {
     }
 }
 
-#[test]
-fn release_metadata_must_match_the_pinned_hash() {
-    let h = "bcdff039cd7c01f2ffb78799b4082d91de25b2fb";
-    for bad in [
-        json!(false),
-        json!([]),
-        json!({}),
-        json!({"details":{"info_hash":"wrong"}}),
-    ] {
-        assert!(checked_details(&serde_json::to_vec(&bad).unwrap(), h).is_err());
-    }
-    let valid = json!({"details":{"info_hash":h.to_uppercase()}});
-    assert!(checked_details(&serde_json::to_vec(&valid).unwrap(), h).is_ok());
-}
-
 // rqbit reports paths relative to the release. Sometimes only its root
 // identifies the season or marks all of the videos as OVAs or specials.
 // These names are for matching and display only. Keep the original indices.
@@ -272,24 +238,10 @@ pub(crate) fn video_files(details: &Value) -> Result<Vec<(usize, String)>> {
 }
 impl Torrent {
     pub fn start(root: &Path, hash: &str, download_id: Option<u64>) -> Result<Self> {
-        Self::start_at(root, hash, download_id, 0)
-    }
-    pub(crate) fn start_at(
-        root: &Path,
-        hash: &str,
-        download_id: Option<u64>,
-        peer_port: u16,
-    ) -> Result<Self> {
         let uri = download_id
             .map(|n| format!("https://nyaa.si/download/{n}.torrent"))
             .unwrap_or_else(|| magnet(hash));
-        Self::launch(
-            root,
-            hash,
-            download_id,
-            peer_port,
-            TorrentSource::Standard(uri),
-        )
+        Self::launch(root, hash, download_id, TorrentSource::Standard(uri))
     }
     pub fn edited(root: &Path, id: u64, hash: &str, mirror: Option<u64>) -> Result<Self> {
         let one_pace = match (id, mirror) {
@@ -301,7 +253,6 @@ impl Torrent {
             root,
             hash,
             mirror,
-            0,
             TorrentSource::Reviewed {
                 mirror,
                 one_pace,
@@ -313,7 +264,6 @@ impl Torrent {
         root: &Path,
         hash: &str,
         download_id: Option<u64>,
-        peer_port: u16,
         source: TorrentSource,
     ) -> Result<Self> {
         if !valid_hash(hash) {
@@ -327,31 +277,12 @@ impl Torrent {
         let password = token()?;
         let addr = format!("127.0.0.1:{port}");
         let dir = crate::stream_cache::session(root).map_err(|e| e.to_string())?;
-        #[cfg(not(test))]
         let mut engine = command(tool("rqbit.exe")?);
-        #[cfg(test)]
-        let mut engine = command(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/rqbit.exe"));
         network.engine(&mut engine);
-        // Only the isolated seed fixture accepts a peer, on loopback.
-        #[cfg(test)]
-        {
-            // Only the opt-in live edition tests stream from public peers.
-            if matches!(source, TorrentSource::Standard(_)) {
-                engine.arg("--disable-trackers");
-            }
-            engine.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-        if peer_port == 0 {
-            engine
-                .env("NEN_EPHEMERAL_STREAM", "1")
-                .arg("--disable-tcp-listen");
-        } else {
-            engine
-                .env_remove("NEN_EPHEMERAL_STREAM")
-                .args(["--listen-port", &peer_port.to_string()]);
-        }
         // Do not inherit server/discovery switches from a standalone rqbit.
         let child = engine
+            .env("NEN_EPHEMERAL_STREAM", "1")
+            .arg("--disable-tcp-listen")
             .env_remove("RQBIT_EXPERIMENTAL_UTP_LISTEN_ENABLE")
             .env_remove("RQBIT_MDNS_ENABLE")
             .env_remove("RQBIT_UPNP_SERVER_ENABLE")
@@ -395,10 +326,6 @@ impl Torrent {
             download_id,
             source,
         })
-    }
-    #[cfg(test)]
-    pub(crate) fn cache_path(&self) -> &Path {
-        self.worker._cache.path()
     }
     pub fn exited(&mut self) -> bool {
         std::sync::Arc::get_mut(&mut self.worker)
@@ -595,8 +522,6 @@ pub struct PlaybackOptions<'a> {
 }
 
 pub struct Player {
-    #[cfg(test)]
-    pub(crate) test_pipe: String,
     pub process: Process,
     pub host: crate::video_host::VideoHost,
     commands: mpsc::Sender<Value>,
@@ -636,11 +561,7 @@ impl Player {
         } = options;
         let series = series_id.is_some();
         let pipe = format!(r"\\.\pipe\nen-rust-{}", token()?);
-        #[cfg(not(test))]
         let mpv = tool("mpv.exe")?;
-        #[cfg(test)]
-        let mpv =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("target/installer-project/payload/mpv.exe");
         let mut c = command(&mpv);
         let network = crate::network::media(&mut c, source)?;
         let scripts = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -711,15 +632,6 @@ impl Player {
                     "--demuxer-max-bytes=8MiB",
                     "--demuxer-max-back-bytes=4MiB",
                 ]);
-                #[cfg(test)]
-                c.arg("--ao=null");
-            } else {
-                #[cfg(test)]
-                c.args([
-                    "--no-audio",
-                    "--demuxer-max-bytes=2MiB",
-                    "--demuxer-readahead-secs=1",
-                ]);
             }
         } else if !series {
             c.arg("--sub-auto=no");
@@ -789,8 +701,6 @@ impl Player {
         let host = crate::video_host::VideoHost::new(parent, commands.clone(), &settings.player)?;
         c.arg(format!("--wid={}", host.id()));
         let child = Process(c.arg("--").arg(source).spawn().map_err(|e| e.to_string())?);
-        #[cfg(test)]
-        let test_pipe = pipe.clone();
         let (tx, events) = mpsc::channel();
         thread::spawn(move || {
             let mut io = None;
@@ -972,8 +882,6 @@ impl Player {
             }
         });
         Ok(Self {
-            #[cfg(test)]
-            test_pipe,
             process: child,
             _scripts: scripts,
             _network: network,

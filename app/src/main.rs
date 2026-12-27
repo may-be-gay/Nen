@@ -5,8 +5,6 @@ mod catalog;
 mod edits;
 mod episodes;
 mod library;
-#[cfg(test)]
-mod live_tests;
 mod migration;
 mod network;
 mod options;

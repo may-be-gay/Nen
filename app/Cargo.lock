@@ -1415,7 +1415,6 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
- "sha1",
  "sha2",
  "socket2",
  "tempfile",
@@ -1424,7 +1423,6 @@ dependencies = [
  "url",
  "wgpu",
  "windows-sys 0.61.2",
- "winit",
  "xml-rs",
 ]
 

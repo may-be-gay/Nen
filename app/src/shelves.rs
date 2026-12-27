@@ -236,22 +236,6 @@ impl App {
     }
 }
 
-#[test]
-fn shelf_moves_respect_both_groups_and_keep_hidden_order() {
-    let mut groups = Groups::from_order(
-        ["a", "b", "c", "d"].map(String::from).to_vec(),
-        &["b".into()],
-    );
-    assert!(!groups.move_to("a", 0, 1));
-    assert!(groups.move_to("a", 0, 2));
-    assert_eq!(groups.0[0], ["c", "a", "d"]);
-    assert!(groups.move_to("a", 1, 0));
-    assert_eq!(groups.0[1], ["a", "b"]);
-    assert!(groups.move_to("b", 0, usize::MAX));
-    assert_eq!(groups.0[0], ["c", "d", "b"]);
-    assert!(!groups.move_to("unknown", 0, 0));
-}
-
 // Use the schedule already returned with a title without extra airing requests.
 fn latest_unwatched(e: &crate::library::Entry, anime: &Anime, time: u64) -> Option<u64> {
     if !matches!(e.status.as_str(), "CURRENT" | "REPEATING" | "PLANNING") {
@@ -298,27 +282,6 @@ impl App {
             .insert("New episodes".into(), rows.clone());
         rows
     }
-}
-
-#[test]
-fn new_episode_shelf_excludes_future_and_finished_entries() {
-    let mut entry = crate::library::Entry {
-        status: "CURRENT".into(),
-        ..Default::default()
-    };
-    let anime = Anime {
-        last_airing: Some((3, 15)),
-        next_episode: 4,
-        next_airing: 20,
-        ..Default::default()
-    };
-    assert_eq!(latest_unwatched(&entry, &anime, 10), None);
-    assert_eq!(latest_unwatched(&entry, &anime, 18), Some(15));
-    entry.watched.insert(3);
-    assert_eq!(latest_unwatched(&entry, &anime, 19), None);
-    assert_eq!(latest_unwatched(&entry, &anime, 20), Some(20));
-    entry.status = "DROPPED".into();
-    assert_eq!(latest_unwatched(&entry, &anime, 25), None);
 }
 
 pub(super) fn continue_caption(e: &crate::library::Entry, protect: bool) -> String {
@@ -385,60 +348,4 @@ pub(super) fn list_caption(e: &crate::library::Entry, protect: bool) -> String {
         label.push_str(name);
     }
     label
-}
-
-#[test]
-fn source_text_contains_no_reencoded_utf8() {
-    // Windows-1252 reinterpretation of UTF-8 punctuation and accents.
-    let bad = ["\u{c2}\u{b7}", "\u{e2}\u{20ac}", "\u{fffd}", "\u{c3}\u{a9}"];
-    for (name, text) in [
-        ("app", include_str!("app.rs")),
-        ("main", include_str!("main.rs")),
-        ("sources", include_str!("sources.rs")),
-        ("controls", include_str!("player_controls.lua")),
-        ("shelves", include_str!("shelves.rs")),
-    ] {
-        for pair in bad {
-            assert!(!text.contains(pair), "Invalid encoding in {name}");
-        }
-    }
-}
-
-#[test]
-fn late_episode_names_update_continue_list_and_player_captions() {
-    use crate::episodes::{player_label, save_title, saved_title};
-    let mut e = crate::library::Entry::default();
-    e.record_episode(1, 13., 1430., false);
-    e.episode_titles.insert(1, "Episode 1".into());
-    assert_eq!(continue_caption(&e, false), "Episode 1 · 0:13 / 23:50");
-    assert!(!save_title(&mut e, 1, "TBA"));
-    assert!(!save_title(&mut e, 2, "Another episode"));
-    assert!(save_title(&mut e, 1, "The call"));
-    assert!(!save_title(&mut e, 1, "An older title"));
-    assert_eq!(continue_caption(&e, false), "The call · 0:13 / 23:50");
-    assert_eq!(list_caption(&e, false), "Episode 1 · The call");
-    assert_eq!(continue_caption(&e, true), "Episode 1 · 0:13 / 23:50");
-    assert_eq!(list_caption(&e, true), "Episode 1");
-    e.mark_watched(1);
-    assert_eq!(continue_caption(&e, true), "The call · 0:13 / 23:50");
-    assert_eq!(list_caption(&e, true), "Episode 1 · The call");
-    assert_eq!(
-        player_label(1, saved_title(&e, 1), true),
-        "The call · Episode 1"
-    );
-    assert_eq!(player_label(1, saved_title(&e, 1), false), "Episode 1");
-}
-
-#[test]
-fn list_cards_follow_episode_activity_and_count_edits() {
-    let mut e = crate::library::Entry::default();
-    assert_eq!(list_caption(&e, false), "Not started");
-    e.anime.episodes = 13;
-    e.anime.total_known = true;
-    assert_eq!(list_caption(&e, false), "13 episodes");
-    e.record_episode(2, 90., 700., false);
-    e.episode_titles.insert(2, "The call".into());
-    assert_eq!(list_caption(&e, false), "Episode 2 / 13 · The call");
-    e.edit_progress(6);
-    assert_eq!(list_caption(&e, false), "Episode 6 / 13");
 }

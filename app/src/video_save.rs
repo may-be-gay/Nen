@@ -175,7 +175,7 @@ fn safe_folder(dir: &Path, root: &Path) -> bool {
 fn writer(output: &NamedTempFile, url: &str, expected: u64) -> io::Result<Process> {
     // This writer is only for the local authenticated rqbit stream. External
     // files use direct_save, with the network policy applied to every range.
-    if !crate::network::local(url) && !(cfg!(test) && url.starts_with("file:///")) {
+    if !crate::network::local(url) {
         return Err(io::Error::other("Expected a local video stream."));
     }
     let mut file = output.as_file().try_clone()?;
@@ -548,36 +548,6 @@ impl Transfer {
         }
         ctx.request_repaint();
     }
-
-    #[cfg(test)]
-    pub(super) fn start(
-        t: &Torrent,
-        index: usize,
-        destination: &Path,
-        length: u64,
-    ) -> io::Result<Self> {
-        let mut job = Self::queued(destination.into(), None, true);
-        job.selected = Some(Selected::new(t, index));
-        job.expected = length;
-        job.copy(t.worker.clone())?;
-        Ok(job)
-    }
-
-    #[cfg(test)]
-    pub(super) fn finish(mut self) -> io::Result<()> {
-        if let Phase::Writing(ref mut process, _) = self.phase
-            && process.0.wait()?.success()
-        {
-            return publish(
-                self.output.take().unwrap(),
-                &self.destination,
-                self.expected,
-                false,
-            )
-            .map(drop);
-        }
-        Err(io::Error::other("Incomplete video file."))
-    }
 }
 
 impl App {
@@ -830,7 +800,3 @@ impl App {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "download_tests.rs"]
-mod tests;

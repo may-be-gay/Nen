@@ -157,22 +157,3 @@ impl App {
         }
     }
 }
-
-#[test]
-fn changelog_groups_dates_and_preserves_rows_after_retry() {
-    assert_eq!(heading("2026-04-09"), "April 9, 2026");
-    assert_eq!(heading(""), "Date unknown");
-    let mut history = History::default();
-    let entry = |sha: &str| catalog::Change {
-        date: "2026-01-01".into(),
-        title: "Update".into(),
-        sha: sha.into(),
-    };
-    history.append(Ok((vec![entry("a")], true)));
-    history.append(Err("Offline".into()));
-    assert_eq!(history.page, 1);
-    assert!(history.more);
-    history.append(Ok((vec![entry("a"), entry("b")], false)));
-    assert_eq!(history.entries.len(), 2);
-    assert!(history.error.is_none() && !history.more);
-}

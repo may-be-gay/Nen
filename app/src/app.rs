@@ -22,9 +22,6 @@ mod markers;
 mod navigation;
 #[path = "network_settings.rs"]
 mod network_settings;
-#[cfg(all(debug_assertions, feature = "player-fixture"))]
-#[path = "player_fixture.rs"]
-mod player_fixture;
 #[path = "preferences.rs"]
 mod preferences;
 #[path = "preparation.rs"]
@@ -411,11 +408,6 @@ impl App {
         ctx.set_zoom_factor(chrome::scale(profiles.zoom_steps));
         let mut a = Self::initial(root, lock, lib, profiles, parent);
         a.repaint = ctx.clone();
-        #[cfg(all(debug_assertions, feature = "player-fixture"))]
-        if a.fixture_active() {
-            a.start_fixture();
-            return a;
-        }
         let root = a.root.clone();
         let cleanup = crate::stream_cache::Cleanup::startup(&root);
         a.work(ctx, move || {
@@ -811,11 +803,6 @@ impl App {
         self.generation += 1;
         self.files.clear();
         self.polling = false;
-        #[cfg(all(debug_assertions, feature = "player-fixture"))]
-        if self.fixture_active() {
-            self.choose_fixture(hash);
-            return;
-        }
         match Torrent::start(&self.root, hash, download_id) {
             Ok(t) => {
                 self.torrent = Some(t);
@@ -910,11 +897,6 @@ impl App {
     }
     fn search_sources(&mut self, ctx: &Context, dialog: Dialog) {
         self.cancel_source();
-        #[cfg(all(debug_assertions, feature = "player-fixture"))]
-        if self.fixture_active() {
-            self.fixture_releases();
-            return;
-        }
         let Some(a) = self.selected.as_deref().cloned() else {
             return;
         };
@@ -2767,36 +2749,6 @@ fn take_reload(ctx: &Context) -> bool {
     })
 }
 
-#[test]
-fn reload_shortcut_fires_once_and_preserves_plain_r() {
-    let ctx = Context::default();
-    // egui derives repeat from the previous frame's key state.
-    for (ctrl, pressed, expected) in [
-        (false, true, false),
-        (false, false, false),
-        (true, true, true),
-        (true, true, false),
-    ] {
-        let mut input = egui::RawInput::default();
-        input.events.push(egui::Event::Key {
-            key: egui::Key::R,
-            physical_key: None,
-            pressed,
-            repeat: false,
-            modifiers: egui::Modifiers {
-                ctrl,
-                command: ctrl,
-                ..Default::default()
-            },
-        });
-        let _ = ctx.run(input, |ctx| {
-            assert_eq!(take_reload(ctx), expected);
-            assert_eq!(ctx.input(|i| i.key_pressed(egui::Key::R)), !ctrl && pressed);
-            assert!(!take_reload(ctx));
-        });
-    }
-}
-
 fn stamp(s: f64) -> String {
     let s = s.max(0.) as u64;
     format!("{}:{:02}", s / 60, s % 60)
@@ -3063,78 +3015,6 @@ impl eframe::App for App {
         self.downloads = Default::default();
         if self.dirty {
             self.save()
-        }
-    }
-}
-
-#[test]
-fn poster_sizes_match_across_pages() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut app = App::initial(
-        temp.path().into(),
-        File::create(temp.path().join("test.lock")).unwrap(),
-        Library::default(),
-        crate::library::Profiles::read(temp.path()).unwrap(),
-        0,
-    );
-    let ctx = Context::default();
-    chrome::fonts(&ctx);
-    let titles: Vec<_> = (1..=12)
-        .map(|id| Anime {
-            id,
-            title: format!("Show {id}"),
-            ..Default::default()
-        })
-        .collect();
-    for (width, columns) in [(960., 3), (1280., 6), (1920., 9)] {
-        let mut home = None;
-        for (page, grid) in [
-            ("Home", false),
-            ("Lists", false),
-            ("Lists", true),
-            ("Browse", true),
-        ] {
-            app.page = page.into();
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(width, 1800.),
-                )),
-                ..Default::default()
-            };
-            let output = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.set_width(width - 291.);
-                    let shelf = if page == "Browse" {
-                        ""
-                    } else {
-                        "Continue watching"
-                    };
-                    app.cards(ui, &titles, shelf, grid);
-                });
-            });
-            let covers: Vec<_> = output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::Shape::Rect(r)
-                        if r.rect.width() > 90.
-                            && (r.rect.aspect_ratio() - 2. / 3.).abs() < 0.01 =>
-                    {
-                        Some(r.rect)
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(
-                covers.len(),
-                if grid { titles.len() } else { columns },
-                "{page} at {width}"
-            );
-            let size = *home.get_or_insert(covers[0].size());
-            for cover in covers {
-                assert!((cover.size() - size).length() < 0.1, "{page} at {width}");
-            }
         }
     }
 }

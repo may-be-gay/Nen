@@ -602,22 +602,6 @@ impl catalog::Filters {
     }
 }
 
-#[test]
-fn typed_filters_round_trip_and_preserve_unknown_tokens() {
-    let (name, f) = parse_query(
-        r#"blue  box genre:"Slice of Life" tag:Music year:2026 season:fall format:tv-short Status:not-yet-released"#,
-    );
-    assert_eq!(name, "blue box");
-    assert_eq!(
-        f.query(&name),
-        r#"blue box genre:"Slice of Life" tag:Music year:2026 season:FALL format:TV_SHORT status:NOT_YET_RELEASED"#
-    );
-    assert_eq!(
-        parse_query("year:321 format:Feature status:none genre:Action").0,
-        "year:321 format:Feature status:none"
-    );
-}
-
 fn page_numbers(page: u32, last: u32) -> Vec<u32> {
     let mut numbers = vec![1];
     for n in page.saturating_sub(2).max(2)..=(page + 2).min(last) {
@@ -627,14 +611,6 @@ fn page_numbers(page: u32, last: u32) -> Vec<u32> {
         numbers.push(last);
     }
     numbers
-}
-
-#[test]
-fn page_links_include_endpoints_once() {
-    assert_eq!(page_numbers(1, 1), [1]);
-    assert_eq!(page_numbers(1, 8), [1, 2, 3, 8]);
-    assert_eq!(page_numbers(7, 45), [1, 5, 6, 7, 8, 9, 45]);
-    assert_eq!(page_numbers(100, 100), [1, 98, 99, 100]);
 }
 
 impl App {

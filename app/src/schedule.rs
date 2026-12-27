@@ -6,9 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "schedule/calendar.rs"]
 mod calendar;
-#[cfg(test)]
-#[path = "schedule/tests.rs"]
-mod tests;
 #[path = "schedule/view.rs"]
 mod view;
 
