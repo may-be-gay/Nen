@@ -49,10 +49,7 @@ impl Episode {
         };
         match self {
             Self::Tv(n) => entry.is_watched(*n),
-            Self::Edit(key) => edits::catalog(id)
-                .iter()
-                .find(|e| e.id == *key)
-                .is_some_and(|e| entry.edits.finished(e)),
+            Self::Edit(key) => edits::lookup(id, key).is_some_and(|e| entry.edits.finished(e)),
         }
     }
 }
@@ -414,15 +411,16 @@ impl App {
         };
         if plan.edited {
             // Never cross an incomplete arc or a gap in the published edits.
+            let cuts = &self.lib.player.one_pace;
             let mut next = entry
-                .and_then(|e| e.resume_edit())
-                .or_else(|| edits::catalog(id.0).first());
+                .and_then(|e| e.resume_edit(cuts))
+                .or_else(|| edits::catalog(id.0).first().map(|e| cuts.pick(e)));
             let mut remaining = count;
             while let Some(edit) = next {
                 if remaining == 0 {
                     break;
                 }
-                next = edit.next(id.0);
+                next = edit.next(id.0).map(|e| cuts.pick(e));
                 if entry.is_some_and(|e| e.edits.finished(edit)) {
                     continue;
                 }

@@ -185,20 +185,15 @@ impl Video {
                 format!("Episode {n}")
             }
             Key::Edit(id, key) => {
-                let Some(edit) = edits::catalog(*id).iter().find(|e| e.id == *key) else {
+                let Some(edit) = edits::lookup(*id, key) else {
                     return "Edit unavailable".into();
                 };
                 let name = edits::name(*id).unwrap_or("Edit");
-                if app.lib.spoiler_protection
-                    && !app
-                        .lib
-                        .entries
-                        .get(id)
-                        .is_some_and(|e| e.edits.finished(edit))
-                {
-                    format!("{name} · Episode {}", edit.index(*id).unwrap_or(0) + 1)
+                if app.hide_edit(*id, Some(edit)) {
+                    let number = edit.index(*id).unwrap_or(0) + 1;
+                    format!("{name} · Episode {number}{}", edit.cut_suffix())
                 } else {
-                    format!("{name} · {}", edit.label(app.edit_titles(*id, edit)))
+                    format!("{name} · {}", edit.label(app.lib.episode_names))
                 }
             }
             Key::Local(..) => "Local video".into(),
@@ -349,11 +344,11 @@ impl App {
                 Item::Edit(a, current, _) => {
                     let Some(edit) = edits::catalog(a.id)
                         .get(n as usize - 1)
-                        .filter(|edit| edit.id != current.id)
+                        .filter(|edit| edit.id != current.episode_id())
                     else {
                         return;
                     };
-                    Video::edited(a, edit)
+                    Video::edited(a, self.pace_cuts().pick(edit))
                 }
                 _ => return,
             };
@@ -416,7 +411,7 @@ impl App {
                 a.id == *id
                     && edits::catalog(*id)
                         .get(n.saturating_sub(1) as usize)
-                        .is_some_and(|e| e.id == *key)
+                        .is_some_and(|e| self.pace_cuts().pick(e).id == *key)
             }
             _ => false,
         })
@@ -485,7 +480,7 @@ impl App {
             return;
         }
         let edit = match &v.key {
-            Key::Edit(id, key) => edits::catalog(*id).iter().find(|edit| edit.id == *key),
+            Key::Edit(id, key) => edits::lookup(*id, key),
             _ => None,
         };
         let a = v.anime(self);

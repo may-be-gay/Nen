@@ -1,7 +1,10 @@
 //! Each edition keeps its own playhead and shares the TV list entry.
 use crate::library::{Entry, EpisodeProgress};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 
 pub const ONE_PIECE: u64 = 21;
 pub const BLEACH: u64 = 269;
@@ -68,8 +71,7 @@ pub fn name(id: u64) -> Option<&'static str> {
     }
 }
 
-#[derive(Deserialize, Debug)]
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone, Deserialize, Debug)]
 pub struct Edit {
     pub id: String,
     pub arc: String,
@@ -85,6 +87,77 @@ pub struct Edit {
     pub release: Option<(String, Option<u64>)>,
     #[serde(default)]
     pub pause_after: bool,
+    #[serde(skip)]
+    pub extended: Option<Box<Edit>>,
+    #[serde(skip)]
+    standard_seconds: Option<u32>,
+}
+
+// A release changes the media, never the episode's place in the guide.
+#[derive(Deserialize)]
+struct Listing {
+    #[serde(flatten)]
+    standard: Edit,
+    extended: Option<Extended>,
+}
+
+#[derive(Deserialize)]
+struct Extended {
+    seconds: u32,
+    sources: Vec<String>,
+    release: (String, Option<u64>),
+}
+
+impl Listing {
+    fn into_edit(self) -> Edit {
+        let mut row = self.standard;
+        if let Some(cut) = self.extended {
+            row.extended = Some(Box::new(Edit {
+                id: format!("{}-extended", row.id),
+                standard_seconds: Some(row.seconds),
+                seconds: cut.seconds,
+                sources: cut.sources,
+                release: Some(cut.release),
+                ..row.clone()
+            }));
+        }
+        row
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cuts {
+    pub extended: bool,
+    overrides: BTreeSet<String>,
+}
+
+impl Cuts {
+    pub fn is_default(&self) -> bool {
+        !self.extended && self.overrides.is_empty()
+    }
+
+    pub fn set_default(&mut self, extended: bool) {
+        self.extended = extended;
+        self.overrides.clear();
+    }
+
+    pub fn select(&mut self, row: &Edit, extended: bool) {
+        if row.extended.is_some() && extended != self.extended {
+            self.overrides.insert(row.id.clone());
+        } else {
+            self.overrides.remove(&row.id);
+        }
+    }
+
+    pub fn pick(&self, row: &'static Edit) -> &'static Edit {
+        if let Some(cut) = row.extended.as_deref()
+            && self.extended != self.overrides.contains(&row.id)
+        {
+            return cut;
+        }
+        row
+    }
 }
 
 pub fn catalog(id: u64) -> &'static [Edit] {
@@ -95,7 +168,19 @@ pub fn catalog(id: u64) -> &'static [Edit] {
         BLEACH => (&CONCENTRATED, include_str!("concentrated_bleach.json")),
         _ => return &[],
     };
-    cell.get_or_init(|| serde_json::from_str(data).expect("embedded edition catalog"))
+    cell.get_or_init(|| {
+        serde_json::from_str::<Vec<Listing>>(data)
+            .expect("embedded edition catalog")
+            .into_iter()
+            .map(Listing::into_edit)
+            .collect()
+    })
+}
+
+// Restore the exact file in a queue, download or unfinished session, even
+// when the viewer has since changed their preferred cut.
+pub fn lookup(id: u64, key: &str) -> Option<&'static Edit> {
+    catalog(id).iter().find_map(|row| row.version(key))
 }
 
 // Keep the editor's sequence, including prologues and interludes. TV
@@ -124,12 +209,25 @@ pub fn arc_with_offset(id: u64, arc: Option<&str>) -> (usize, &'static [Edit]) {
 }
 
 impl Edit {
+    fn version(&self, key: &str) -> Option<&Self> {
+        if self.id == key {
+            return Some(self);
+        }
+        self.extended.as_deref().filter(|cut| cut.id == key)
+    }
+
+    pub fn episode_id(&self) -> &str {
+        self.id.strip_suffix("-extended").unwrap_or(&self.id)
+    }
+
     pub fn note_key(&self, id: u64) -> String {
-        format!("{id}:edit:{}", self.id)
+        format!("{id}:edit:{}", self.episode_id())
     }
 
     pub fn index(&self, id: u64) -> Option<usize> {
-        catalog(id).iter().position(|e| e.id == self.id)
+        catalog(id)
+            .iter()
+            .position(|e| e.version(&self.id).is_some())
     }
     pub fn next(&self, id: u64) -> Option<&'static Self> {
         if self.pause_after {
@@ -143,6 +241,13 @@ impl Edit {
             "35.5 (0)"
         } else {
             &self.number
+        }
+    }
+    pub fn cut_suffix(&self) -> &'static str {
+        if self.standard_seconds.is_some() {
+            " · Extended cut"
+        } else {
+            ""
         }
     }
     pub fn label(&self, titles: bool) -> String {
@@ -162,6 +267,7 @@ impl Edit {
             label.push_str(" · ");
             label.push_str(title);
         }
+        label.push_str(self.cut_suffix());
         label
     }
     pub fn coverage(&self) -> String {
@@ -193,7 +299,7 @@ impl Edit {
     }
     // A preview may show an excerpt. It never grants tracking credit.
     pub fn preview_episode(&self) -> Option<u32> {
-        match self.id.as_str() {
+        match self.episode_id() {
             "romance-dawn-01" => Some(4),
             "long-ring-long-land-00" => Some(207),
             "warship-island-01-april-fools-2025-01" => Some(54),
@@ -207,10 +313,16 @@ impl Edit {
     // different-length file just because a provider returned video data.
     pub fn matches_duration(&self, duration: f64) -> bool {
         let expected = f64::from(self.seconds);
+        // Some cuts differ by less than a minute. Reject ambiguous runtimes.
+        let other = self
+            .standard_seconds
+            .or_else(|| self.extended.as_ref().map(|e| e.seconds));
+        let delta = (expected - duration).abs();
         duration.is_finite()
             && expected > 0.
             && duration > 0.
-            && (expected - duration).abs() <= 65_f64.min(expected * 0.1)
+            && delta <= 65_f64.min(expected * 0.1)
+            && other.is_none_or(|seconds| delta * 2. < f64::from(self.seconds.abs_diff(seconds)))
     }
 }
 
@@ -226,7 +338,10 @@ impl History {
         self.records.is_empty() && !self.protected
     }
     pub fn finished(&self, edit: &Edit) -> bool {
-        self.records.get(&edit.id).is_some_and(|row| row.watched)
+        let watched = |key: &str| self.records.get(key).is_some_and(|row| row.watched);
+        watched(&edit.id)
+            || edit.extended.as_deref().is_some_and(|cut| watched(&cut.id))
+            || (edit.standard_seconds.is_some() && watched(edit.episode_id()))
     }
     fn covers(&self, id: u64, episode: u32) -> bool {
         let mut parts = catalog(id)
@@ -282,15 +397,17 @@ impl Entry {
     }
     pub fn last_edit(&self) -> Option<&'static Edit> {
         let key = self.edits.last.as_deref()?;
-        catalog(self.anime.id)
-            .iter()
-            .find(|e| e.id == key && self.edits.records.contains_key(key))
+        self.edits.records.get(key)?;
+        lookup(self.anime.id, key)
     }
-    pub fn resume_edit(&self) -> Option<&'static Edit> {
+    pub fn resume_edit(&self, cuts: &Cuts) -> Option<&'static Edit> {
         let last = self.last_edit()?;
         let record = self.edits.records.get(&last.id)?;
         if record.watched && record.position == 0. {
-            return last.next(self.anime.id).or(Some(last));
+            return last
+                .next(self.anime.id)
+                .map(|row| cuts.pick(row))
+                .or(Some(last));
         }
         Some(last)
     }

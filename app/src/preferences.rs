@@ -378,7 +378,10 @@ impl App {
     pub(super) fn series_preferences(&mut self, ui: &mut Ui, id: u64, series: bool, filler: bool) {
         let mut audio = self.lib.anime_audio(id).map(str::to_owned);
         let local = self.lib.anime_choices(id);
-        let can_reset = local.is_some() || audio.is_some() || self.lib.skip_filler.contains(&id);
+        let can_reset = local.is_some()
+            || audio.is_some()
+            || self.lib.skip_filler.contains(&id)
+            || (id == edits::ONE_PIECE && !self.lib.player.one_pace.is_default());
         let mut settings = local.cloned().unwrap_or_default();
         ui.spacing_mut().item_spacing = vec2(16., 6.);
         let reset = ui
@@ -479,9 +482,16 @@ impl App {
             * 100.)
             .round()
             .clamp(25., 10000.) as u16;
+        let mut prefer_extended = self.lib.player.one_pace.extended;
         let (speed_changed, skip_changed) = paired_settings(
             ui,
-            |ui| stepper(ui, "Playback speed", &mut speed, 25, 10000, 5, "%"),
+            |ui| {
+                let changed = stepper(ui, "Playback speed", &mut speed, 25, 10000, 5, "%");
+                if id == edits::ONE_PIECE {
+                    switch(ui, "Prefer One Pace extended cuts", &mut prefer_extended);
+                }
+                changed
+            },
             |ui| {
                 if !series {
                     return false;
@@ -502,6 +512,10 @@ impl App {
                 intros || recap
             },
         );
+        if prefer_extended != self.lib.player.one_pace.extended {
+            self.lib.player.one_pace.set_default(prefer_extended);
+            self.dirty = true;
+        }
         if speed_changed {
             settings.speed = Some(speed as f64 / 100.);
         }

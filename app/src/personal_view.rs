@@ -302,15 +302,7 @@ impl App {
                     if !m.text.is_empty() {
                         let hidden = match m.video.key {
                             Key::Episode(id, n) => self.hide_episode(id, n),
-                            Key::Edit(id, ref key) => {
-                                self.lib.spoiler_protection
-                                    && !self
-                                        .lib
-                                        .entries
-                                        .get(&id)
-                                        .and_then(|e| e.edits.records.get(key))
-                                        .is_some_and(|e| e.watched)
-                            }
+                            Key::Edit(id, ref key) => self.hide_edit(id, edits::lookup(id, key)),
                             Key::Local(..) => self.lib.spoiler_protection,
                         };
                         preview = if hidden { "Note hidden" } else { &m.text };

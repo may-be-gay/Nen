@@ -267,10 +267,14 @@ impl App {
         let end = start.saturating_add(11).min(total);
         let mut rows = vec![];
         match &p.item {
-            Item::Edit(a, ..) => {
+            Item::Edit(a, playing, _) => {
                 let entry = self.lib.entries.get(&a.id);
                 for n in start..=end {
-                    let edit = &edits::catalog(a.id)[n as usize - 1];
+                    let edit = if n == current {
+                        *playing
+                    } else {
+                        self.pace_cuts().pick(&edits::catalog(a.id)[n as usize - 1])
+                    };
                     let state = if n == current {
                         "Playing"
                     } else if entry.is_some_and(|e| e.edits.finished(edit)) {
@@ -365,10 +369,10 @@ impl App {
         match &p.item {
             Item::Edit(a, current, _) => {
                 if let Some(edit) = edits::catalog(a.id).get(n as usize - 1)
-                    && edit.id != current.id
+                    && edit.id != current.episode_id()
                 {
                     self.sleep.advance();
-                    self.open_edit(ctx, edit);
+                    self.open_edit(ctx, self.pace_cuts().pick(edit));
                 }
             }
             Item::Series(a, current) => {

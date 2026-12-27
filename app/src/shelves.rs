@@ -284,8 +284,12 @@ impl App {
     }
 }
 
-pub(super) fn continue_caption(e: &crate::library::Entry, protect: bool) -> String {
-    if let Some(edit) = e.resume_edit() {
+pub(super) fn continue_caption(
+    e: &crate::library::Entry,
+    protect: bool,
+    cuts: &crate::edits::Cuts,
+) -> String {
+    if let Some(edit) = e.resume_edit(cuts) {
         let name = crate::edits::name(e.anime.id).unwrap();
         let mut text = format!("{name} · {}", edit.label(false));
         if let Some(row) = e.edits.records.get(&edit.id)
@@ -318,9 +322,13 @@ pub(super) fn continue_caption(e: &crate::library::Entry, protect: bool) -> Stri
 }
 
 // Edits to the count take precedence over older episode records on list cards.
-pub(super) fn list_caption(e: &crate::library::Entry, protect: bool) -> String {
+pub(super) fn list_caption(
+    e: &crate::library::Entry,
+    protect: bool,
+    cuts: &crate::edits::Cuts,
+) -> String {
     if e.last_edit().is_some() {
-        return continue_caption(e, protect);
+        return continue_caption(e, protect, cuts);
     }
     let n = e
         .episode_updated

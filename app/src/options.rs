@@ -10,6 +10,8 @@ pub struct Options {
     pub per_anime: Option<bool>,
     pub global: Choices,
     pub series: BTreeMap<u64, Choices>,
+    #[serde(skip_serializing_if = "crate::edits::Cuts::is_default")]
+    pub one_pace: crate::edits::Cuts,
     pub shortcuts: BTreeMap<String, u16>,
     pub recovery: bool,
     pub stall_seconds: u16,
@@ -121,6 +123,9 @@ impl Library {
         self.set_anime_audio(id, None);
         self.player.series.remove(&id);
         self.skip_filler.remove(&id);
+        if id == crate::edits::ONE_PIECE {
+            self.player.one_pace = Default::default();
+        }
     }
     pub fn choices(&self, id: Option<u64>) -> &Choices {
         id.and_then(|id| self.anime_choices(id))

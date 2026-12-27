@@ -175,7 +175,7 @@ impl App {
                         self.play_episode(ui.ctx());
                     }
                     Episode::Edit(key) => {
-                        if let Some(edit) = edits::catalog(id.0).iter().find(|e| e.id == key) {
+                        if let Some(edit) = edits::lookup(id.0, &key) {
                             self.start_edit(ui.ctx(), edit);
                         }
                     }

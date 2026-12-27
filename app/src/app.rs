@@ -579,7 +579,7 @@ impl App {
         let Some(entry) = self.lib.entries.get(&a.id) else {
             return;
         };
-        if let Some(edit) = entry.resume_edit() {
+        if let Some(edit) = entry.resume_edit(self.pace_cuts()) {
             self.select(a);
             self.from_shelf = true;
             self.start_edit(ctx, edit);
@@ -1536,13 +1536,19 @@ impl App {
                     String::new()
                 } else if list && !matches!(shelf, "Friends watching" | "Continue watching") {
                     self.lib.entries.get(&a.id).map_or_else(String::new, |e| {
-                        shelves::list_caption(e, self.lib.spoiler_protection)
+                        shelves::list_caption(e, self.lib.spoiler_protection, self.pace_cuts())
                     })
                 } else if shelf == "Continue watching" {
                     self.lib
                         .entries
                         .get(&a.id)
-                        .map(|e| shelves::continue_caption(e, self.lib.spoiler_protection))
+                        .map(|e| {
+                            shelves::continue_caption(
+                                e,
+                                self.lib.spoiler_protection,
+                                self.pace_cuts(),
+                            )
+                        })
                         .unwrap_or_default()
                 } else {
                     let format = discover::format_name(&a.format);
@@ -2413,7 +2419,7 @@ impl App {
         self.personal.active = false;
         if let Item::Edit(a, edit, _) = &item {
             if let Some(next) = edit.next(a.id) {
-                self.open_edit(ctx, next);
+                self.open_edit(ctx, self.pace_cuts().pick(next));
             } else {
                 self.stop();
             }

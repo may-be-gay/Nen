@@ -46,17 +46,7 @@ impl NoteScope {
         match self {
             Self::Original(0) => false,
             Self::Original(n) => app.hide_episode(id, n),
-            Self::Edited(index) => {
-                app.lib.spoiler_protection
-                    && !index
-                        .and_then(|i| edits::catalog(id).get(i))
-                        .is_some_and(|edit| {
-                            app.lib
-                                .entries
-                                .get(&id)
-                                .is_some_and(|e| e.edits.finished(edit))
-                        })
-            }
+            Self::Edited(index) => app.hide_edit(id, index.and_then(|i| edits::catalog(id).get(i))),
         }
     }
 }

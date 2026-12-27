@@ -38,6 +38,12 @@ TIMINGS = {
     "9BC8F913": 1792, "25913BDA": 1338, "A6C3657B": 1313,
     "704F68EA": 1741, "659EF70C": 1619, "FA5B3DCD": 2734,
     "59510B34": 1450, "B4925314": 1477,  # Fan Letter and Warship Island
+    "5D1CA4A2": 1842,  # Arlong Park 05, standard MKV is 10 s longer than the guide
+    # Extended cuts have their own MKV timings. The guide lists only the standard cut.
+    "587689A9": 1884, "4B882BCA": 1548, "7191C79A": 2351, "3B7CBD0F": 2059,
+    "6F26FDAB": 1921, "58469AB0": 1994, "425F93B9": 1355, "3EC45BF1": 1888,
+    "1FDB8A9C": 2328, "482F69B7": 1059, "CA3683BA": 2544, "CF226ADC": 1966,
+    "2C16CBB5": 2086, "8CDE785C": 2187,
 }
 
 # Only these versions of Impel Down 03-07 are verified in the full arc pack.
@@ -134,28 +140,28 @@ def credits(arc, part):
     return sorted((numbers | ADDITIONS.get(key, set())) - CLIPS.get(key, set()) - SKIPPED)
 
 
-def sources(part):
+def sources(part, row):
     # Use the project's stable redirects. A file host ID can change independently.
     key = re.fullmatch(r"[a-z0-9.-]+", part["slug"]).group()
-    mkv, = [d["pixeldrainHref"] for d in part["downloads"]
-            if d["status"] == "current" and d["cut"] == "$undefined"]
+    mkv = row["pixeldrainHref"]
     if not re.fullmatch(r"/go/" + re.escape(key) + r"\?crc32=[0-9A-F]{8}", mkv):
         raise ValueError(mkv)
     urls = [SITE + mkv]
+    cut = "" if row["cut"] == "$undefined" else f"&cut={row['cut']}"
     for kind in ("sub", "dub"):
-        prefix = f"/go/{key}?lang=en&type={kind}&res="
+        prefix = f"/go/{key}?lang=en&type={kind}{cut}&res="
         resolutions = [i["resolution"] for group in part["fileGroups"]
-                       if group["cut"] == "$undefined" for i in group["items"]
+                       if group["cut"] == row["cut"] for i in group["items"]
                        if i["href"] == prefix + str(i["resolution"])]
         if resolutions:
             urls.append(SITE + prefix + str(max(resolutions)))
+        elif kind == "sub":
+            raise ValueError(f"Missing English subtitles for {mkv}")
     return urls
 
 
-def release(arc, part):
+def release(arc, part, row):
     # Follow only the project's current full release, including arc packs.
-    row, = [d for d in part["downloads"]
-            if d["status"] == "current" and d["cut"] == "$undefined"]
     if row["torrentHref"] == "$undefined":
         link = re.fullmatch(r"(?:#download-|/en/releases#urn:btih:)([0-9a-f]{40})",
                             row["batchHref"])
@@ -176,7 +182,9 @@ def release(arc, part):
 def catalog(arcs, times):
     for arc in arcs:
         for part in arc["parts"]:  # The site lists planned parts separately.
-            urls = sources(part)
+            current = [d for d in part["downloads"] if d["status"] == "current"]
+            standard, = [d for d in current if d["cut"] == "$undefined"]
+            urls = sources(part, standard)
             crc = urls[0].split("=")[-1]
             # The site truncates durations to the minute. Use the midpoint
             # only for new checksums and stand-alone specials missing in the guide.
@@ -191,7 +199,7 @@ def catalog(arcs, times):
                         number=part["slug"].removeprefix(arc["slug"] + "-"),
                         title=part["title"] if part["title"] != "$undefined" else arc["title"],
                         seconds=seconds, episodes=credits(arc, part), sources=urls,
-                        release=release(arc, part))
+                        release=release(arc, part, standard))
             if part["stills"]:
                 path = part["stills"][0]["src"]
                 match = re.fullmatch(r"/_next/static/media/([A-Za-z0-9_.-]+\.jpg)", path)
@@ -203,6 +211,16 @@ def catalog(arcs, times):
                 item["still"] = f"https://static.tvmaze.com/uploads/images/medium_landscape/{image}.jpg"
             if (arc["unfinished"] or arc["special"]) and part is arc["parts"][-1]:
                 item["pause_after"] = True
+            # Alternate cuts share the same story position and TV coverage.
+            extended = [d for d in current if d["cut"] == "extended"]
+            if extended:
+                row, = extended
+                links = sources(part, row)
+                checksum = links[0].split("=")[-1]
+                if checksum == crc or checksum not in times:
+                    raise ValueError(f"Check the extended cut and duration for {links[0]}")
+                item["extended"] = dict(seconds=times[checksum], sources=links,
+                                        release=release(arc, part, row))
             yield item
 
 

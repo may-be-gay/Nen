@@ -170,6 +170,7 @@ impl Batch {
             Selection::Arc { arc, source } => {
                 let Some(arc) = *arc else { return Ok(preview) };
                 for edit in edits::arc_rows(a.id, Some(arc)) {
+                    let edit = app.pace_cuts().pick(edit);
                     let Some(file) = EditFile::new(a.id, edit, *source) else {
                         preview.missing += 1;
                         continue;
@@ -335,7 +336,7 @@ fn number(ui: &mut Ui, label: &str, value: &mut String) -> bool {
     .changed()
 }
 
-fn source_options(id: u64, arc: &'static str) -> Vec<(usize, String)> {
+fn source_options(id: u64, arc: &'static str, cuts: &edits::Cuts) -> Vec<(usize, String)> {
     let rows = edits::arc_rows(id, Some(arc));
     [edition::RELEASE, 0, 1, 2]
         .into_iter()
@@ -343,6 +344,7 @@ fn source_options(id: u64, arc: &'static str) -> Vec<(usize, String)> {
             let available = rows
                 .iter()
                 .filter(|e| {
+                    let e = cuts.pick(e);
                     if source == edition::RELEASE {
                         e.release.is_some()
                     } else {
@@ -407,7 +409,7 @@ impl Batch {
                     changed = true;
                 }
                 if let Some(arc) = *arc {
-                    let choices = source_options(id, arc);
+                    let choices = source_options(id, arc, app.pace_cuts());
                     if let Some(&(first, _)) = choices.first() {
                         if !choices.iter().any(|(i, _)| *i == *source) {
                             *source = first;

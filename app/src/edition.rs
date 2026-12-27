@@ -9,6 +9,7 @@ pub(super) struct View {
     pub(super) stream: Option<Box<Torrent>>,
     pub(super) attempts: Attempts,
     pub(super) arc: Option<&'static str>,
+    private_cuts: Option<edits::Cuts>,
     scroll_to: Option<&'static str>,
 }
 #[derive(Default)]
@@ -25,7 +26,7 @@ impl View {
                 .entries
                 .get(&id)
                 .and_then(|e| e.last_edit())
-                .map(|e| e.id.as_str()),
+                .map(Edit::episode_id),
             ..Default::default()
         }
     }
@@ -292,14 +293,39 @@ pub(super) fn resolve(source: &str) -> Result<String> {
 }
 
 impl App {
-    pub(super) fn edit_titles(&self, id: u64, edit: &Edit) -> bool {
-        self.lib.episode_names
-            && (!self.lib.spoiler_protection
-                || self
-                    .lib
+    pub(super) fn pace_cuts(&self) -> &edits::Cuts {
+        if self.lib.private
+            && let Some(cuts) = &self.edition.private_cuts
+        {
+            return cuts;
+        }
+        &self.lib.player.one_pace
+    }
+
+    fn select_cut(&mut self, row: &Edit, extended: bool) {
+        if self.lib.private {
+            self.edition
+                .private_cuts
+                .get_or_insert_with(|| self.lib.player.one_pace.clone())
+                .select(row, extended);
+        } else {
+            self.lib.player.one_pace.select(row, extended);
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn hide_edit(&self, id: u64, edit: Option<&Edit>) -> bool {
+        self.lib.spoiler_protection
+            && !edit.is_some_and(|edit| {
+                self.lib
                     .entries
                     .get(&id)
-                    .is_some_and(|e| e.edits.finished(edit)))
+                    .is_some_and(|e| e.edits.finished(edit))
+            })
+    }
+
+    pub(super) fn edit_titles(&self, id: u64, edit: &Edit) -> bool {
+        self.lib.episode_names && !self.hide_edit(id, Some(edit))
     }
 
     pub(super) fn start_edit(&mut self, ctx: &Context, edit: &'static Edit) {
@@ -348,7 +374,7 @@ impl App {
         if self.edition.arc.is_some() {
             self.edition.arc = Some(&edit.arc);
         }
-        self.edition.scroll_to = Some(&edit.id);
+        self.edition.scroll_to = Some(edit.episode_id());
         if self.play_smart_edit(edit) {
             return;
         }
@@ -573,17 +599,25 @@ impl App {
         let popup_open = egui::Popup::is_any_open(ui.ctx());
         for i in start..end.min(rows.len()) {
             let position = index(i);
-            let edit = &rows[position];
+            let listing = &rows[position];
+            let edit = self.pace_cuts().pick(listing);
             let number = offset + position + 1;
             let rect = row(i);
             let enabled = self.episodes_open && !self.together.connected();
             // Keep the download button outside the play target.
             let download =
                 Rect::from_center_size(rect.right_center() - vec2(24., 0.), vec2(32., 32.));
-            let play = rect.with_max_x(download.left() - 4.);
+            let cut = listing.extended.is_some().then(|| {
+                let width = if width < 480. { 96. } else { 116. };
+                Rect::from_center_size(
+                    download.left_center() - vec2(width / 2. + 8., 0.),
+                    vec2(width, 30.),
+                )
+            });
+            let play = rect.with_max_x(cut.map_or(download.left(), |r| r.left()) - 4.);
             let response = ui.interact(
                 play.intersect(panel),
-                ui.id().with(("edit", a.id, &edit.id)),
+                ui.id().with(("edit", a.id, &listing.id)),
                 if enabled {
                     Sense::click()
                 } else {
@@ -597,6 +631,32 @@ impl App {
                 painter.rect_filled(rect, 0, ui.visuals().widgets.hovered.bg_fill);
             }
             if self.episodes_open && panel.contains_rect(download) {
+                if let Some(area) = cut {
+                    let mut picker = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("cut", &listing.id))
+                            .max_rect(area)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    let labels = if width < 480. {
+                        ["Standard", "Extended"]
+                    } else {
+                        ["Standard cut", "Extended cut"]
+                    };
+                    let extended = edit.id != listing.id;
+                    if let Some(choice) = chrome::select_value(
+                        &mut picker,
+                        "One Pace",
+                        labels[extended as usize],
+                        FontId::proportional(11.),
+                        area.height(),
+                        [(false, labels[0]), (true, labels[1])],
+                        extended,
+                    ) && choice != extended
+                    {
+                        self.select_cut(listing, choice);
+                    }
+                }
                 let button = ui
                     .interact(download, response.id.with("download"), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -621,13 +681,10 @@ impl App {
                 }
             }
             painter.hline(rect.x_range(), rect.bottom(), ui.visuals().window_stroke);
-            let record = self
-                .lib
-                .entries
-                .get(&a.id)
-                .and_then(|e| e.edits.records.get(&edit.id));
-            let watched = record.is_some_and(|r| r.watched);
-            let title = edit.label(self.edit_titles(a.id, edit));
+            let history = self.lib.entries.get(&a.id).map(|e| &e.edits);
+            let record = history.and_then(|h| h.records.get(&edit.id));
+            let watched = history.is_some_and(|h| h.finished(listing));
+            let title = listing.label(self.edit_titles(a.id, edit));
             let time = match record {
                 Some(r) if r.position > 0. => {
                     format!("{} / {}", stamp(r.position), stamp(r.duration))
@@ -654,7 +711,7 @@ impl App {
                 && self.lib.notes.contains_key(&edit.note_key(a.id));
             let stacked = !self.lib.compact
                 && (watched || has_note)
-                && (ui.ctx().content_rect().width() <= 548. || width < 390.);
+                && (ui.ctx().content_rect().width() <= 548. || play.width() < 350.);
             let y = if stacked {
                 rect.bottom() - 15.
             } else {
@@ -671,7 +728,7 @@ impl App {
                 x.y -= 12.;
                 right = play.right() - 8.;
             }
-            let available = right - x.x;
+            let available = (right - x.x).max(1.);
             let mut clipped = false;
             let detail = format!("{}  ·  {time}", edit.coverage());
             for (line, y, font, color) in [(&title, -8., 12., fg), (&detail, 10., 10., weak)] {
