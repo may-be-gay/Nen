@@ -1,0 +1,381 @@
+//! Shared mouse and keyboard handling for Nen's action menus.
+use super::*;
+use egui::{Align2, FontId, Key, Modifiers, Popup, Response, Sense, vec2};
+use std::borrow::Cow;
+
+enum Choice<T> {
+    Action(T),
+    Panel(Menu<T>),
+}
+
+struct Entry<T> {
+    label: Cow<'static, str>,
+    icon: &'static str,
+    choice: Choice<T>,
+    divider: bool,
+}
+
+pub(super) struct Menu<T> {
+    entries: Vec<Entry<T>>,
+    divider: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct MenuState {
+    panel: Option<usize>,
+    crossing: bool,
+}
+
+fn flyout(button: &Response) -> Popup<'_> {
+    Popup::from_response(button)
+        .id(button.id.with("flyout"))
+        .align(egui::RectAlign::RIGHT_START)
+        .gap(9.)
+        .width(161.)
+        .layout(egui::Layout::top_down(egui::Align::Min))
+}
+
+impl<T: Copy> Menu<T> {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            divider: false,
+        }
+    }
+
+    pub fn add(&mut self, action: T, icon: &'static str, label: impl Into<Cow<'static, str>>) {
+        self.entries.push(Entry {
+            label: label.into(),
+            icon,
+            choice: Choice::Action(action),
+            divider: std::mem::take(&mut self.divider),
+        });
+    }
+
+    pub fn divide(&mut self) {
+        self.divider = !self.entries.is_empty();
+    }
+
+    // No empty panels or extra click for the last available action.
+    pub fn panel(&mut self, icon: &'static str, label: &'static str, mut panel: Self) {
+        let mut row = match panel.entries.len() {
+            0 => return,
+            1 => panel.entries.pop().unwrap(),
+            _ => Entry {
+                icon,
+                label: label.into(),
+                choice: Choice::Panel(panel),
+                divider: false,
+            },
+        };
+        row.divider = std::mem::take(&mut self.divider);
+        self.entries.push(row);
+    }
+
+    pub fn context(self, target: &Response) -> Option<T> {
+        self.show(Popup::context_menu(target), None)
+    }
+
+    pub fn show(self, popup: Popup<'_>, heading: Option<&str>) -> Option<T> {
+        if self.entries.is_empty() {
+            Popup::close_id(popup.ctx(), popup.get_id());
+            return None;
+        }
+        let id = popup.get_id();
+        let ctx = popup.ctx();
+        let frame = egui::Frame::popup(&ctx.style())
+            .inner_margin(4)
+            .fill(ctx.style().visuals.window_fill)
+            .stroke(ctx.style().visuals.window_stroke)
+            .corner_radius(6)
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 8],
+                blur: 28,
+                spread: 0,
+                color: Color32::from_black_alpha(if ctx.style().visuals.dark_mode {
+                    105
+                } else {
+                    42
+                }),
+            });
+        let fresh = !popup.is_open() || ctx.input(|i| i.pointer.secondary_clicked());
+        let mut choice = None;
+        // Place the click target above both pages and dialogs, below the menu.
+        // Closing a menu must never start a video or toggle a setting.
+        let screen = ctx.content_rect();
+        egui::Area::new(id.with("outside"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .movable(false)
+            .sense(Sense::click())
+            .show(ctx, |ui| ui.set_min_size(screen.size()));
+        popup
+            .frame(frame)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let key = id.with("menu panel");
+                let MenuState {
+                    mut panel,
+                    crossing,
+                } = if fresh {
+                    MenuState::default()
+                } else {
+                    ui.data(|d| d.get_temp::<MenuState>(key))
+                        .unwrap_or_default()
+                };
+                let (buttons, highlight) = self.rows(ui, heading);
+                let moving = ui.input(|i| i.pointer.delta() != Vec2::ZERO);
+                let hover = buttons.iter().position(Response::hovered);
+                let clicked = buttons.iter().position(Response::clicked);
+                let mut focus_child = false;
+                let mut back = false;
+                if let Some(i) = panel {
+                    back = ui.input_mut(|input| {
+                        input.consume_key(Modifiers::NONE, Key::ArrowLeft)
+                            || input.consume_key(Modifiers::NONE, Key::Escape)
+                    });
+                    if back
+                        || !matches!(
+                            self.entries.get(i).map(|e| &e.choice),
+                            Some(Choice::Panel(_))
+                        )
+                    {
+                        panel = None;
+                        if let Some(button) = buttons.get(i) {
+                            button.request_focus();
+                        }
+                    }
+                }
+                let mut defer = false;
+                if let Some(i) = clicked.or(hover.filter(|_| (moving || crossing) && !back)) {
+                    // Allow diagonal movement to the child menu. If the pointer
+                    // stops over another row, switch to it after a short pause.
+                    defer = clicked.is_none()
+                        && panel.is_some_and(|open| {
+                            open != i
+                                && flyout(&buttons[open]).get_popup_rect().is_some_and(|rect| {
+                                    ui.input(|input| {
+                                        let pointer = &input.pointer;
+                                        pointer.time_since_last_movement() < 0.16
+                                            && if moving {
+                                                pointer.is_moving_towards_rect(&rect)
+                                            } else {
+                                                crossing
+                                            }
+                                    })
+                                })
+                        });
+                    if defer {
+                        ui.ctx().request_repaint_after(Duration::from_millis(165));
+                    } else {
+                        match self.entries[i].choice {
+                            Choice::Action(a) => {
+                                panel = None;
+                                if clicked.is_some() {
+                                    choice = Some(a);
+                                }
+                            }
+                            Choice::Panel(_) => {
+                                panel = Some(i);
+                                focus_child = clicked.is_some()
+                                    && !buttons[i].clicked_by(egui::PointerButton::Primary);
+                            }
+                        }
+                    }
+                }
+                if panel.is_none() && !back {
+                    let focus = navigate(ui, &buttons, false, fresh || moving);
+                    if let Some(i) = focus
+                        && matches!(self.entries[i].choice, Choice::Panel(_))
+                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
+                    {
+                        panel = Some(i);
+                        focus_child = true;
+                    }
+                }
+                let active = panel
+                    .or_else(|| buttons.iter().position(Response::has_focus))
+                    .or(hover);
+                paint_selection(ui, &buttons, highlight, active);
+                if let Some(i) = panel
+                    && let Choice::Panel(sub) = &self.entries[i].choice
+                {
+                    let button = &buttons[i];
+                    button.surrender_focus();
+                    flyout(button).frame(frame).show(|ui| {
+                        let (items, mark) = sub.rows(ui, None);
+                        let selected = navigate(ui, &items, focus_child, moving);
+                        paint_selection(ui, &items, mark, selected);
+                        for (item, child) in items.iter().zip(&sub.entries) {
+                            if item.clicked()
+                                && let Choice::Action(a) = child.choice
+                            {
+                                choice = Some(a);
+                            }
+                        }
+                    });
+                    ui.data_mut(|d| {
+                        d.insert_temp(
+                            key,
+                            MenuState {
+                                panel,
+                                crossing: defer,
+                            },
+                        )
+                    });
+                } else {
+                    ui.data_mut(|d| d.remove::<MenuState>(key));
+                }
+                if choice.is_some() {
+                    ui.close();
+                }
+            });
+        choice
+    }
+
+    fn rows(&self, ui: &mut Ui, heading: Option<&str>) -> (Vec<Response>, egui::layers::ShapeIdx) {
+        let fg = ui.visuals().text_color();
+        let weak = ui.visuals().weak_text_color();
+        let font = FontId::proportional(12.);
+        let labels: Vec<_> = self
+            .entries
+            .iter()
+            .map(|e| {
+                ui.painter()
+                    .layout_no_wrap(e.label.to_string(), font.clone(), fg)
+            })
+            .collect();
+        let mut width = labels
+            .iter()
+            .zip(&self.entries)
+            .map(|(text, entry)| {
+                text.size().x
+                    + if matches!(entry.choice, Choice::Panel(_)) {
+                        67.
+                    } else {
+                        49.
+                    }
+            })
+            .fold(151., f32::max)
+            .ceil();
+        if let Some(title) = heading {
+            width = width.max(
+                ui.painter()
+                    .layout_no_wrap(title.into(), chrome::bold(11.), weak)
+                    .size()
+                    .x
+                    + 23.,
+            );
+        }
+        width = width.min(ui.ctx().content_rect().width() - 12.);
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 0.;
+        if let Some(title) = heading {
+            let (r, _) = ui.allocate_exact_size(vec2(width, 29.), Sense::hover());
+            ui.painter().text(
+                r.left_center() + vec2(10., 0.),
+                Align2::LEFT_CENTER,
+                title,
+                chrome::bold(11.),
+                weak,
+            );
+        }
+        let mark = ui.painter().add(egui::Shape::Noop);
+        let mut buttons = Vec::with_capacity(self.entries.len());
+        for (i, (entry, label)) in self.entries.iter().zip(labels).enumerate() {
+            if entry.divider || i == 0 && heading.is_some() {
+                let (r, _) = ui.allocate_exact_size(vec2(width, 7.), Sense::hover());
+                ui.painter().hline(
+                    r.shrink(5.).x_range(),
+                    r.center().y,
+                    ui.visuals().window_stroke,
+                );
+            }
+            let (rect, response) = ui.allocate_exact_size(vec2(width, 31.), Sense::click());
+            let is_panel = matches!(entry.choice, Choice::Panel(_));
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &*entry.label)
+            });
+            chrome::icon(ui, entry.icon, rect.left_center() + vec2(18., 0.), weak);
+            let end = if is_panel { 30. } else { 10. };
+            if is_panel {
+                let popup = flyout(&response);
+                let left = popup.get_popup_rect().map_or_else(
+                    || rect.right() + 170. > ui.ctx().content_rect().right(),
+                    |child| child.center().x < rect.center().x,
+                );
+                chrome::icon(
+                    ui,
+                    if left { "Previous" } else { "Next" },
+                    rect.right_center() - vec2(15., 0.),
+                    weak,
+                );
+            }
+            let start = rect.left_center() + vec2(36., -label.size().y * 0.5);
+            if start.x + label.size().x > rect.right() - end {
+                response.clone().on_hover_text(&*entry.label);
+            }
+            ui.painter()
+                .with_clip_rect(rect.with_max_x(rect.right() - end))
+                .galley(start, label, fg);
+            buttons.push(response);
+        }
+        (buttons, mark)
+    }
+}
+
+fn paint_selection(
+    ui: &Ui,
+    buttons: &[Response],
+    mark: egui::layers::ShapeIdx,
+    index: Option<usize>,
+) {
+    if let Some(button) = index.and_then(|i| buttons.get(i)) {
+        ui.painter().set(
+            mark,
+            egui::Shape::rect_filled(button.rect, 4., ui.visuals().widgets.hovered.weak_bg_fill),
+        );
+    }
+}
+
+// Only the active panel handles navigation. A stationary mouse must not
+// override the focused row when switching from the pointer to the keyboard.
+fn navigate(ui: &Ui, buttons: &[Response], first: bool, reset: bool) -> Option<usize> {
+    let mut current = buttons.iter().position(Response::has_focus);
+    if reset && let Some(i) = current.take() {
+        buttons[i].surrender_focus();
+    }
+    let count = buttons.len();
+    let next = ui.input_mut(|input| {
+        let mut pressed = |key| input.consume_key(Modifiers::NONE, key);
+        if first || pressed(Key::Home) {
+            Some(0)
+        } else if pressed(Key::End) {
+            Some(count - 1)
+        } else if pressed(Key::ArrowDown) {
+            Some(current.map_or(0, |i| (i + 1) % count))
+        } else if pressed(Key::ArrowUp) {
+            Some(current.map_or(count - 1, |i| (i + count - 1) % count))
+        } else {
+            None
+        }
+    });
+    if let Some(i) = next {
+        buttons[i].request_focus();
+    }
+    let focus = next.or(current);
+    if let Some(i) = focus {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                buttons[i].id,
+                egui::EventFilter {
+                    vertical_arrows: true,
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            )
+        });
+    }
+    focus.or_else(|| buttons.iter().position(Response::hovered))
+}
