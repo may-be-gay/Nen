@@ -1,70 +1,82 @@
-name: Build installer
+# Installed clients look for the last successful main run of development.yml.
+name: Release Nen for Windows
 on:
   push:
     branches: [main]
-    paths:
-      - "app/**"
-      - ".github/workflows/development.yml"
+    paths: ["app/**", "LICENSE", ".github/workflows/development.yml"]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: development-windows
   cancel-in-progress: false
+
 jobs:
   build:
+    if: github.repository == 'may-be-gay/Nen' && github.ref == 'refs/heads/main'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: app
+    outputs:
+      sha256: ${{ steps.installer.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: app/package-lock.json
-      - run: npm ci
-      - run: npm run setup:media
-      - shell: pwsh
+          cache-dependency-path: app/packaging/package-lock.json
+      - name: Check release inputs
         run: |
-          $base = (Get-Content package.json | ConvertFrom-Json).version -replace "-.*$", ""
-          npm version "$base-build.$($env:GITHUB_SHA.Substring(0, 7))" --no-git-tag-version
-      - run: npm run release
-      - shell: pwsh
+          if ($env:GITHUB_RUN_ATTEMPT -ne '1') { throw 'Start a new workflow run to release a build.' }
+          python -B -X utf8 tests/test_publish.py
+      - run: npm ci --ignore-scripts --prefix packaging
+      - run: cargo test --locked
+      - run: ./build.ps1
+      - run: cargo test --locked verify_packaged_update_while_locked -- --ignored
+      - run: python -B -X utf8 tests/update_smoke.py
+      - name: Record the tested installer checksum
+        id: installer
         run: |
-          $version = (Get-Content package.json | ConvertFrom-Json).version
-          @{ version = $version; commit = $env:GITHUB_SHA; installer = "Nen-Setup-$version.exe" } | ConvertTo-Json | Set-Content ../test-builds/development.json -Encoding utf8
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+          $hash = (Get-FileHash -LiteralPath target/installer/Nen-Setup.exe -Algorithm SHA256).Hash
+          "sha256=$($hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - name: Package the same installer for the old in-app updater
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nen-windows-x64
           path: |
-            test-builds/Nen-Setup-*.exe
-            test-builds/development.json
+            app/target/installer-project/Nen-Setup-*.exe
+            app/target/installer-project/development.json
+          archive: true
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: 90
+
   publish:
     needs: build
     if: github.repository == 'may-be-gay/Nen' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       actions: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: app/packaging
       - name: Download this build
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: gh run download "$GITHUB_RUN_ID" --name nen-windows-x64 --dir installer
-      - name: Replace the public installer
+      - name: Replace only Nen-Setup.exe on the existing latest release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          gh release view latest --json id
-          name=$(jq -r .installer installer/development.json)
-          cp "installer/$name" Nen-Setup.exe
-          gh release upload latest Nen-Setup.exe --clobber
-          gh api "repos/$GH_REPO/git/refs/tags/latest" --method PATCH -f "sha=$GITHUB_SHA" -F force=true
+          INSTALLER_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: python3 -B app/packaging/publish.py installer

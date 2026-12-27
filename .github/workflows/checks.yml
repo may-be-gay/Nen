@@ -1,30 +1,52 @@
 name: Check code
 on:
   push:
-    paths:
-      ["app/**", "nen-browser/**", "service/**", ".github/workflows/checks.yml"]
+    paths: ["app/**", "service/together/**", "LICENSE", ".github/workflows/**"]
   pull_request:
-    paths:
-      ["app/**", "nen-browser/**", "service/**", ".github/workflows/checks.yml"]
+    paths: ["app/**", "service/together/**", "LICENSE", ".github/workflows/**"]
   workflow_dispatch:
 permissions:
   contents: read
+
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  desktop:
+    # The release workflow already checks desktop changes on the official main branch.
+    if: github.event_name != 'push' || github.repository != 'may-be-gay/Nen' || github.ref != 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: app
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: |
-            app/package-lock.json
-            nen-browser/package-lock.json
-      - run: npm ci --ignore-scripts --prefix app
-      - run: npm ci --ignore-scripts --prefix nen-browser
-      - run: npm --prefix app run typecheck
-      - run: npm --prefix app test
-      - run: npm --prefix nen-browser run build
-      - run: npm --prefix nen-browser run build:server
-      - run: node --check service/together/server.mjs
+          cache-dependency-path: app/packaging/package-lock.json
+      - run: python -B -X utf8 tests/test_publish.py
+      - run: npm ci --ignore-scripts --prefix packaging
+      - run: cargo test --locked
+      - run: ./build.ps1
+      - run: cargo test --locked verify_packaged_update_while_locked -- --ignored
+      - run: python -B -X utf8 tests/update_smoke.py
+
+  together:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: service/together
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: service/together/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: node --test server.test.mjs

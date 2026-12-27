@@ -1,0 +1,11 @@
+{
+  "name": "nen",
+  "private": true,
+  "author": "may-be.gay",
+  "license": "MIT",
+  "devDependencies": {
+    "7zip-bin": "5.2.0",
+    "electron-builder": "26.15.3",
+    "resedit": "1.7.2"
+  }
+}
