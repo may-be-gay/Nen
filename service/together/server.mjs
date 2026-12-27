@@ -3,6 +3,74 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
 
+const roomLimit = 20;
+const checkEpisode = (m) => {
+  if (
+    !Number.isSafeInteger(m.mediaId) ||
+    m.mediaId < 1 ||
+    m.mediaId > 2147483647 ||
+    !Number.isSafeInteger(m.episode) ||
+    m.episode < 1 ||
+    m.episode > 10000
+  )
+    throw Error("Invalid episode.");
+};
+const sameEpisode = (a, b) =>
+  !!a && a.mediaId === b.mediaId && a.episode === b.episode;
+const displayTitle = (m) => {
+  if (m.title === undefined) return `Anime #${m.mediaId}`;
+  if (
+    typeof m.title !== "string" ||
+    !m.title.trim() ||
+    m.title.length > 200 ||
+    !m.title.isWellFormed() ||
+    /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(m.title)
+  )
+    throw Error("Invalid title.");
+  return m.title.trim();
+};
+const sortQueue = (r) =>
+  r.queue.sort((a, b) => b.votes.length - a.votes.length || a.order - b.order);
+
+function changeQueue(r, member, m) {
+  checkEpisode(m);
+  const item = r.queue.find((q) => sameEpisode(q, m));
+  if (m.type === "queueAdd") {
+    if (item || sameEpisode(r.selection, m))
+      throw Error("This episode is already selected or in the queue.");
+    if (r.queue.length >= roomLimit) throw Error("The room queue is full.");
+    if (
+      !member.host &&
+      r.queue.filter((q) => !q.approved && q.owner === member.id).length >= 5
+    )
+      throw Error("Wait for the host to review your suggestions.");
+    r.queue.push({
+      mediaId: m.mediaId,
+      episode: m.episode,
+      title: displayTitle(m),
+      owner: member.id,
+      name: member.name,
+      approved: member.host,
+      votes: [member.id],
+      order: r.queueOrder++,
+    });
+  } else if (!item) {
+    throw Error("This episode is no longer in the queue.");
+  } else if (m.type === "queueVote") {
+    if (typeof m.value !== "boolean") throw Error("Invalid vote.");
+    item.votes = item.votes.filter((id) => id !== member.id);
+    if (m.value) item.votes.push(member.id);
+  } else if (m.type === "queueApprove") {
+    if (!member.host) throw Error("Only the host can approve suggestions.");
+    item.approved = true;
+  } else if (m.type === "queueRemove") {
+    if (!member.host && (item.approved || item.owner !== member.id))
+      throw Error("Only the host can remove this episode.");
+    r.queue.splice(r.queue.indexOf(item), 1);
+  }
+  sortQueue(r);
+}
+
 export function createTogetherServer() {
   const rooms = new Map();
   const http = createServer((req, res) => {
@@ -40,6 +108,22 @@ export function createTogetherServer() {
     r.at = Date.now();
     r.paused = true;
   };
+  // Share only watched items. No invite, session identity or source goes into history.
+  const remember = (r, completed) => {
+    if (!r.played || !r.selection) return;
+    const { mediaId, episode } = r.selection;
+    r.watchHistory = [
+      {
+        mediaId,
+        episode,
+        title: r.title,
+        position: completed ? 0 : Math.min(position(r), 86400),
+        completed,
+      },
+      ...r.watchHistory.filter((h) => !sameEpisode(h, r.selection)),
+    ].slice(0, roomLimit);
+    r.played = false;
+  };
   const broadcast = (r) => {
     const state = {
       code: r.code,
@@ -48,6 +132,9 @@ export function createTogetherServer() {
         name: m.name,
         ready: m.ready,
         error: m.error,
+        buffering: m.buffering,
+        confirmed: m.confirmed,
+        roomTools: m.roomTools,
       })),
       selection: r.selection,
       playbackRate: r.playbackRate,
@@ -59,18 +146,35 @@ export function createTogetherServer() {
       at: Math.max(Date.now(), r.at),
       revision: r.revision,
     };
+    const tools = {
+      queue: r.queue,
+      watchHistory: r.watchHistory,
+      readyCheck: r.readyCheck,
+      bufferingProtection: r.bufferingProtection,
+    };
     for (const [s, m] of r.members)
-      send(s, { type: "state", ...state, self: m.id, host: m.host });
+      send(s, {
+        type: "state",
+        ...state,
+        ...(m.roomTools ? tools : {}),
+        self: m.id,
+        host: m.host,
+      });
   };
   const gate = (r) => {
     if (
       r.wantPlay &&
       r.selection?.hash &&
-      [...r.members.values()].every((m) => m.ready)
+      [...r.members.values()].every(
+        (m) =>
+          (!r.readyCheck || m.confirmed) &&
+          (m.ready || (!r.bufferingProtection && m.loaded && m.buffering)),
+      )
     ) {
       if (r.paused) {
         r.at = Date.now() + 800;
         r.paused = false;
+        r.played = true;
         chat(r, "System", "Playback started.", true);
       }
     } else if (!r.paused) {
@@ -92,6 +196,9 @@ export function createTogetherServer() {
       }
       r.members.clear();
     } else {
+      for (const item of r.queue)
+        item.votes = item.votes.filter((id) => id !== member.id);
+      sortQueue(r);
       gate(r);
       broadcast(r);
     }
@@ -111,12 +218,16 @@ export function createTogetherServer() {
     });
     let credits = 30,
       creditAt = Date.now();
-    const join = (r, host) => {
+    const join = (r, host, roomTools) => {
       const member = {
         id: randomUUID(),
         host,
         name: host ? "Host" : `Guest ${r.nextGuest++}`,
         ready: false,
+        roomTools,
+        confirmed: !roomTools,
+        loaded: false,
+        buffering: false,
         error: "",
       };
       r.members.set(s, member);
@@ -173,12 +284,20 @@ export function createTogetherServer() {
             code,
             protocol: m.protocol,
             version: m.version,
+            roomTools: m.roomTools === true,
             members: new Map(),
             nextGuest: 1,
             selection: null,
             revision: 0,
             playbackRate: 1,
             allowPause: false,
+            bufferingProtection: true,
+            readyCheck: false,
+            queue: [],
+            queueOrder: 0,
+            watchHistory: [],
+            played: false,
+            title: "",
             chatEnabled: true,
             paused: true,
             wantPlay: false,
@@ -188,7 +307,7 @@ export function createTogetherServer() {
             created: Date.now(),
           };
           rooms.set(code, r);
-          join(r, true);
+          join(r, true, r.roomTools);
           return;
         }
         if (m.type === "join") {
@@ -206,7 +325,7 @@ export function createTogetherServer() {
             );
           if (r.members.size >= 10)
             throw Error("This session is full (10 people).");
-          join(r, false);
+          join(r, false, r.roomTools && m.roomTools === true);
           return;
         }
         const r = s.room,
@@ -223,18 +342,30 @@ export function createTogetherServer() {
           chat(r, member.name, m.text.trim());
           return;
         }
-        if (m.type === "select") {
-          if (!member.host) throw Error("Only the host can choose an episode.");
-          if (
-            !Number.isSafeInteger(m.mediaId) ||
-            m.mediaId < 1 ||
-            !Number.isSafeInteger(m.episode) ||
-            m.episode < 1 ||
-            m.episode > 10000
+        if (
+          ["queueAdd", "queueRemove", "queueVote", "queueApprove"].includes(
+            m.type,
           )
-            throw Error("Invalid episode.");
+        ) {
+          if (!member.roomTools)
+            throw Error("Update Nen to use the room queue.");
+          changeQueue(r, member, m);
+        } else if (m.type === "select" || m.type === "queuePlay") {
+          if (!member.host) throw Error("Only the host can choose an episode.");
+          checkEpisode(m);
+          const queued = r.queue.find((q) => sameEpisode(q, m));
+          if (m.type === "queuePlay" && (!queued || m.revision !== r.revision))
+            throw Error("The queue changed. Select the episode again.");
+          const title = m.type === "queuePlay" ? queued.title : displayTitle(m);
+          const start =
+            m.type === "select" && m.position !== undefined ? m.position : 0;
+          if (!Number.isFinite(start) || start < 0 || start > 86400)
+            throw Error("Invalid resume position.");
           freeze(r);
-          r.position = 0;
+          remember(r, false);
+          if (queued) r.queue.splice(r.queue.indexOf(queued), 1);
+          r.position = start;
+          r.title = title;
           r.wantPlay = true;
           r.revision++;
           r.selection = { mediaId: m.mediaId, episode: m.episode, hash: null };
@@ -247,7 +378,15 @@ export function createTogetherServer() {
           for (const v of r.members.values()) {
             v.ready = false;
             v.error = "";
+            v.confirmed = !v.roomTools;
+            v.loaded = v.buffering = false;
           }
+        } else if (m.type === "completed") {
+          if (!member.host || !r.selection || m.revision !== r.revision)
+            throw Error("Only the host can finish the current episode.");
+          freeze(r);
+          r.wantPlay = false;
+          remember(r, true);
         } else if (m.type === "source") {
           if (
             !member.host ||
@@ -262,12 +401,34 @@ export function createTogetherServer() {
           if (!r.selection || m.revision !== r.revision) return;
           if (
             typeof m.ready !== "boolean" ||
+            (m.buffering !== undefined && typeof m.buffering !== "boolean") ||
             (m.error !== undefined &&
               (typeof m.error !== "string" || m.error.length > 200))
           )
             throw Error("Invalid readiness.");
-          member.ready = m.ready;
           member.error = m.error || "";
+          member.ready = m.ready && !member.error;
+          member.buffering =
+            !m.ready &&
+            !member.error &&
+            (m.buffering === true || (!member.roomTools && member.loaded));
+          if (member.ready) member.loaded = true;
+          if (member.error) member.loaded = false;
+        } else if (m.type === "confirmReady") {
+          if (!r.selection || m.revision !== r.revision) return;
+          if (!r.readyCheck || !member.ready)
+            throw Error("Wait for the video to load before confirming.");
+          member.confirmed = true;
+        } else if (
+          m.type === "readyCheck" ||
+          m.type === "bufferingProtection"
+        ) {
+          if (!member.host || typeof m.value !== "boolean")
+            throw Error("Only the host can change this setting.");
+          if (m.type === "readyCheck" && m.value && !r.readyCheck) {
+            for (const v of r.members.values()) v.confirmed = !v.roomTools;
+          }
+          r[m.type] = m.value;
         } else if (m.type === "chatEnabled") {
           if (!member.host || typeof m.value !== "boolean")
             throw Error("Only the host can enable or disable chat.");
@@ -304,7 +465,10 @@ export function createTogetherServer() {
           freeze(r);
           r.position = m.position;
           r.revision++;
-          for (const v of r.members.values()) v.ready = false;
+          for (const v of r.members.values()) {
+            v.ready = false;
+            v.loaded = v.buffering = false;
+          }
         } else throw Error("Unknown request.");
         gate(r);
         broadcast(r);
