@@ -8,20 +8,40 @@ const COMMIT: &str = env!("NEN_BUILD_COMMIT");
 const SETUP: &str = "Nen-Setup.exe";
 const RELEASE_URL: &str =
     "https://github.com/may-be-gay/Nen/releases/download/latest/Nen-Setup.exe";
+const MIRROR_URL: &str = "https://nen.crygup.com/win-download";
+const MIRROR_INFO: &str = "https://nen.crygup.com/win-update.json";
+// Only the mirror service has the signing key. Never take a key or download URL from the feed.
+const MIRROR_KEY: [u8; 32] = [
+    0xe4, 0x25, 0x70, 0x22, 0x6d, 0xbe, 0xd3, 0x09, 0xfa, 0x47, 0x0f, 0x2d, 0xd5, 0xf5, 0x34, 0x52,
+    0x91, 0x28, 0xc0, 0xd1, 0x56, 0xb1, 0x87, 0xc6, 0xd7, 0x22, 0x39, 0x6f, 0xf6, 0x18, 0x03, 0x23,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    GitHub,
+    Website,
+}
 
 struct Release {
+    source: Source,
     commit: String,
     run: u64,
     previous_run: u64,
     bytes: u64,
     digest: String,
 }
-fn github(path: &str) -> Result<Value> {
-    let url = format!("https://api.github.com/repos/{REPO}/{path}");
+fn github() -> Result<Value> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/tags/latest");
     let body = catalog::fetch(
         &url,
         None,
         &[
+            "--proto",
+            "=https",
+            "--max-time",
+            "12",
+            "--max-filesize",
+            "1048576",
             "-H",
             "User-Agent: Nen",
             "-H",
@@ -29,6 +49,21 @@ fn github(path: &str) -> Result<Value> {
         ],
     )?;
     serde_json::from_slice(&body).map_err(|e| e.to_string())
+}
+
+fn website() -> Result<Vec<u8>> {
+    catalog::fetch(
+        MIRROR_INFO,
+        None,
+        &[
+            "--proto",
+            "=https",
+            "--max-filesize",
+            "4096",
+            "--max-time",
+            "12",
+        ],
+    )
 }
 
 // Both the build tool and the GitHub asset API use UTC to whole seconds.
@@ -48,7 +83,7 @@ fn utc_stamp(value: &Value) -> Option<&str> {
 
 // The public tag stays fixed. CI checks that the build stamp is inside this
 // range. The probe only decides whether to offer a download. Before setup we
-// check the complete file against GitHub's digest and its Windows resources.
+// check the complete file against the release digest and its Windows resources.
 const HEADER_BYTES: u64 = 128 * 1024;
 fn read_header() -> Result<Vec<u8>> {
     let mut data = catalog::fetch(
@@ -56,6 +91,8 @@ fn read_header() -> Result<Vec<u8>> {
         None,
         &[
             "--location",
+            "--max-time",
+            "15",
             "--proto",
             "=https",
             "--proto-redir",
@@ -93,7 +130,7 @@ fn build_stamp(data: &[u8]) -> Option<(String, u64)> {
     }
     // 40 hex digits, a space, up to 19 decimal digits and a UTF-16 terminator.
     let mut value = String::new();
-    for pair in data[start..].chunks_exact(2).take(61) {
+    for &pair in data[start..].as_chunks::<2>().0.iter().take(61) {
         if pair == [0, 0] {
             let (commit, number) = value.split_once(' ')?;
             let run = number.parse::<u64>().ok()?;
@@ -111,33 +148,38 @@ fn build_stamp(data: &[u8]) -> Option<(String, u64)> {
     None
 }
 
-fn check(
-    current: &Value,
-    release: &Value,
-    header: impl FnOnce() -> Result<Vec<u8>>,
-) -> Result<Option<Release>> {
-    let previous_run = current["run"].as_u64().ok_or("Missing build number.")?;
+struct Asset {
+    uploaded: String,
+    bytes: u64,
+    digest: String,
+}
+
+fn github_asset(release: Value) -> Result<Asset> {
     if release["tag_name"] != "latest"
         || release["draft"] != false
         || release["prerelease"] != false
     {
         return Err("No public desktop release is available.".into());
     }
-    let item = release["assets"]
+    let mut matches = release["assets"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|v| {
-            v["name"] == SETUP
-                && v["state"] == "uploaded"
-                && v["browser_download_url"] == RELEASE_URL
-        })
+        .filter(|v| v["name"] == SETUP);
+    let item = matches
+        .next()
         .ok_or("The latest build download is unavailable.")?;
-    let uploaded = utc_stamp(&item["updated_at"]).ok_or("Missing release time.")?;
-    let built = utc_stamp(&current["built"]).ok_or("Missing build time.")?;
-    if uploaded <= built {
-        return Ok(None);
+    if matches.next().is_some()
+        || item["state"] != "uploaded"
+        || item["browser_download_url"] != RELEASE_URL
+    {
+        return Err("Invalid GitHub installer.".into());
     }
+    asset(item)
+}
+
+fn asset(item: &Value) -> Result<Asset> {
+    let uploaded = utc_stamp(&item["updated_at"]).ok_or("Missing release time.")?;
     let digest = item["digest"]
         .as_str()
         .and_then(|s| s.strip_prefix("sha256:"))
@@ -147,21 +189,81 @@ fn check(
     if !(1024..=1024 * 1024 * 1024).contains(&bytes) {
         return Err("The update size is invalid.".into());
     }
-    let data = header()?;
-    if data.len() as u64 != bytes.min(HEADER_BYTES) {
-        return Err("Incomplete installer header.".into());
-    }
-    let (commit, run) = build_stamp(&data).ok_or("The installer has no valid Nen build stamp.")?;
-    if current["commit"] == commit || run <= previous_run {
-        return Ok(None);
-    }
-    Ok(Some(Release {
-        commit,
-        run,
-        previous_run,
+    Ok(Asset {
+        uploaded: uploaded.to_owned(),
         bytes,
-        digest: digest.to_owned(),
-    }))
+        digest: digest.to_ascii_lowercase(),
+    })
+}
+
+fn signed_release(data: &[u8]) -> Result<(Asset, String, u64)> {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    const INVALID: &str = "Could not verify the update information from Nen.";
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        payload: String,
+        signature: String,
+    }
+    let envelope: Envelope = serde_json::from_slice(data).map_err(|_| INVALID)?;
+    let signature: Signature = envelope.signature.parse().map_err(|_| INVALID)?;
+    VerifyingKey::from_bytes(&MIRROR_KEY)
+        .and_then(|key| key.verify_strict(envelope.payload.as_bytes(), &signature))
+        .map_err(|_| INVALID)?;
+    let item: Value = serde_json::from_str(&envelope.payload).map_err(|_| INVALID)?;
+    let commit = item["commit"].as_str().ok_or(INVALID)?;
+    let run = item["run"].as_u64().ok_or(INVALID)?;
+    if item["name"] != SETUP
+        || !catalog::valid_hash(commit)
+        || commit.bytes().any(|c| c.is_ascii_uppercase())
+        || !(1..=i64::MAX as u64).contains(&run)
+    {
+        return Err(INVALID.into());
+    }
+    Ok((asset(&item)?, commit.to_owned(), run))
+}
+
+fn find_update(
+    current: &Value,
+    github_release: Result<Value>,
+    header: impl FnOnce() -> Result<Vec<u8>>,
+    mirror: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Option<Release>> {
+    let previous_run = current["run"].as_u64().ok_or("Missing build number.")?;
+    let built = utc_stamp(&current["built"]).ok_or("Missing build time.")?;
+    let primary = github_release.and_then(github_asset).ok();
+    let offer = |source, asset: &Asset, commit: String, run| {
+        if current["commit"] == commit || run <= previous_run || asset.uploaded.as_str() <= built {
+            return Ok(None);
+        }
+        Ok(Some(Release {
+            source,
+            commit,
+            run,
+            previous_run,
+            bytes: asset.bytes,
+            digest: asset.digest.clone(),
+        }))
+    };
+
+    if let Some(asset) = primary.as_ref() {
+        if asset.uploaded.as_str() <= built {
+            return Ok(None);
+        }
+        if let Ok(data) = header()
+            && data.len() as u64 == asset.bytes.min(HEADER_BYTES)
+            && let Some((commit, run)) = build_stamp(&data)
+        {
+            return offer(Source::GitHub, asset, commit, run);
+        }
+    }
+    // A provider can block the API, GitHub's asset host, or both.
+    let data = mirror().map_err(|_| "Could not check for updates. Try again later.")?;
+    let (fallback, commit, run) = signed_release(&data)?;
+    // A mirror can lag behind GitHub while a release is being replaced.
+    if primary.is_some_and(|a| a.bytes != fallback.bytes || a.digest != fallback.digest) {
+        return Err("The new installer is still being copied. Try again in a few minutes.".into());
+    }
+    offer(Source::Website, &fallback, commit, run)
 }
 
 // Keep the verified file open without write or delete sharing while an update
@@ -172,23 +274,44 @@ struct Ready {
 }
 
 fn download(a: Release, root: &Path) -> Result<Ready> {
+    if a.source == Source::GitHub
+        && let Ok(ready) = download_from(&a, root, Source::GitHub)
+    {
+        return Ok(ready);
+    }
+    // Reuse the original release identity. A failed request must never change
+    // which executable the user agreed to install.
+    download_from(&a, root, Source::Website)
+}
+
+fn download_from(a: &Release, root: &Path, source: Source) -> Result<Ready> {
     let dir = tempfile::tempdir_in(root).map_err(|e| e.to_string())?;
     let exe = dir.path().join(SETUP);
     let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing Windows directory.")?)
         .join("System32");
     let mut command = catalog::command(system.join("curl.exe"));
-    let _access = crate::network::curl(&mut command, RELEASE_URL)?;
+    let url = match source {
+        Source::GitHub => RELEASE_URL,
+        Source::Website => MIRROR_URL,
+    };
+    let _access = crate::network::curl(&mut command, url)?;
     let result = command
         .args([
             "--fail",
             "--silent",
             "--location",
+            "--max-redirs",
+            if source == Source::GitHub { "5" } else { "0" },
             "--proto",
             "=https",
             "--proto-redir",
             "=https",
             "--connect-timeout",
-            "15",
+            "8",
+            "--speed-limit",
+            "1",
+            "--speed-time",
+            "20",
             "--max-time",
             "600",
             "--max-filesize",
@@ -196,15 +319,15 @@ fn download(a: Release, root: &Path) -> Result<Ready> {
             "--output",
         ])
         .arg(&exe)
-        .arg(RELEASE_URL)
+        .arg(url)
         .status()
         .map_err(|e| e.to_string())?;
-    if !result.success() {
+    if !result.success() || fs::metadata(&exe).map(|m| m.len()).ok() != Some(a.bytes) {
         return Err("Could not download the update.".into());
     }
     let path = root.join(SETUP);
     fs::rename(&exe, &path).map_err(|e| e.to_string())?;
-    match verify(&a, &path, &system) {
+    match verify(a, &path, &system) {
         Ok(file) => Ok(Ready { path, _file: file }),
         Err(e) => {
             let _ = fs::remove_file(path);
@@ -313,9 +436,7 @@ impl Updates {
         thread::spawn(move || {
             let _ = tx.send(match update {
                 Some(a) => download(a, &root).map(Event::Ready),
-                None => github("releases/tags/latest")
-                    .and_then(|release| check(&current, &release, read_header))
-                    .map(Event::Checked),
+                None => find_update(&current, github(), read_header, website).map(Event::Checked),
             });
         });
     }
