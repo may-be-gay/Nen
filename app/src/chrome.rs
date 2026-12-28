@@ -1234,8 +1234,8 @@ pub(super) fn select_value<'a, T: Copy + PartialEq>(
     let bounds = ui.ctx().content_rect();
     let max_height = (rect.top() - bounds.top())
         .max(bounds.bottom() - rect.bottom())
-        .clamp(60., 292.)
-        - 12.;
+        .clamp(66., 298.)
+        - 18.; // Include the popup gap and frame so it fits above or below the field.
     egui::Popup::from_response(&button)
         .id(id)
         .open_memory(None)

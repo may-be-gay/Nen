@@ -10,6 +10,7 @@ pub(super) enum Dialog {
     Watch,
     WatchOrder,
     Batch,
+    Download,
     Sources,
     Continuing,
     Finding,
@@ -107,8 +108,8 @@ impl App {
         }
         let tabbed = matches!(dialog, Dialog::Settings | Dialog::Help);
         let editor = dialog == Dialog::Shelves;
-        let batch = dialog == Dialog::Batch;
-        let record = matches!(dialog, Dialog::Watch | Dialog::NewList | Dialog::Batch);
+        let batch = matches!(dialog, Dialog::Batch | Dialog::Download);
+        let record = batch || matches!(dialog, Dialog::Watch | Dialog::NewList);
         let library = editor || record;
         let finding = dialog.is_source();
         let source_size = egui::Id::new((
@@ -159,6 +160,7 @@ impl App {
                 "Download arc"
             }
             Dialog::Batch => "Download season",
+            Dialog::Download => "Download episode",
             Dialog::NewList => {
                 if self.rename_list.is_some() {
                     "Rename list"
@@ -186,7 +188,7 @@ impl App {
             (watch::Action::Preferences { .. }, Dialog::Watch) => Some("Anime settings".to_owned()),
             _ => None,
         };
-        let compact_heading = record_label.is_some();
+        let compact_heading = record_label.is_some() || dialog == Dialog::Download;
         let mut record_caption = None;
         if record {
             size = size.min(source_limit);
@@ -544,6 +546,7 @@ impl App {
                             Dialog::Watch => close |= self.watch_contents(ui),
                             Dialog::WatchOrder => close |= self.order_panel(ui),
                             Dialog::Batch => close |= self.batch_contents(ui),
+                            Dialog::Download => close |= self.download_contents(ui),
                             Dialog::NewList => {
                                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                                 ui.spacing_mut().item_spacing.y = 0.;
@@ -646,7 +649,15 @@ impl App {
                     }
                 }
                 if finding || batch {
-                    let height = (content_size.y + if batch { 124. } else { 82. }).ceil();
+                    let height = (content_size.y
+                        + if dialog == Dialog::Download {
+                            88.
+                        } else if batch {
+                            124.
+                        } else {
+                            82.
+                        })
+                    .ceil();
                     ctx.data_mut(|d| d.insert_temp(source_size, height));
                     if (height.min(source_limit.y) - size.y).abs() > 1. {
                         ctx.request_discard("Fit source dialog to its contents");
@@ -657,8 +668,10 @@ impl App {
             if order {
                 self.close_order();
             }
-            if batch {
+            if dialog == Dialog::Batch {
                 self.dismiss_batch();
+            } else if dialog == Dialog::Download {
+                self.dismiss_download();
             }
             if dialog == Dialog::Watch {
                 if self.dialog == Some(dialog) && matches!(self.watch, watch::Action::Rewatch) {

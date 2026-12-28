@@ -680,6 +680,16 @@ impl Target {
     }
 
     pub fn file(&self, files: &[(usize, String)]) -> Option<usize> {
+        self.file_preferring(files, |_| 0)
+    }
+
+    // Only break ties between equally good episode matches. Keep all files
+    // visible to the season and absolute-number checks, even in mixed packs.
+    pub(crate) fn file_preferring(
+        &self,
+        files: &[(usize, String)],
+        preference: impl Fn(&str) -> u8,
+    ) -> Option<usize> {
         if let Some(index) = self.full_run_file(files) {
             return Some(index);
         }
@@ -691,8 +701,8 @@ impl Target {
             r"\b(?:samples?|previews?|trailers?|ncop\d*|nced\d*|extras?|creditless|bonus|pv|menu|featurettes?)\b"
         );
         let regular = !self.identity.movie && !self.identity.special;
-        for (index, path) in files {
-            let path = self.identity.normalize(path);
+        for (index, original) in files {
+            let path = self.identity.normalize(original);
             if fan_edit(&path) {
                 continue;
             }
@@ -771,9 +781,17 @@ impl Target {
             // Prefer the exact series name immediately before the number.
             let exact =
                 marker.is_some_and(|m| self.identity.names.contains(&clean(&file[..m.start()])));
-            let rank = (named, selected.is_some(), exact, regular_cut);
+            let rank = || {
+                (
+                    named,
+                    selected.is_some(),
+                    exact,
+                    regular_cut,
+                    preference(original),
+                )
+            };
             if self.identity.movie && named {
-                candidates.push((rank, *index));
+                candidates.push((rank(), *index));
                 continue;
             }
             let n = episode(file);
@@ -797,7 +815,7 @@ impl Target {
                         && first == self.ep.checked_add(self.split)?
                     || (self.feature && (1900..=2100).contains(&first))
                 {
-                    candidates.push((rank, *index));
+                    candidates.push((rank(), *index));
                 }
                 if selected.is_some() {
                     numbered.push((first, *index));
@@ -805,7 +823,7 @@ impl Target {
                     implicit_first.push(first);
                 }
             } else if self.single && (files.len() == 1 || self.feature && named) {
-                candidates.push((rank, *index));
+                candidates.push((rank(), *index));
             }
         }
         // Some complete seasons use absolute numbers. Only infer the offset from a full, gap-free set.

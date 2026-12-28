@@ -35,6 +35,16 @@ local preview_time = nil
 local pointer_x, pointer_y = -1, -1
 
 local function action(name)
+    if name=="download" then
+        local info={height=mp.get_property_number("height",0),audio={},sub={}}
+        for _,track in ipairs(mp.get_property_native("track-list",{})) do
+            local group=info[track.type]
+            if type(group)=="table" and not track.external then
+                table.insert(group,{lang=track.lang or "",name=track.title or ""})
+            end
+        end
+        name="download:"..require("mp.utils").format_json(info)
+    end
     mp.commandv("script-message", "nen-control", name)
 end
 mp.register_script_message("nen-session",function(sleep,seconds,clock,available)

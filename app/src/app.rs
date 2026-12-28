@@ -77,7 +77,6 @@ use std::{
 };
 type Files = Vec<(usize, String)>;
 enum Msg {
-    Download(u64, usize, Result<(String, u64)>),
     CacheCleared(Result<()>),
     StreamCleanup(Option<&'static str>),
     Account(&'static str, Result<accounts::AccountsResult>),
@@ -1861,9 +1860,6 @@ impl App {
         self.transfer_tick(ctx);
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Download(g, index, result) if self.generation == g => {
-                    self.save_episode(index, result)
-                }
                 Msg::StreamCleanup(Some(message))
                     if self.dialog.is_none() && self.notice.is_empty() =>
                 {
@@ -2240,7 +2236,7 @@ impl App {
                             self.dirty = true;
                         }
                     }
-                    Update::SourceBackdrop(_) => {} // Picker already closed.
+                    Update::SourceBackdrop(image) => self.downloads.set_backdrop(ctx, image),
                     Update::WindowReady => p.window_ready = true,
                     Update::VideoReady => {
                         p.video_ready = true;
@@ -2620,7 +2616,7 @@ impl App {
                     egui::WindowLevel::Normal
                 }));
             }
-            "download" => self.download_request(ctx),
+            msg if msg.starts_with("download:") => self.download_request(&msg[9..]),
             "magnet" => {
                 if let Some(t) = &self.torrent {
                     ctx.copy_text(crate::playback::magnet(&t.hash));
@@ -2916,6 +2912,9 @@ impl eframe::App for App {
         }
         if self.source_switch.is_some() {
             self.source_screen(ctx);
+            return;
+        }
+        if self.player_download_screen(ctx) {
             return;
         }
         if self.playing.is_some() {

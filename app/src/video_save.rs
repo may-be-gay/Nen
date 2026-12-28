@@ -23,10 +23,14 @@ mod direct;
 mod edited;
 #[path = "download_folder.rs"]
 mod folder;
+#[path = "download_picker.rs"]
+mod picker;
 #[path = "storage_settings.rs"]
 mod settings;
 #[path = "smart_downloads.rs"]
 mod smart;
+#[path = "download_tracks.rs"]
+mod tracks;
 use edited::EditFile;
 #[path = "download_window.rs"]
 mod window;
@@ -37,6 +41,7 @@ pub(super) struct Downloads {
     queue: VecDeque<Transfer>,
     storage: settings::Storage,
     batch: Option<batch::Batch>,
+    picker: Option<picker::Picker>,
     smart: smart::State,
 }
 
@@ -48,6 +53,7 @@ impl Downloads {
 
 // A weak reference lets a queued export reuse the player if it is still
 // open. After Back or Pause, reopen only this exact hash and file index.
+#[derive(Clone)]
 struct Selected {
     hash: String,
     download_id: Option<u64>,
@@ -107,7 +113,7 @@ enum Phase {
     Listing(Box<Torrent>, Box<Match>, Reply<Files>),
     Selecting(Box<Torrent>, usize, Reply<(String, u64)>),
     Writing(Process, Arc<TorrentWorker>),
-    Saving(Reply<Option<smart::Stamp>>),
+    Saving(Reply<(Option<smart::Stamp>, u64)>),
 }
 
 pub(super) struct Transfer {
@@ -120,6 +126,8 @@ pub(super) struct Transfer {
     episode: Option<(Arc<Anime>, u32)>,
     // A batch can explicitly opt into automatic matching for this series only.
     allow_search: Option<bool>,
+    options: tracks::Selection,
+    release: Option<Box<Release>>,
     edit: Option<EditFile>,
     smart: Option<smart::Target>,
     expected: u64,
@@ -236,6 +244,8 @@ impl Transfer {
             destination,
             episode,
             allow_search: None,
+            options: Default::default(),
+            release: None,
             edit: None,
             smart: None,
             expected: 0,
@@ -336,19 +346,42 @@ impl Transfer {
         let (a, ep) = self.episode.as_ref().ok_or("Missing episode.")?;
         let ep = *ep;
         let policy = lib.source_policy(a.id, ep);
+        if let Some(row) = self.release.as_ref() {
+            if !policy.allows(&row.hash) {
+                return Err("This source is blocked. Choose another source.".into());
+            }
+            let hash = row.hash.clone();
+            return self.list(
+                ctx,
+                root,
+                &hash,
+                row.download_id,
+                Match::Release(row.as_ref().clone()),
+            );
+        }
         let auto = self.allow_search.unwrap_or(!lib.manual_source);
         if let Some((hash, id, index)) = lib
             .entries
             .get(&a.id)
             .and_then(|e| e.sources.get(&ep))
-            .filter(|r| policy.allows(&r.0) && (!auto || lib.saved_audio_matches(a.id, &r.0)))
+            .filter(|r| {
+                policy.allows(&r.0)
+                    && (!auto
+                        || (self.options.quality.is_none()
+                            && self.options.audio == tracks::Keep::All
+                            && lib.saved_audio_matches(a.id, &r.0)))
+            })
         {
             return self.list(ctx, root, hash, *id, Match::Saved(*index));
         }
         if !auto {
             return Err(MANUAL_DOWNLOAD.into());
         }
-        let audio = lib.audio_for(a.id).to_owned();
+        let options = self.options;
+        let audio = options
+            .audio_language()
+            .unwrap_or(lib.audio_for(a.id))
+            .to_owned();
         let adult = lib.show_adult;
         let qualities = lib.qualities.clone();
         let a = a.as_ref().clone();
@@ -356,8 +389,9 @@ impl Transfer {
             let q = catalog::sources::query(&a, ep);
             let mut rows = catalog::sources::search(a, ep, &q, &audio, adult, &policy.provider)?;
             policy.filter(&mut rows);
-            rows.into_iter()
-                .find(|r| r.usable(&qualities))
+            options
+                .pick_release(&rows, &qualities)
+                .cloned()
                 .ok_or_else(|| "No match. Select a source and download from the player.".into())
         }));
         Ok(())
@@ -449,12 +483,22 @@ impl Transfer {
                     let Phase::Listing(t, target, _) = phase else {
                         unreachable!()
                     };
+                    let preference = |path: &str| self.options.file_preference(path);
                     let index = match *target {
                         Match::Saved(i) => {
                             let (a, ep) = self.episode.as_ref().unwrap();
-                            catalog::sources::saved_file(a, *ep, &files, i).0
+                            if self.options.audio_language().is_some()
+                                || self.options.quality.is_some()
+                            {
+                                catalog::sources::room_target(a, *ep)
+                                    .file_preferring(&files, preference)
+                            } else {
+                                catalog::sources::saved_file(a, *ep, &files, i).0
+                            }
                         }
-                        Match::Release(r) => r.target.and_then(|target| target.file(&files)),
+                        Match::Release(r) => r
+                            .target
+                            .and_then(|target| target.file_preferring(&files, preference)),
                         Match::Edit(edit) => Some(edition::release_file(edit, &files)?),
                     }
                     .ok_or("No unique file matches this episode. Download from the player.")?;
@@ -503,7 +547,8 @@ impl Transfer {
                 }
             }
             Phase::Saving(rx) => {
-                if let Some(stamp) = reply(rx)? {
+                if let Some((stamp, bytes)) = reply(rx)? {
+                    self.expected = bytes;
                     if let Some(target) = &mut self.smart {
                         target.stamp = stamp;
                     }
@@ -521,14 +566,17 @@ impl Transfer {
         let destination = self.destination.clone();
         let expected = self.expected;
         let managed = self.smart.is_some();
+        let options = self.options;
         self.phase = Phase::Saving(request(ctx, move || {
+            let (output, expected) = options.prepare(output, &destination, expected)?;
             let file =
                 publish(output, &destination, expected, managed).map_err(|e| e.to_string())?;
-            Ok(if managed {
+            let stamp = if managed {
                 smart::Stamp::published(file, &destination)
             } else {
                 None
-            })
+            };
+            Ok((stamp, expected))
         }));
     }
 
@@ -577,107 +625,6 @@ impl App {
                     .as_ref()
                     .is_some_and(|(series, n)| series.id == a.id && *n == ep)
             })
-    }
-
-    pub(super) fn download_episode(&mut self, a: &Anime, ep: u32) {
-        if !self.can_download_episode(a, ep) {
-            return;
-        }
-        if self.lib.manual_source && !self.has_download_source(a.id, ep) {
-            self.player_notice(MANUAL_DOWNLOAD);
-            return;
-        }
-        let Some(dir) = self
-            .default_download_folder()
-            .or_else(|| folder::choose(None))
-        else {
-            return;
-        };
-        if !safe_folder(&dir, &self.root) {
-            self.player_notice("Select a folder outside the Nen data folder.");
-            return;
-        }
-        // The video extension is known only after the manifest matches.
-        let path = dir.join(clean_name(&a.title, ep));
-        self.enqueue(Transfer::queued(
-            path,
-            Some((Arc::new(a.clone()), ep)),
-            self.lib.private,
-        ));
-    }
-
-    pub(super) fn download_request(&mut self, ctx: &Context) {
-        if let Some(Item::Edit(a, edit, source)) = self.playing.as_ref().map(|p| &p.item) {
-            self.download_edit(a.id, edit, *source);
-            return;
-        }
-        let (Some(t), Some(index)) = (&self.torrent, self.file_choice) else {
-            return;
-        };
-        let endpoint = t.endpoint();
-        let generation = self.generation;
-        self.work(ctx, move || {
-            Msg::Download(generation, index, file_info(&endpoint, index))
-        });
-    }
-
-    pub(super) fn save_episode(&mut self, index: usize, result: Result<(String, u64)>) {
-        if self.playing.is_none() || self.file_choice != Some(index) {
-            return;
-        }
-        let Ok((name, length)) = result else {
-            self.player_notice("Could not read the video file details.");
-            return;
-        };
-        let Some(t) = &self.torrent else { return };
-        let Some(path) = self
-            .default_download_folder()
-            .map(|dir| {
-                // Use the same name as a download from the episode list.
-                if let Some(Item::Series(a, n)) = self.playing.as_ref().map(|p| &p.item)
-                    && let Some(ext) = Path::new(&name).extension()
-                {
-                    return dir.join(clean_name(&a.title, *n)).with_added_extension(ext);
-                }
-                dir.join(&name)
-            })
-            .or_else(|| rfd::FileDialog::new().set_file_name(&name).save_file())
-        else {
-            return;
-        };
-        if !is_video(&path)
-            || !path
-                .parent()
-                .is_some_and(|dir| safe_folder(dir, &self.root))
-        {
-            self.player_notice("Select a video filename outside the Nen data folder.");
-            return;
-        }
-        let episode = self.playing.as_ref().and_then(|p| match &p.item {
-            Item::Series(a, n) => Some((Arc::new(a.clone()), *n)),
-            _ => None,
-        });
-        let mut job = Transfer::queued(path, episode, self.lib.private);
-        job.selected = Some(Selected::new(t, index));
-        job.expected = length;
-        self.enqueue(job);
-    }
-
-    fn enqueue(&mut self, job: Transfer) {
-        if self
-            .transfer
-            .iter()
-            .chain(&self.downloads.queue)
-            .any(|other| other.same_target(&job))
-        {
-            self.player_notice("This file is already in Downloads.");
-            return;
-        }
-        if job.already_saved() {
-            self.player_notice(EXISTS);
-            return;
-        }
-        self.queue_downloads(std::iter::once(job));
     }
 
     fn queue_downloads(&mut self, jobs: impl IntoIterator<Item = Transfer>) {

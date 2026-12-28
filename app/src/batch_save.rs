@@ -20,6 +20,7 @@ enum Selection {
 pub(super) struct Batch {
     anime: Arc<Anime>,
     selection: Selection,
+    options: tracks::Selection,
     smart: bool,
     ahead: u8,
     limit_gb: u32,
@@ -219,7 +220,7 @@ impl Batch {
         if preview.files.is_empty() || self.scan.is_some() {
             return;
         }
-        if self.remember {
+        if self.remember && !app.lib.private {
             app.lib.download_folder = Some(dir.clone());
             app.dirty = true;
         }
@@ -233,14 +234,16 @@ impl Batch {
         );
         let jobs = preview.files.into_iter().map(|(name, item)| {
             let path = dir.join(name);
-            match item {
+            let mut job = match item {
                 Episode::Regular(n) => {
                     let mut job = Transfer::queued(path, Some((self.anime.clone(), n)), private);
                     job.allow_search = Some(automatic);
                     job
                 }
                 Episode::Edit(file) => Transfer::edited(file, path, private, None),
-            }
+            };
+            job.options = self.options;
+            job
         });
         app.queue_downloads(jobs);
     }
@@ -303,6 +306,7 @@ impl App {
         let mut batch = Batch {
             anime: anime.clone(),
             selection,
+            options: tracks::Selection::default(),
             smart: false,
             ahead: 2,
             limit_gb: self.smart_options(anime.id, self.edition.shown).1,
@@ -457,8 +461,30 @@ impl Batch {
         }
         if self.smart {
             smart::options(ui, &mut self.ahead, &mut self.limit_gb);
-        } else if self.controls(app, ui) {
-            self.preview = None;
+        } else {
+            if self.controls(app, ui) {
+                self.preview = None;
+            }
+            let auto = matches!(
+                self.selection,
+                Selection::Season {
+                    automatic: true,
+                    ..
+                }
+            );
+            ui.add_space(5.);
+            picker::controls(
+                ui,
+                &mut self.options,
+                if auto { "Automatic" } else { "Original" },
+                if auto {
+                    &[2160, 1440, 1080, 720, 480, 360]
+                } else {
+                    &[]
+                },
+                None,
+                &[],
+            );
         }
         ui.add_space(7.);
         ui.label(RichText::new("Download folder").font(chrome::bold(11.5)));
@@ -466,7 +492,10 @@ impl Batch {
             self.start(ui.ctx(), dir, &app.root);
         }
         self.check_folder();
-        if self.folder.is_some() && self.folder != app.lib.download_folder && self.existing.is_ok()
+        if !app.lib.private
+            && self.folder.is_some()
+            && self.folder != app.lib.download_folder
+            && self.existing.is_ok()
         {
             dialogs::switch(ui, "Use this folder by default", &mut self.remember);
         }

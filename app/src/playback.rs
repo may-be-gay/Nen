@@ -39,7 +39,7 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
-fn tool(name: &str) -> Result<std::path::PathBuf> {
+pub(crate) fn tool(name: &str) -> Result<std::path::PathBuf> {
     let path = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .with_file_name(name);

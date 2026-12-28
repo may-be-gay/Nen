@@ -137,6 +137,18 @@ impl App {
         }
     }
 
+    pub(super) fn paused_backdrop(ui: &Ui, frame: &TextureHandle) {
+        let bounds = ui.max_rect();
+        let dims = frame.size_vec2();
+        let scale = (bounds.width() / dims.x).min(bounds.height() / dims.y);
+        ui.painter().image(
+            frame.id(),
+            egui::Rect::from_center_size(bounds.center(), dims * scale),
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+            Color32::WHITE,
+        );
+    }
+
     pub(super) fn source_screen(&mut self, ctx: &Context) {
         let Some(previous) = &mut self.source_switch else {
             return;
@@ -175,15 +187,7 @@ impl App {
                 if starting {
                     Self::show_loading(ctx, ui);
                 } else if let Some(frame) = &previous.backdrop {
-                    let bounds = ui.max_rect();
-                    let dims = frame.size_vec2();
-                    let scale = (bounds.width() / dims.x).min(bounds.height() / dims.y);
-                    ui.painter().image(
-                        frame.id(),
-                        egui::Rect::from_center_size(bounds.center(), dims * scale),
-                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                        Color32::WHITE,
-                    );
+                    Self::paused_backdrop(ui, frame);
                 }
             });
         if let Some(dialog) = self.dialog {
