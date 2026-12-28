@@ -105,8 +105,10 @@ enum Msg {
     ),
     Labels(u64, crate::episodes::Labels),
     Episodes(u64, Vec<crate::episodes::Episode>),
+    EpisodeArtwork(u64, Vec<crate::episodes::Episode>),
     CachedTitle(u64, u32, Option<String>),
     Cover(u64, Option<egui::ColorImage>),
+    EpisodeStill(PathBuf, u64, bool),
     Local(u64, local::Snapshot),
 }
 #[derive(Clone)]
@@ -171,6 +173,7 @@ struct Playing {
     window_ready: bool,
     video_ready: bool,
     episode_panel_start: Option<u32>,
+    previews: player_tools::Previews,
     started: Instant,
     paused: bool,
     speed: f64,
@@ -526,6 +529,7 @@ impl App {
             && self.playing.is_none()
         {
             self.episode_data.pages.clear();
+            self.episode_data.artwork_requested = false;
             self.load_details(ctx, id, None, true);
         }
         ctx.request_repaint();
@@ -1038,56 +1042,65 @@ impl App {
         if self.pending.len() < 4
             && !self.failed.contains(&id)
             && !self.pending.contains(&id)
-            && [
-                "https://s4.anilist.co/",
-                "https://s5.anilist.co/",
-                "https://media.kitsu.io/",
-                "https://media.kitsu.app/",
-                "https://img1.ak.crunchyroll.com/",
-                "https://imgsrv.crunchyroll.com/",
-                "https://onepace.net/_next/image?url=%2F_next%2Fstatic%2Fmedia%2F",
-                "https://static.tvmaze.com/uploads/images/medium_landscape/",
-            ]
-            .iter()
-            .any(|prefix| url.starts_with(prefix))
+            && Self::picture_url(url)
         {
             let url = url.to_owned();
             let dir = self.root.join("covers");
             self.pending.insert(id);
             self.work(ui.ctx(), move || {
-                let path = dir.join(format!("{}.jpg", id & !(1u64 << 62)));
-                let decode = |b: &[u8]| {
-                    let mut reader = image::ImageReader::new(std::io::Cursor::new(b))
-                        .with_guessed_format()
-                        .ok()?;
-                    let mut limits = image::Limits::default();
-                    limits.max_image_width = Some(4096);
-                    limits.max_image_height = Some(4096);
-                    reader.limits(limits);
-                    let img = reader.decode().ok()?;
-                    let img = if id & (1u64 << 62) != 0 {
-                        img.thumbnail(28, 16).blur(2.6)
-                    } else if id & (1u64 << 63) != 0 {
-                        img.thumbnail(204, 306)
-                    } else {
-                        img.thumbnail(480, 720)
-                    }
-                    .to_rgba8();
-                    Some(egui::ColorImage::from_rgba_unmultiplied(
+                let img = Self::read_picture(&dir, id, &url).map(|img| {
+                    egui::ColorImage::from_rgba_unmultiplied(
                         [img.width() as usize, img.height() as usize],
                         img.as_raw(),
-                    ))
-                };
-                let img = fs::read(&path).ok().and_then(|b| decode(&b)).or_else(|| {
-                    let b = catalog::fetch(&url, None, &[]).ok()?;
-                    let img = decode(&b)?;
-                    let _ = fs::create_dir_all(dir);
-                    let _ = fs::write(path, b);
-                    Some(img)
+                    )
                 });
                 Msg::Cover(id, img)
             });
         }
+    }
+    fn picture_url(url: &str) -> bool {
+        [
+            "https://s4.anilist.co/",
+            "https://s5.anilist.co/",
+            "https://media.kitsu.io/",
+            "https://media.kitsu.app/",
+            "https://img1.ak.crunchyroll.com/",
+            "https://imgsrv.crunchyroll.com/",
+            "https://onepace.net/_next/image?url=%2F_next%2Fstatic%2Fmedia%2F",
+            "https://static.tvmaze.com/uploads/images/medium_landscape/",
+            "https://artworks.thetvdb.com/banners/",
+        ]
+        .iter()
+        .any(|prefix| url.starts_with(prefix))
+    }
+    fn read_picture(dir: &std::path::Path, id: u64, url: &str) -> Option<image::RgbaImage> {
+        let path = dir.join(format!("{}.jpg", id & !(1u64 << 62)));
+        let decode = |b: &[u8]| {
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(b))
+                .with_guessed_format()
+                .ok()?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(4096);
+            limits.max_image_height = Some(4096);
+            reader.limits(limits);
+            let img = reader.decode().ok()?;
+            let img = if id & (1u64 << 62) != 0 {
+                img.thumbnail(28, 16).blur(2.6)
+            } else if id & (1u64 << 63) != 0 {
+                img.thumbnail(204, 306)
+            } else {
+                img.thumbnail(480, 720)
+            }
+            .to_rgba8();
+            Some(img)
+        };
+        fs::read(&path).ok().and_then(|b| decode(&b)).or_else(|| {
+            let b = catalog::fetch(url, None, &[]).ok()?;
+            let img = decode(&b)?;
+            let _ = fs::create_dir_all(dir);
+            let _ = fs::write(path, b);
+            Some(img)
+        })
     }
     fn fetch_shelf(&mut self, ctx: &Context, name: &str, page: u32) {
         if self.shelf_pending.len() >= 3
@@ -1759,6 +1772,7 @@ impl App {
                     window_ready: false,
                     video_ready: false,
                     episode_panel_start: None,
+                    previews: Default::default(),
                     started: Instant::now(),
                     paused,
                     speed,
@@ -2006,6 +2020,11 @@ impl App {
                     self.refresh_play_plan();
                 }
                 Msg::Episodes(id, rows) => self.receive_episodes(id, rows),
+                Msg::EpisodeArtwork(id, rows)
+                    if self.selected.as_ref().is_some_and(|a| a.id == id) =>
+                {
+                    self.receive_episode_rows(id, rows, false);
+                }
                 Msg::CachedTitle(id, ep, title) => {
                     self.title_jobs = self.title_jobs.saturating_sub(1);
                     if let Some(title) = title
@@ -2017,6 +2036,7 @@ impl App {
                         self.send_video_heading();
                     }
                 }
+                Msg::EpisodeStill(dir, id, success) => self.receive_still(ctx, dir, id, success),
                 Msg::Cover(id, img) => {
                     self.pending.remove(&id);
                     if let Some(i) = img {
@@ -2547,7 +2567,11 @@ impl App {
                 }
             }
             msg if msg.starts_with("episodes:") => {
-                if let Ok(page) = msg[9..].parse() {
+                if let Some((page, count)) = msg[9..].split_once(':')
+                    && let (Ok(page), Ok(count)) = (page.parse(), count.parse::<u32>())
+                    && let Some(p) = &mut self.playing
+                {
+                    p.previews.count = count.clamp(1, 12);
                     self.episode_panel(ctx, page);
                 }
             }

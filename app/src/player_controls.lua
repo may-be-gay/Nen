@@ -48,7 +48,29 @@ end)
 local has_episodes=os.getenv("NEN_HAS_EPISODES")=="1"
 local personal=solo and options.private~="true"
 local can_report=torrent and options.together~="true" and options.private~="true"
+local mini,pinned=false,false
+local preview_dir, mpv = os.getenv("NEN_PREVIEWS"), os.getenv("NEN_PLAYER_PATH")
 local episodes,jump_digits,visible_rows=nil,"",1
+local stills={}
+local function episode_still(i,key,x,y)
+    -- Overlay 1 belongs to the scrubber. Each visible row has its own slot.
+    local previous=stills[i]
+    if preview_dir and type(key)=="string" and key:match("^%x+$") then
+        if not previous or previous.key~=key or previous.x~=x or previous.y~=y then
+            mp.commandv("overlay-add",10+i,x,y,preview_dir.."/ep-"..key..".bgra",0,"bgra",80,45,320)
+            stills[i]={key=key,x=x,y=y}
+        end
+    elseif previous then
+        mp.commandv("overlay-remove",10+i)
+        stills[i]=nil
+    end
+end
+local function clear_stills(count)
+    for i in pairs(stills) do if i>count then episode_still(i) end end
+end
+local function request_episodes(first)
+    action("episodes:"..first..":"..visible_rows)
+end
 mp.register_script_message("nen-episodes",function(data)
     if menu~="episodes" then return end
     local page=require("mp.utils").parse_json(data)
@@ -56,7 +78,10 @@ mp.register_script_message("nen-episodes",function(data)
 end)
 local numeric
 local function change_menu(next_menu)
-    if menu=="episodes" and next_menu~="episodes" then action("episodes-closed") end
+    if menu=="episodes" and next_menu~="episodes" then
+        clear_stills(0)
+        action("episodes-closed")
+    end
     numeric=nil
     if menu=="details" and next_menu~="details" then
         action("close-stats")
@@ -69,7 +94,9 @@ end
 function session.select_tab(queue)
     session.queue=queue and personal
     episodes,jump_digits=nil,""
-    action(session.queue and "queue:page:0" or "episodes:0")
+    clear_stills(0)
+    visible_rows=0
+    if session.queue then action("queue:page:0") end
 end
 local function open_episodes()
     if not has_episodes or not can_control then return end
@@ -81,7 +108,7 @@ local function page_episodes(amount)
     if not episodes then return end
     local first=math.min(math.max(1,episodes.total-visible_rows+1),math.max(1,episodes.start+amount))
     if first~=episodes.start then
-        if session.queue then action("queue:page:"..(first-1)) else action("episodes:"..first) end
+        if session.queue then action("queue:page:"..(first-1)) else request_episodes(first) end
     end
 end
 local function select_episode(n)
@@ -256,7 +283,6 @@ local function number_key(key)
 end
 
 -- Decode only after the pointer settles. Keep a bounded cache per episode.
-local preview_dir, mpv = os.getenv("NEN_PREVIEWS"), os.getenv("NEN_PLAYER_PATH")
 local frame, shown, request, changed_at, failed
 local render
 local cache, order = {}, {}
@@ -392,7 +418,6 @@ local function toggle_mute()
     volume_to(level()>0 and 0 or previous_volume)
 end
 local timer
-local mini,pinned=false,false
 local video_heading,video_subtitle
 mp.register_script_message("nen-heading",function(heading,subtitle)
     video_heading=heading:gsub("[%c]"," ")
@@ -434,6 +459,14 @@ local function fit_row(value, width, size)
         end
     end
     return value
+end
+local function episode_title(value,width)
+    local first=fit_row(value,width,13)
+    if first==value then return first end
+    local head=first:sub(1,-4)
+    local split=head:match("^.*()%s")
+    if not split or split<#head/2 then split=#head+1 end
+    return head:sub(1,split-1),fit_row(value:sub(split):gsub("^%s+",""),width,13)
 end
 -- The popup is separate from the fading toolbar. Cache its ASS drawing while
 -- the marker is active, including the label-dependent width of the button.
@@ -1115,11 +1148,16 @@ render=function()
             end)
         end
         if menu=="episodes" then
-            local l=math.max(12,right-(session.queue and 440 or 385))
+            local l=math.max(12,right-456)
             local top=small and 8 or 76
-            local row_h=session.queue and 51 or 36
-            visible_rows=math.max(1,math.min(12,math.floor((bottom-top-98)/row_h)))
+            local row_h=session.queue and 51 or 60
+            local capacity=math.max(1,math.min(12,math.floor((bottom-top-98)/row_h)))
+            if visible_rows~=capacity then
+                visible_rows=capacity
+                if not session.queue then request_episodes(episodes and episodes.start or 0) end
+            end
             local count=episodes and math.min(visible_rows,#episodes.rows) or 1
+            clear_stills((not session.queue and episodes) and count or 0)
             local compact_queue=session.queue and episodes and episodes.total<=count
             bottom=top+(compact_queue and (count==0 and 126 or 59+count*row_h) or 98+math.max(1,count)*row_h)
             panel(l,top)
@@ -1187,25 +1225,49 @@ render=function()
                         edit(55,"down","Move down","m 1 6 l 2 5 6 9 6 1 8 1 8 9 12 5 13 6 7 12",index+1<episodes.total)
                         edit(24,"remove","Remove","m 2 3 l 3 2 7 6 11 2 12 3 8 7 12 11 11 12 7 8 3 12 2 11 6 7",true)
                     else
-                    local n,title,status=item[1],item[2],item[3]
-                    local y=top+49+(i-1)*36
-                    local add=episodes.add and status~="Playing" and status~="Upcoming"
-                    local r=right-(add and 36 or 0)
-                    local over=mx>=l+7 and mx<r-7 and my>=y and my<y+34
-                    local ink=status=="Upcoming" and "998892" or "F2EBEE"
-                    if status=="Playing" or over then round(l+7,y,r-7,y+34,4,status=="Playing" and "594553" or "4C353B") end
-                    text(l+18,y+17,string.format("%02d",n),12,4,"Segoe UI Semibold","D0BDC9")
-                    local edge=r-(status=="" and 16 or 82)
-                    text(l+60,y+17,shorten(title~="" and title or ("Episode "..n),math.floor((edge-l-60)/7)),13,4,nil,ink,edge)
-                    if status~="" then text(r-17,y+17,status,11,6,nil,status=="Playing" and "B0D0C1" or "D0BDC9") end
-                    if status~="Upcoming" then hit(l+7,y,r-7,y+34,function() select_episode(n) end) end
-                    if add then
-                        if item[4] then
-                            text(right-22,y+17,"✓",15,5,"Segoe UI Symbol","B0D0C1")
-                        else
-                            button(right-38,y+2,right-7,y+32,"+",function() action("queue:add:"..n) end,false,true)
+                        local n,title,status=item[1],item[2],item[3]
+                        local y=top+49+(i-1)*row_h
+                        local cy=y+29
+                        local add=episodes.add and status~="Playing" and status~="Upcoming"
+                        local r=right-(add and 36 or 0)
+                        local over=mx>=l+7 and mx<r-7 and my>=y and my<y+row_h-2
+                        local ink=status=="Upcoming" and "998892" or "F2EBEE"
+                        if status=="Playing" or over then
+                            round(l+7,y,r-7,y+row_h-2,4,status=="Playing" and "594553" or "4C353B")
                         end
-                    end
+                        local x=l+17
+                        local image=not episodes["local"] and r-l>=254
+                        episode_still(i,image and item[5],x,y+6)
+                        if image then
+                            if not stills[i] then
+                                round(x,y+6,x+80,y+51,4,"2B1F21")
+                                text(x+40,cy,string.format("%02d",n),13,5,"Segoe UI Semibold","D0BDC9")
+                            end
+                            x=x+92
+                        end
+                        local edge=r-16
+                        local detail=(episodes["local"] and "File " or "Episode ")..n
+                        if status~="" then detail=detail.."  ·  "..status end
+                        local colour=status=="Playing" and "B0D0C1" or "D0BDC9"
+                        if title~="" then
+                            if item.width~=edge-x then
+                                item.width=edge-x
+                                item.title,item.second=episode_title(title,item.width)
+                            end
+                            text(x,cy-(item.second and 17 or 10),item.title,13,4,"Segoe UI Semibold",ink,edge)
+                            if item.second then text(x,cy-1,item.second,13,4,"Segoe UI Semibold",ink,edge) end
+                            text(x,cy+(item.second and 16 or 10),detail,12,4,nil,colour,edge)
+                        else
+                            text(x,cy,detail,13,4,"Segoe UI Semibold",status=="Playing" and colour or ink,edge)
+                        end
+                        if status~="Upcoming" then hit(l+7,y,r-7,y+row_h-2,function() select_episode(n) end) end
+                        if add then
+                            if item[4] then
+                                text(right-22,cy,"✓",15,5,"Segoe UI Symbol","B0D0C1")
+                            else
+                                button(right-38,cy-15,right-7,cy+15,"+",function() action("queue:add:"..n) end,false,true)
+                            end
+                        end
                     end
                 end
                 local first=episodes.start

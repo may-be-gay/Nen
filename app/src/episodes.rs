@@ -91,6 +91,51 @@ pub fn page(root: &Path, mal: u64, page: u32) -> Result<Vec<Episode>> {
     }
     Ok(rows)
 }
+// The mapping uses season-local keys even when the TV database has a
+// continuous broadcast number. Ignore specials and cross-series matches.
+pub fn episode_artwork(root: &Path, id: u64, mal: u64) -> Result<Vec<Episode>> {
+    crate::catalog::cached(root, &format!("artwork-{id}-{mal}"), 86400, || {
+        let body = fetch(
+            &format!("https://api.ani.zip/mappings?anilist_id={id}"),
+            None,
+            &[],
+        )?;
+        let data: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|err| err.to_string())?;
+        let map = &data["mappings"];
+        if map["anilist_id"] != id || (mal != 0 && map["mal_id"] != mal) {
+            return Err("Episode list does not match this anime.".into());
+        }
+        let rows = data["episodes"].as_object().ok_or("No episode data.")?;
+        Ok(rows
+            .iter()
+            .filter_map(|(key, e)| {
+                let number: u32 = key.parse().ok()?;
+                if number == 0
+                    || (e["episode"] != key.as_str() && e["episode"] != number)
+                    || (!e["tvdbShowId"].is_null() && e["tvdbShowId"] != map["thetvdb_id"])
+                {
+                    return None;
+                }
+                let thumbnail = e["image"]
+                    .as_str()
+                    .filter(|url| url.starts_with("https://artworks.thetvdb.com/banners/"))
+                    .unwrap_or_default();
+                let title = e["title"]["en"]
+                    .as_str()
+                    .and_then(valid_title)
+                    .unwrap_or_default();
+                Some(Episode {
+                    number,
+                    title: title.replace('`', "'"),
+                    thumbnail: thumbnail.to_owned(),
+                    filler: false,
+                })
+            })
+            .collect())
+    })
+}
+
 pub fn thumbnails(root: &Path, mal: u64, page: u32) -> Result<Vec<Episode>> {
     let dir = root.join("episodes");
     let path = dir.join(format!("{mal}-{page}-images.json"));
@@ -250,6 +295,7 @@ pub fn cached_title(root: &Path, id: u64, mut mal: u64, ep: u32, adult: bool) ->
 pub struct State {
     pub requested: bool,
     pub labels_requested: bool,
+    pub artwork_requested: bool,
     pub pages: HashSet<(u64, u32, bool)>,
     pub rows: HashMap<u32, Episode>,
     pub labels: Labels,

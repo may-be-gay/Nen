@@ -546,10 +546,14 @@ impl App {
         );
     }
 
+    pub(super) fn edit_key(url: &str) -> u64 {
+        // Separate edition stills from TV images. Reserve bit 62 for blur.
+        (1 << 63) | (1 << 61) | (egui::Id::new(url).value() & ((1 << 61) - 1))
+    }
+
     fn edit_preview(&mut self, ui: &Ui, rect: Rect, a: &Anime, edit: &Edit, watched: bool) {
         if let Some(url) = &edit.still {
-            // Separate edition stills from TV images. Reserve bit 62 for blur.
-            let key = (1 << 63) | (1 << 61) | (egui::Id::new(url).value() & ((1 << 61) - 1));
+            let key = Self::edit_key(url);
             if self.episode_preview(ui, rect, key, url, watched) {
                 return;
             }

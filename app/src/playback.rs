@@ -525,11 +525,14 @@ pub struct Player {
     pub process: Process,
     pub host: crate::video_host::VideoHost,
     commands: mpsc::Sender<Value>,
-    _scripts: tempfile::TempDir,
+    scripts: tempfile::TempDir,
     _network: Option<crate::network::Access>,
     pub events: mpsc::Receiver<Update>,
 }
 impl Player {
+    pub fn preview_dir(&self) -> &Path {
+        self.scripts.path()
+    }
     pub fn sender(&self) -> mpsc::Sender<Value> {
         self.commands.clone()
     }
@@ -883,7 +886,7 @@ impl Player {
         });
         Ok(Self {
             process: child,
-            _scripts: scripts,
+            scripts,
             _network: network,
             host,
             commands,

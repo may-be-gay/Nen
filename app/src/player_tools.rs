@@ -26,6 +26,39 @@ pub(super) struct ShortcutEditor {
     message: String,
 }
 
+#[derive(Default)]
+pub(super) struct Previews {
+    pub(super) count: u32,
+    pending: HashSet<u64>,
+    finished: HashMap<u64, bool>,
+}
+
+// mpv takes premultiplied BGRA. Keep the top crop used on the details page.
+fn player_still(image: &image::RgbaImage, blur: bool) -> Vec<u8> {
+    use image::imageops::{FilterType, crop_imm, resize};
+    let (w, h) = image.dimensions();
+    let zoom = if blur { 1.2 } else { 1.0 };
+    let width = ((w.min(h * 16 / 9) as f32 / zoom) as u32).max(1);
+    let height = ((h.min(w * 9 / 16) as f32 / zoom) as u32).max(1);
+    let crop = crop_imm(image, (w - width) / 2, 0, width, height);
+    let mut thumb = resize(&*crop, 80, 45, FilterType::Triangle);
+    for (x, y, pixel) in thumb.enumerate_pixels_mut() {
+        let dx = 3.5 - x.min(79 - x) as f32;
+        let dy = 3.5 - y.min(44 - y) as f32;
+        if dx > 0. && dy > 0. {
+            pixel[3] = (pixel[3] as f32 * (4.5 - dx.hypot(dy)).clamp(0., 1.)) as u8;
+        }
+        pixel.0.swap(0, 2);
+        let alpha = pixel[3] as u16;
+        if alpha < 255 {
+            for channel in &mut pixel.0[..3] {
+                *channel = ((*channel as u16 * alpha + 127) / 255) as u8;
+            }
+        }
+    }
+    thumb.into_raw()
+}
+
 fn virtual_key(key: egui::Key) -> Option<u16> {
     use egui::Key::*;
     match key {
@@ -239,6 +272,18 @@ impl App {
         }
     }
 
+    pub(super) fn receive_still(&mut self, ctx: &Context, dir: PathBuf, key: u64, ok: bool) {
+        let Some(p) = &mut self.playing else { return };
+        if p.player.preview_dir() != dir {
+            return;
+        }
+        p.previews.pending.remove(&key);
+        p.previews.finished.insert(key, ok);
+        if let Some(first) = p.episode_panel_start.filter(|&n| n > 0) {
+            self.episode_panel(ctx, first);
+        }
+    }
+
     pub(super) fn episode_panel(&mut self, ctx: &Context, start: u32) {
         self.personal.close_queue();
         let Some(p) = &self.playing else { return };
@@ -259,13 +304,53 @@ impl App {
                     (n as u32 + 1, self.local.files().count() as u32)
                 }),
         };
+        let count = p.previews.count.clamp(1, 12);
         let start = if start == 0 {
-            current.saturating_sub(2).max(1)
+            current.saturating_sub((count / 2).min(2)).max(1)
         } else {
             start.min(total)
+        }
+        .min(total.saturating_sub(count) + 1);
+        let end = start.saturating_add(count - 1).min(total);
+        let can_add = self.can_use_queue() && !matches!(p.item, Item::Local(_));
+        let mut rows = Vec::with_capacity(12);
+        let mut jobs = Vec::new();
+        let mut pages = std::collections::BTreeSet::new();
+        let mut preview = |id, number: Option<u32>, still: Option<&str>, watched| {
+            let exact = still
+                .filter(|url| Self::picture_url(url))
+                .map(|url| (self.preview_key(Self::edit_key(url), watched), url));
+            let (key, url) = exact
+                .filter(|(key, _)| p.previews.finished.get(key) != Some(&false))
+                .or_else(|| {
+                    let number = number?;
+                    if self.selected.as_ref()?.id != id {
+                        return None;
+                    }
+                    let row = self.episode_data.rows.get(&number);
+                    if row.is_none_or(|r| {
+                        !Self::picture_url(&r.thumbnail)
+                            || self.lib.episode_names
+                                && crate::episodes::valid_title(&r.title).is_none()
+                    }) {
+                        pages.insert(number.div_ceil(100));
+                    }
+                    let url = row?.thumbnail.as_str();
+                    Self::picture_url(url)
+                        .then(|| (self.preview_key(Self::tv_key(id, number), watched), url))
+                })?;
+            if let Some(ok) = p.previews.finished.get(&key) {
+                return ok.then(|| format!("{key:x}"));
+            }
+            if jobs.len() + p.previews.pending.len() < 3 && !p.previews.pending.contains(&key) {
+                jobs.push((key, url.to_owned()));
+            }
+            None
         };
-        let end = start.saturating_add(11).min(total);
-        let mut rows = vec![];
+        let mut push_row = |n: u32, title: &str, state: &str, image: Option<String>| {
+            let queued = can_add && self.queued_episode(&p.item, n);
+            rows.push(json!([n, title, state, queued, image]));
+        };
         match &p.item {
             Item::Edit(a, playing, _) => {
                 let entry = self.lib.entries.get(&a.id);
@@ -275,16 +360,19 @@ impl App {
                     } else {
                         self.pace_cuts().pick(&edits::catalog(a.id)[n as usize - 1])
                     };
+                    let watched = entry.is_some_and(|e| e.edits.finished(edit));
                     let state = if n == current {
                         "Playing"
-                    } else if entry.is_some_and(|e| e.edits.finished(edit)) {
+                    } else if watched {
                         "Watched"
                     } else if entry.is_some_and(|e| e.edits.records.contains_key(&edit.id)) {
                         "Resume"
                     } else {
                         ""
                     };
-                    rows.push(json!([n, edit.label(self.edit_titles(a.id, edit)), state]));
+                    let image =
+                        preview(a.id, edit.preview_episode(), edit.still.as_deref(), watched);
+                    push_row(n, &edit.label(self.edit_titles(a.id, edit)), state, image);
                 }
             }
             Item::Series(a, _) => {
@@ -296,11 +384,12 @@ impl App {
                         .then(|| self.episode_title(a.id, n))
                         .flatten()
                         .unwrap_or("");
+                    let watched = entry.is_some_and(|e| e.is_watched(n));
                     let state = if a.upcoming(n, now()) {
                         "Upcoming"
                     } else if n == current {
                         "Playing"
-                    } else if entry.is_some_and(|e| e.is_watched(n)) {
+                    } else if watched {
                         "Watched"
                     } else if entry
                         .and_then(|e| e.positions.get(&n))
@@ -310,15 +399,16 @@ impl App {
                     } else {
                         ""
                     };
-                    rows.push(json!([n, title, state]));
+                    push_row(n, title, state, preview(a.id, Some(n), None, watched));
                 }
             }
             Item::Local(path) if total == 1 => {
-                rows.push(json!([
+                push_row(
                     1,
-                    path.file_stem().unwrap_or_default().to_string_lossy(),
-                    "Playing"
-                ]));
+                    &path.file_stem().unwrap_or_default().to_string_lossy(),
+                    "Playing",
+                    None,
+                );
             }
             Item::Local(_) => {
                 for (index, file) in self
@@ -326,7 +416,7 @@ impl App {
                     .files()
                     .enumerate()
                     .skip((start - 1) as usize)
-                    .take(12)
+                    .take(count as usize)
                 {
                     let n = index as u32 + 1;
                     let name = if self.lib.spoiler_protection && n != current {
@@ -334,31 +424,55 @@ impl App {
                     } else {
                         file.file_stem().and_then(|v| v.to_str()).unwrap_or("")
                     };
-                    rows.push(json!([n, name, if n == current { "Playing" } else { "" }]));
+                    push_row(n, name, if n == current { "Playing" } else { "" }, None);
                 }
             }
         }
-        let can_add = self.can_use_queue() && !matches!(p.item, Item::Local(_));
-        if can_add {
-            for (n, row) in (start..=end).zip(&mut rows) {
-                row[3] = json!(self.queued_episode(&p.item, n));
-            }
-        }
-        let page = json!({"current":current,"start":start,"total":total,"rows":rows,"add":can_add});
+        let page = json!({"current":current,"start":start,"total":total,"rows":rows,"add":can_add,
+                          "local":matches!(p.item, Item::Local(_))});
         let _ = p
             .player
             .control(json!(["script-message", "nen-episodes", page.to_string()]));
-        if self.lib.episode_names
-            && let Item::Series(a, _) = &p.item
-            && a.mal != 0
-            && let Some(a) = self.selected.clone().filter(|s| s.id == a.id)
-        {
-            for page in start.div_ceil(100)..=end.div_ceil(100) {
-                self.episode_page(ctx, &a, page, true);
-            }
-        }
+        let dir = p.player.preview_dir().to_owned();
         if let Some(p) = &mut self.playing {
             p.episode_panel_start = Some(start);
+            jobs.retain(|(key, _)| p.previews.pending.insert(*key));
+        }
+        for (key, url) in jobs {
+            let dir = dir.clone();
+            let covers = self.root.join("covers");
+            self.work(ctx, move || {
+                let ok = Self::read_picture(&covers, key, &url).is_some_and(|img| {
+                    fs::write(
+                        dir.join(format!("ep-{key:x}.bgra")),
+                        player_still(&img, key & (1 << 62) != 0),
+                    )
+                    .is_ok()
+                });
+                Msg::EpisodeStill(dir, key, ok)
+            });
+        }
+        if !pages.is_empty()
+            && let Some(a) = self.selected.clone()
+        {
+            if a.id != 0 && !self.episode_data.artwork_requested {
+                self.episode_data.artwork_requested = true;
+                let (id, mal) = (a.id, a.mal);
+                let root = self.root.clone();
+                self.work(ctx, move || {
+                    Msg::EpisodeArtwork(
+                        id,
+                        crate::episodes::episode_artwork(&root, id, mal).unwrap_or_default(),
+                    )
+                });
+            }
+            if a.mal == 0 {
+                self.request_details(ctx, a.id, None);
+            } else {
+                for page in pages {
+                    self.episode_page(ctx, &a, page, false);
+                }
+            }
         }
     }
     pub(super) fn choose_episode(&mut self, ctx: &Context, n: u32) {

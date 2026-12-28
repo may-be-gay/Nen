@@ -663,6 +663,18 @@ impl App {
         }
     }
 
+    pub(super) fn preview_key(&self, id: u64, watched: bool) -> u64 {
+        if (self.lib.blur_unwatched || self.lib.spoiler_protection) && !watched {
+            id | (1u64 << 62)
+        } else {
+            id
+        }
+    }
+
+    pub(super) fn tv_key(id: u64, n: u32) -> u64 {
+        (1u64 << 63) | ((id & 0x3fff_ffff) << 32) | n as u64
+    }
+
     pub(super) fn episode_preview(
         &mut self,
         ui: &Ui,
@@ -671,8 +683,8 @@ impl App {
         url: &str,
         watched: bool,
     ) -> bool {
-        let blur = (self.lib.blur_unwatched || self.lib.spoiler_protection) && !watched;
-        let key = if blur { id | (1u64 << 62) } else { id };
+        let key = self.preview_key(id, watched);
+        let blur = key != id;
         if !self.covers.contains_key(&key) {
             chrome::icon(ui, "Player", rect.center(), ui.visuals().weak_text_color());
         }
@@ -684,7 +696,7 @@ impl App {
     }
 
     pub(super) fn tv_preview(&mut self, ui: &Ui, rect: Rect, a: &Anime, n: u32, watched: bool) {
-        let id = (1u64 << 63) | ((a.id & 0x3fff_ffff) << 32) | n as u64;
+        let id = Self::tv_key(a.id, n);
         let url = self
             .episode_data
             .rows
