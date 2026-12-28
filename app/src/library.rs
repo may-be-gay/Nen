@@ -297,7 +297,8 @@ pub struct Library {
     pub audio: String,
     pub series_audio: BTreeMap<u64, String>,
     pub source_provider: String,
-    pub volume: u8,
+    pub volume: u16,
+    pub max_volume: u16,
     pub lists: Vec<String>,
     pub pin: bool,
     pub shelves: Vec<String>,
@@ -391,6 +392,7 @@ impl Default for Library {
             series_audio: Default::default(),
             source_provider: "all".into(),
             volume: 80,
+            max_volume: 200,
             lists: vec![],
             pin: false,
             shelves: vec![],
@@ -507,6 +509,8 @@ impl Library {
             ));
         }
         lib.seek_seconds = lib.seek_seconds.clamp(1, 60);
+        lib.max_volume = lib.max_volume.clamp(100, 1000);
+        lib.volume = lib.volume.min(lib.max_volume);
         for id in [crate::edits::ONE_PIECE, crate::edits::BLEACH] {
             if let Some(entry) = lib.entries.get_mut(&id)
                 && entry.anime.id == id

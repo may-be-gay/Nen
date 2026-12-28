@@ -474,7 +474,7 @@ pub enum Update {
     Buffering(bool),
     Position(f64),
     Action(String),
-    Volume(u8),
+    Volume(u16),
     Duration(f64),
     End,
     Error(String),
@@ -616,7 +616,8 @@ impl Player {
             "--script-opts=nen-series={},nen-skip_themes={},nen-skip_recaps={},nen-together={},nen-private={},nen-next={},nen-seek_seconds={},nen-speed_slider={}",
             series, choice.skip_themes.unwrap_or(settings.skip_themes), choice.skip_recaps.unwrap_or(settings.skip_recaps), together, settings.private, next, settings.seek_seconds, settings.speed_slider
         ))
-        .arg(format!("--volume={}", settings.volume))
+        .arg(format!("--volume-max={}", settings.max_volume))
+        .arg(format!("--volume={}", settings.volume.min(settings.max_volume)))
         .arg(format!("--input-ipc-server={pipe}"));
         if edited {
             c.env("NEN_EDIT", "1")
@@ -856,7 +857,7 @@ impl Player {
                     (Some("property-change"), Some("time-pos"), Some(n)) => Update::Position(n),
                     (Some("property-change"), Some("duration"), Some(n)) => Update::Duration(n),
                     (Some("property-change"), Some("volume"), Some(n)) => {
-                        Update::Volume(n.round().clamp(0., 100.) as u8)
+                        Update::Volume(n.round().clamp(0., 1000.) as u16)
                     }
                     (Some("client-message"), _, _) if v["args"][0] == "nen-control" => {
                         let action = v["args"][1].as_str().unwrap_or_default();

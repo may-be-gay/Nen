@@ -2234,6 +2234,7 @@ impl App {
                     }
                     Update::Buffering(v) => p.buffering = v,
                     Update::Volume(v) => {
+                        let v = v.min(self.lib.max_volume);
                         if self.lib.volume != v {
                             self.lib.volume = v;
                             self.dirty = true;

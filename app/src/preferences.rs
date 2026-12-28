@@ -233,6 +233,31 @@ impl App {
             self.dirty |= switch(ui, name, v);
         }
         ui.add_space(10.);
+        let limit = l.max_volume;
+        let step = step_control(ui, "Maximum volume", limit > 100, limit < 1000, |ui, r| {
+            let field = r.shrink2(vec2(34., 2.));
+            ui.scope(|ui| {
+                ui.style_mut().visuals.button_frame = false;
+                ui.style_mut().visuals.text_edit_bg_color = Some(ui.visuals().panel_fill);
+                ui.style_mut().visuals.selection.stroke.width = 0.;
+                ui.put(
+                    field,
+                    egui::DragValue::new(&mut l.max_volume)
+                        .range(100..=1000)
+                        .suffix("%")
+                        .update_while_editing(false),
+                )
+                .on_hover_text("Click to enter 100–1000%. High volume can distort the sound.");
+            });
+        });
+        if step != 0 {
+            l.max_volume = (i32::from(limit) + i32::from(step) * 25).clamp(100, 1000) as u16;
+        }
+        if l.max_volume != limit {
+            l.volume = l.volume.min(l.max_volume);
+            self.dirty = true;
+        }
+        ui.add_space(6.);
         self.dirty |= stepper(
             ui,
             "Arrow key seek interval",
@@ -662,12 +687,7 @@ fn stepper(
 }
 
 fn step_buttons(ui: &mut Ui, label: &str, text: String, decrease: bool, increase: bool) -> i8 {
-    let mut change = 0;
-    ui.vertical(|ui| {
-        ui.set_width(140.);
-        caption(ui, label);
-        let (r, _) = ui.allocate_exact_size(vec2(140., 32.), egui::Sense::hover());
-        ui.painter().rect_filled(r, 16, ui.visuals().panel_fill);
+    step_control(ui, label, decrease, increase, |ui, r| {
         ui.painter().text(
             r.center(),
             egui::Align2::CENTER_CENTER,
@@ -675,6 +695,23 @@ fn step_buttons(ui: &mut Ui, label: &str, text: String, decrease: bool, increase
             chrome::bold(11.),
             ui.visuals().text_color(),
         );
+    })
+}
+
+fn step_control(
+    ui: &mut Ui,
+    label: &str,
+    decrease: bool,
+    increase: bool,
+    center: impl FnOnce(&mut Ui, egui::Rect),
+) -> i8 {
+    let mut change = 0;
+    ui.vertical(|ui| {
+        ui.set_width(140.);
+        caption(ui, label);
+        let (r, _) = ui.allocate_exact_size(vec2(140., 32.), egui::Sense::hover());
+        ui.painter().rect_filled(r, 16, ui.visuals().panel_fill);
+        center(ui, r);
         for (left, text) in [(true, "−"), (false, "+")] {
             let rect = egui::Rect::from_min_size(
                 if left {

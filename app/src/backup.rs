@@ -191,7 +191,7 @@ fn convert(backup: Backup, mut saved: BTreeMap<u64, BTreeMap<u32, Value>>) -> io
         .filter(|(id, n)| *id > 0 && n.unsigned_abs() <= 10_000)
         .collect();
     if let Some(volume) = backup.volume {
-        lib.volume = volume.round().clamp(0., 100.) as u8;
+        lib.volume = volume.round().clamp(0., 100.) as u16;
     }
     Ok(lib)
 }

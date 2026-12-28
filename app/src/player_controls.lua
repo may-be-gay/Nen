@@ -393,12 +393,19 @@ end
 local opacity,last=1,activity
 local toast,slider={until_time=0},{until_time=0}
 local previous_volume=100
+local volume_max=mp.get_property_number("volume-max",100)
+-- Keep normal volume easy to select even with a very high custom limit.
+local function volume_fraction(v)
+    if volume_max<=200 then return v/volume_max end
+    if v<=100 then return v/200 end
+    return .5+(v-100)/((volume_max-100)*2)
+end
 local function level()
-    return mp.get_property_native("mute") and 0 or math.min(100,mp.get_property_number("volume",80))
+    return mp.get_property_native("mute") and 0 or math.min(volume_max,mp.get_property_number("volume",80))
 end
 local function volume_to(value,feedback)
     local before=level()
-    local volume=math.min(100,math.max(0,math.floor(value+.5)))
+    local volume=math.min(volume_max,math.max(0,math.floor(value+.5)))
     if before>0 and before~=volume then previous_volume=before end
     -- Set the level before clearing mute so there is no burst of sound.
     mp.set_property_number("volume",volume)
@@ -1026,7 +1033,7 @@ render=function()
     icon(mute_x,row,"Mute",toggle_mute)
     local volume=level()
     rect(vx,row-2,vx+volume_width,row+2,"FFFFFF",175)
-    thumb(vx,volume_width,row,volume/100,"EFF7F4")
+    thumb(vx,volume_width,row,volume_fraction(volume),"EFF7F4")
     local toast_alpha=feedback_opacity(toast,now)
     local slider_alpha=feedback_opacity(slider,now)
     local normal=opacity
@@ -1045,13 +1052,18 @@ render=function()
         if not reduced_motion and now-toast.change<.1 then
             width=toast.from+(volume-toast.from)*ease((now-toast.change)/.1)
         end
-        if width>0 then rect(x+12,113,x+12+width*1.14,117,"B0D0C1") end
+        if width>0 then rect(x+12,113,x+12+volume_fraction(width)*114,117,"B0D0C1") end
     end
     opacity=normal
     if timer and not reduced_motion and ((toast_alpha>0 and (toast_alpha<1 or now-toast.change<.1))
         or (slider_alpha>0 and slider_alpha<1)) then timer.timeout=1/60 end
     local function set_volume(x)
-        volume_to(slider_fraction(x,vx,volume_width)*100,"slider")
+        local f=slider_fraction(x,vx,volume_width)
+        local value=f*volume_max
+        if volume_max>200 then
+            value=f<=.5 and f*200 or 100+(f-.5)*2*(volume_max-100)
+        end
+        volume_to(value,"slider")
     end
     hit(vx-4,row-14,vx+volume_width+4,row+14,set_volume,true)
     local function toggle(key) change_menu(menu~=key and key or nil) end
