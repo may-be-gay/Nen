@@ -518,9 +518,8 @@ local function select_track(track,index,subtitles)
 end
 
 local function restore_track(kind,property,preference)
-    if not preference or preference=="" or preference=="off" then return end
-    mp.register_event("file-loaded",function()
-        local wanted=require("mp.utils").parse_json(preference)
+    local function apply(choice)
+        local wanted=require("mp.utils").parse_json(choice)
         if type(wanted)~="table" then return end
         local best,score,index=nil,0,0
         for _,track in ipairs(mp.get_property_native("track-list",{})) do
@@ -543,7 +542,11 @@ local function restore_track(kind,property,preference)
             end
         end
         if best then mp.set_property_number(property,best) end
-    end)
+    end
+    if kind=="audio" then mp.register_script_message("nen-source-audio",apply) end
+    if preference and preference~="" and preference~="off" then
+        mp.register_event("file-loaded",function() apply(preference) end)
+    end
 end
 restore_track("sub","sid",os.getenv("NEN_SUBTITLE_CHOICE"))
 restore_track("audio","aid",os.getenv("NEN_AUDIO_CHOICE"))

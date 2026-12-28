@@ -785,11 +785,31 @@ impl App {
         self.prepare(&hash, download, None);
         true
     }
+    // The language picked for this source overrides a remembered track for
+    // this playback only. "All languages" and "Not specified" keep the default.
+    fn source_audio_choice(&self) -> Option<String> {
+        if self.dialog != Some(Dialog::Sources) {
+            return None;
+        }
+        catalog::sources::LANGUAGES
+            .iter()
+            .find(|(_, name)| *name == self.source_language)
+            .map(|(_, name)| serde_json::json!({"lang": name}).to_string())
+    }
     fn prepare(&mut self, hash: &str, download_id: Option<u64>, index: Option<usize>) {
         if self
             .switching_hash()
             .is_some_and(|current| current.eq_ignore_ascii_case(hash))
         {
+            if let Some(audio) = self.source_audio_choice()
+                && let Some(previous) = &self.source_switch
+            {
+                let _ = previous.original.player.control(serde_json::json!([
+                    "script-message",
+                    "nen-source-audio",
+                    audio
+                ]));
+            }
             self.return_to_source();
             return;
         }
@@ -893,7 +913,9 @@ impl App {
         self.notice = message;
     }
     fn sources(&mut self, ctx: &Context) {
+        let language = std::mem::take(&mut self.source_language);
         self.search_sources(ctx, Dialog::Sources);
+        self.source_language = language;
     }
     fn search_sources(&mut self, ctx: &Context, dialog: Dialog) {
         self.cancel_source();
@@ -1687,6 +1709,7 @@ impl App {
             self.playback.restore(&self.lib, item.series_id());
         }
         let speed = self.together.rate().unwrap_or(self.playback.speed);
+        let source_audio = self.source_audio_choice();
         let episodes = match &item {
             Item::Edit(..) => true,
             Item::Series(a, _) => a.row_count() > 1,
@@ -1702,7 +1725,7 @@ impl App {
                 start: pos,
                 speed,
                 subtitle: self.playback.subtitle.as_deref(),
-                audio: self.playback.audio.as_deref(),
+                audio: source_audio.as_deref().or(self.playback.audio.as_deref()),
                 adjustments: self.lib.private.then_some(&self.playback.adjustments),
                 episodes: episodes || self.can_use_queue(),
                 series_id: item.series_id(),
@@ -1716,6 +1739,7 @@ impl App {
         ) {
             Ok(player) => {
                 self.recovery.reset_clock();
+                self.source_language.clear();
                 self.dialog = None;
                 self.playing = Some(Playing {
                     player,

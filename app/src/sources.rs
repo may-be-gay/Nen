@@ -31,7 +31,8 @@ fn normalized(s: &str) -> String {
     let s = re!(r"\b(\d{1,2})x(\d{2,4})\b").replace_all(&s, "s$1 e$2");
     let s = re!(r"\bs(\d{1,2})e(\d{1,4})").replace_all(&s, "s$1 e$2");
     let s = re!(r"\b0*(\d{1,2})(?:st|nd|rd|th)[. -]+season\b").replace_all(&s, "s$1");
-    let s = re!(r"\b(?:season[. -]*|s)0*(\d{1,2})\b").replace_all(&s, "s$1");
+    let s = re!(r"\bseasons +(\d{1,2})\s*[-–]\s*(\d{1,2})\b").replace_all(&s, "s$1-s$2");
+    let s = re!(r"\b(?:season[. -]*|s)0*(\d{1,2})(?:v\d+)?\b").replace_all(&s, "s$1");
     re!(r"\b(?:part|cour|p)[.\s-]*0*(\d{1,2})\b")
         .replace_all(&s, "part $1")
         .into_owned()
@@ -94,10 +95,10 @@ fn base(s: &str) -> String {
     )
 }
 fn fractional_episode(s: &str) -> bool {
-    re!(r"(?:^|\s-\s+|\[|\bs\d{1,2}\s+|\b(?:ep?(?:isode)?)\s*)\d{1,4}[.,]\d\b").is_match(s)
+    re!(r"(?:^|\s-\s+|\[|\bs\d{1,2}\s+|\bep?(?:isodes?)?\s*)\d{1,4}[.,]\d\b").is_match(s)
 }
 fn season_range() -> &'static Regex {
-    re!(r"\bs(\d{1,2})(?:\s*[-+]\s*s|-)(\d{1,2})\b")
+    re!(r"\bs(\d{1,2})(?:\s*[-+]\s*s|[-+])(\d{1,2})\b")
 }
 
 fn ova(text: &str) -> bool {
@@ -111,16 +112,22 @@ fn supplemental(text: &str) -> bool {
 // A collection may list its extras in the root. The actual subdirectory
 // still decides whether each file belongs to the main series.
 fn includes_extras(text: &str) -> bool {
-    re!(r"\b(?:s\d{1,2}|tv|series|\d{1,4}\s*[-~]\s*\d{1,4})\b.*(?:[+&]|\bincl(?:udes|uding)?\b).*\b(?:movies?|films?|ovas?|oavs?|oads?|specials?|extras?)\b").is_match(text)
+    re!(r"\b(?:s\d{1,2}|tv|series|\d{1,4}\s*[-~]\s*\d{1,4})\b.*(?:[+&]|\bincl(?:udes|uding)?\b).*\b(?:movies?|films?|ovas?|oavs?|oads?|specials?|sp\d*|extras?)\b").is_match(text)
 }
 fn episode(s: &str) -> Option<(u32, u32)> {
-    let s = re!(r"\b(?:part \d{1,2}|s\d{1,2}(?:(?:\s*-\s*s|-)\d{1,2})?)\b").replace_all(s, " ");
-    if let Some(c) = re!(r"\b(?:ep? ?)?(\d{1,4})\s*[-~–]\s*(?:ep? ?)?(\d{1,4})\b").captures(&s) {
+    let s =
+        re!(r"\b(?:part \d{1,2}|s\d{1,2}(?:(?:\s*[-+]\s*s|[-+])\d{1,2})?)\b").replace_all(s, " ");
+    if let Some(c) =
+        re!(r"\b(?:ep? ?)?(\d{1,4})(?:\s*[-~–]\s*|\s+(?:to|through)\s+)(?:ep? ?)?(\d{1,4})\b")
+            .captures(&s)
+        // A numeric title such as "S01E36 - 1.28" is not a range.
+        && !re!(r"^[.,]\d").is_match(&s[c.get(0)?.end()..])
+    {
         return Some((c[1].parse().ok()?, c[2].parse().ok()?));
     }
     // An explicit episode wins over a number in the title (e.g. 86).
     let n = number(
-        re!(r"\b(?:ep(?:isode)?|e)[. -]*(\d{1,4})(?:v\d+|[ab])?\b"),
+        re!(r"\b(?:ep(?:isodes?)?|e)[. -]*(\d{1,4})(?:v\d+|[ab])?\b"),
         &s,
     )
     .or_else(|| number(re!(r"\[(\d{1,3})(?:v\d+)?\]"), &s))
@@ -145,7 +152,6 @@ struct Series {
     part: Option<u32>,
     split: u32,
     stage: u32,
-    continuous: u32,
     episodes: u32,
     packed_count: u32,
     feature: bool,
@@ -156,6 +162,10 @@ struct Series {
 struct Identity {
     names: Vec<String>,
     related: Vec<String>,
+    continuous: u32,
+    other_season_years: Vec<u32>,
+    one_piece: bool,
+    full_run_year: Option<u32>,
     movie: bool,
     special: bool,
     ova_series: bool,
@@ -175,6 +185,44 @@ fn movie_suffix(tail: &str) -> bool {
 }
 
 impl Identity {
+    // A partial second season can use continuous numbering. Require an
+    // explicit season and numbers outside its local range. A complete
+    // season can also prove the offset from the file list alone.
+    fn absolute_range(&self, season: Option<u32>, count: u32, first: u32, last: u32) -> bool {
+        season == Some(2)
+            && self.continuous != 0
+            && first > self.continuous
+            && first <= last
+            && last <= self.continuous.saturating_add(count)
+            && (first > count || last - self.continuous == count && first - self.continuous == 1)
+    }
+
+    // Some dubs identify the season only by year, e.g. "Show (2019) - 05".
+    // A year before an explicit season tag can be the series premiere year.
+    fn other_season_year(&self, title: &str) -> bool {
+        !self.other_season_years.is_empty()
+            && number(
+                re!(r"\(((?:19|20)\d{2})\)\s*-\s*(?:ep? ?)?\d{1,4}\b"),
+                title,
+            )
+            .is_some_and(|year| self.other_season_years.contains(&year))
+    }
+
+    fn normalize(&self, text: &str) -> String {
+        let s = normalized(text);
+        // Some One Piece releases use an arc season and an absolute TV number,
+        // e.g. "Egghead Island (1089-1122) - S14E1117". The arc is not a file
+        // range. Keep season zero and season-relative numbers like S23E08 intact.
+        if self.one_piece {
+            return re!(
+                r"(?:\(\d{1,4}\s*-\s*(?:\d{1,4}|current)\)\s*-\s*)?\bs[1-9]\d? e([1-9]\d{3})\b"
+            )
+            .replace_all(&s, "s1 e$1")
+            .into_owned();
+        }
+        s
+    }
+
     fn file_season(&self, text: &str) -> Option<u32> {
         if let Some(n) = season(text) {
             return Some(n);
@@ -192,6 +240,9 @@ impl Identity {
     // Compare whole title prefixes. A spin-off may contain the full parent
     // title elsewhere in its name. The longest catalog name takes priority.
     fn title(&self, text: &str) -> Option<bool> {
+        if self.other_season_year(text) {
+            return None;
+        }
         let text = clean(text);
         let own = self
             .names
@@ -291,10 +342,11 @@ impl Series {
         let mut split = 0;
         let mut offset = 0;
         let mut continuous = 0;
-        let mut previous = a
-            .related
-            .iter()
-            .filter(|(relation, b)| relation == "PREQUEL" && b.episodes > 0);
+        let mut previous = a.related.iter().filter(|(relation, b)| {
+            relation == "PREQUEL"
+                && b.episodes > 0
+                && (season != Some(2) || a.format != "TV" || b.format == "TV" && b.total_known)
+        });
         if let Some((_, b)) = previous.next()
             && previous.next().is_none()
         {
@@ -329,6 +381,15 @@ impl Series {
             .map(|s| clean(s))
             .filter(|s| !s.is_empty())
             .collect();
+        // Some releases use only the English half of "English: Japanese".
+        // Require the other half to be a complete catalog alias.
+        if a.format == "TV"
+            && let Some((short, suffix)) = titles[0].split_once(": ")
+            && primary.get(1).is_some_and(|n| clean(n) == clean(suffix))
+            && !clean(short).is_empty()
+        {
+            names.push(clean(short));
+        }
         if split > 0 || p == Some(1) {
             names.extend(
                 primary
@@ -353,6 +414,27 @@ impl Series {
         names.sort_by_key(|s| Reverse(s.len()));
         let movie = a.format == "MOVIE";
         let identity = Arc::new(Identity {
+            continuous,
+            one_piece: a.id == crate::edits::ONE_PIECE,
+            other_season_years: a
+                .related
+                .iter()
+                .filter_map(|(relation, other)| {
+                    (a.format == "TV"
+                        && other.format == "TV"
+                        && matches!(relation.as_str(), "PREQUEL" | "SEQUEL")
+                        && other.year != 0
+                        && other.year != a.year)
+                        .then_some(other.year)
+                })
+                .collect(),
+            full_run_year: (a.format == "TV"
+                && a.total_known
+                && a.episodes >= 100
+                && season.is_none()
+                && p.is_none()
+                && current_stage.is_none())
+            .then_some(a.year),
             names: names
                 .iter()
                 .chain(bases.iter().filter(|_| !movie))
@@ -384,7 +466,6 @@ impl Series {
             part: p,
             split,
             stage: offset,
-            continuous,
             episodes: a.episodes,
             packed_count,
             feature: movie
@@ -395,12 +476,11 @@ impl Series {
         }
     }
 
-    fn target(&self, title: &str, ep: u32) -> Option<Target> {
-        let s = normalized(title);
-        if fan_edit(&s) {
+    fn target(&self, normalized_title: &str, ep: u32) -> Option<Target> {
+        if fan_edit(normalized_title) || self.identity.other_season_year(normalized_title) {
             return None;
         }
-        let s = strip_group(&s);
+        let s = strip_group(normalized_title);
         if self.identity.ova_series && !ova(s) {
             return None;
         }
@@ -420,10 +500,22 @@ impl Series {
         let collection = range.is_some() || re!(r"\b(?:complete|collection|batch)\b").is_match(s);
         let allow_base = self.season.is_some() && (season(s) == self.season || collection);
         let allowed_suffix = re!(
-            r"^ (?:\d|e(?:p(?:isode)?)? ?\d|s\d|batch\b|complete\b|collection\b|remaster\b|hybrid\b|bd\b|bdrip\b|blu ray\b|bluray\b|dvd\b|dvdrip\b|web\b|dual\b|multi|hevc\b|x26[45]\b|mkv\b|mp4\b)"
+            r"^ (?:\d|e(?:p(?:isodes?)?)? ?\d|s\d|batch\b|complete\b|collection\b|remaster\b|hybrid\b|bd\b|bdrip\b|blu ray\b|bluray\b|dvd\b|dvdrip\b|web\b|dual\b|multi|hevc\b|x26[45]\b|mkv\b|mp4\b)"
         );
         let suffix = s.split(" / ").find_map(|part| {
-            let name = clean(part);
+            // A bilingual pack may list two complete names before the tags.
+            // Only drop the first name when both match this catalog entry.
+            let mut name = clean(part);
+            if !self.feature
+                && let Some((first, rest)) =
+                    part.split_once(" | ").or_else(|| part.split_once(" ("))
+                && self.names.contains(&clean(first))
+            {
+                let rest = clean(rest);
+                if self.names.iter().any(|n| starts_with_title(&rest, n)) {
+                    name = rest;
+                }
+            }
             self.names
                 .iter()
                 .chain(self.bases.iter().filter(|_| allow_base))
@@ -432,7 +524,10 @@ impl Series {
                     if self.identity.movie {
                         movie_suffix(tail)
                     } else {
-                        tail.is_empty() || allowed_suffix.is_match(tail)
+                        tail.is_empty()
+                            || allowed_suffix.is_match(tail)
+                            || self.identity.one_piece
+                                && re!(r"^ egghead(?: island)? episodes? \d{4}\b").is_match(tail)
                     }
                 })
                 .map(str::to_owned)
@@ -457,12 +552,16 @@ impl Series {
             offset = self.split;
         }
         if let Some((start, end)) = numbers {
-            if start > self.episodes
-                && self.episodes > 0
-                && self.continuous > 0
-                && start == ep.saturating_add(self.continuous)
+            if self
+                .identity
+                .absolute_range(season(s), self.episodes, start, end)
+                || start > self.episodes
+                    && self.episodes > 0
+                    && self.identity.continuous > 0
+                    && start == end
+                    && start == ep.saturating_add(self.identity.continuous)
             {
-                offset = self.continuous;
+                offset = self.identity.continuous;
             }
             if !(start..=end).contains(&ep.checked_add(offset)?)
                 && !(self.feature && start == end && (1900..=2100).contains(&start))
@@ -512,7 +611,78 @@ pub struct Target {
     split: u32,
 }
 impl Target {
+    // Some distributors split a single long TV run into season folders.
+    // Require one numbered file per catalog episode, in season order, before
+    // trusting "S09E17 - 184", "S09E17 (184)" or "Season 09/Show - 184".
+    fn full_run_file(&self, files: &[(usize, String)]) -> Option<usize> {
+        let year = self.identity.full_run_year?;
+        if files.len() < self.count as usize {
+            return None;
+        }
+        let year = format!(" ({year})");
+        let mut seasons = vec![0; self.count as usize];
+        let mut selected = None;
+        for (index, path) in files {
+            let path = normalized(path);
+            let mut dirs = path.rsplit(['/', '\\']);
+            let file = strip_group(dirs.next()?);
+            let Some(folder) = dirs.clone().next().map(strip_group) else {
+                continue;
+            };
+            let Some(tag) = re!(r"^(?:(.+) )?s([1-9]\d?)\b").captures(folder) else {
+                continue;
+            };
+            let season = tag[2].parse::<u32>().ok()?;
+            if tag
+                .get(1)
+                .is_some_and(|s| !self.identity.names.contains(&clean(s.as_str())))
+                || fan_edit(&path)
+                || dirs.any(|d| {
+                    (supplemental(d)
+                        || re!(r"\b(?:extras?|bonus|samples?|previews?)\b").is_match(d))
+                        && !includes_extras(d)
+                })
+            {
+                continue;
+            }
+            // Read the first number after the series name. The episode title
+            // itself can contain another number, as in "290 - Power Episode 1".
+            let parts = re!(r"^(.+?)(?: - | episode )(?:s(\d+) e\d{1,4}(?:v\d+)? (?:- |\())?(\d{1,4})(?:[- )]|\.[a-z])")
+                .captures(file)?;
+            let name = &parts[1];
+            let name = clean(name.strip_suffix(&year).unwrap_or(name));
+            if !self.identity.names.contains(&name) {
+                return None;
+            }
+            if let Some(tag) = parts.get(2)
+                && tag.as_str().parse::<u32>().ok()? != season
+            {
+                return None;
+            }
+            let n = parts[3].parse::<u32>().ok()?;
+            let slot = seasons.get_mut(n.checked_sub(1)? as usize)?;
+            // A duplicate encode elsewhere in a pack does not make this
+            // episode ambiguous. Never choose between two copies of this one.
+            if *slot != 0 && *slot != season || n == self.ep && selected.replace(*index).is_some() {
+                return None;
+            }
+            *slot = season;
+        }
+        if *seasons.first()? != 1
+            || *seasons.last()? < 2
+            || !seasons
+                .windows(2)
+                .all(|p| (p[0]..=p[0] + 1).contains(&p[1]))
+        {
+            return None;
+        }
+        selected
+    }
+
     pub fn file(&self, files: &[(usize, String)]) -> Option<usize> {
+        if let Some(index) = self.full_run_file(files) {
+            return Some(index);
+        }
         let mut candidates = vec![];
         let mut numbered = vec![];
         let mut mixed_seasons = self.collection;
@@ -522,7 +692,7 @@ impl Target {
         );
         let regular = !self.identity.movie && !self.identity.special;
         for (index, path) in files {
-            let path = normalized(path);
+            let path = self.identity.normalize(path);
             if fan_edit(&path) {
                 continue;
             }
@@ -539,7 +709,12 @@ impl Target {
             let mut selected = self.identity.file_season(file);
             let mut has_ova = self.identity.ova_series && ova(raw_file);
             mixed_seasons |= selected.is_some_and(|s| s != self.season);
-            let mut file_part = part(file);
+            // "Episode 11 - Title, Part 2" belongs to the same season.
+            let mut file_part = part(
+                file.split_once(", part ")
+                    .filter(|(before, _)| episode(before).is_some())
+                    .map_or(file, |(before, _)| before),
+            );
             let mut excluded = false;
             let Some(mut named) = self.identity.title(file) else {
                 continue;
@@ -547,9 +722,9 @@ impl Target {
             let file_named = named;
             // Bare numbers are fine inside a season folder. A file explicitly
             // naming another series before SxxEyy or "- 01" is not a bare number.
+            let marker = re!(r"\bs\d{1,2}\b|\b(?:ep(?:isodes?)?|e)[. -]*\d|\s-\s+\d").find(file);
             if !named
-                && let Some(marker) =
-                    re!(r"\bs\d{1,2}\b|\b(?:ep(?:isode)?|e)[. -]*\d|\s-\s+\d").find(file)
+                && let Some(marker) = marker
                 && !clean(&file[..marker.start()]).is_empty()
                 && !re!(r"^\d{1,4}\b").is_match(file)
             {
@@ -592,7 +767,11 @@ impl Target {
             // Some discs also include a full episode without credits.
             // Prefer the regular cut when both files are in the same pack.
             let regular_cut = !re!(r"\bnc[. -]+ver(?:sion)?\b").is_match(file);
-            let rank = (named, selected.is_some(), regular_cut);
+            // A side story can start with the same name and reuse S01E01.
+            // Prefer the exact series name immediately before the number.
+            let exact =
+                marker.is_some_and(|m| self.identity.names.contains(&clean(&file[..m.start()])));
+            let rank = (named, selected.is_some(), exact, regular_cut);
             if self.identity.movie && named {
                 candidates.push((rank, *index));
                 continue;
@@ -604,6 +783,11 @@ impl Target {
                 }
                 let shift = if file_part == Some(2) && self.split > 0 && first <= self.count {
                     0
+                } else if self
+                    .identity
+                    .absolute_range(selected, self.count, first, last)
+                {
+                    self.identity.continuous
                 } else {
                     self.offset
                 };
@@ -647,7 +831,7 @@ impl Target {
                 && self.count > 1
                 && implicit_first.into_iter().eq(1..=self.count);
             candidates
-                .retain(|((named, season_known, _), _)| *season_known || complete_first && *named);
+                .retain(|((named, season_known, ..), _)| *season_known || complete_first && *named);
         }
         let best = candidates.iter().map(|(rank, _)| *rank).max()?;
         let mut matching = candidates.into_iter().filter(|(rank, _)| *rank == best);
@@ -848,6 +1032,58 @@ pub fn query(a: &Anime, ep: u32) -> String {
     }
 }
 
+impl Series {
+    // The exact episode often isn't in the pack title. Search one extra page
+    // for dubs, using range endings for long runs and season tags for shorter
+    // shows. Nyaa treats individually quoted alternatives as an OR group.
+    fn dub_pack_query(&self, title: &str, ep: u32) -> Option<String> {
+        if self.feature || self.identity.special || self.episodes == 1 || ep == 0 {
+            return None;
+        }
+        let season = self.season.unwrap_or(1);
+        let title = sequel_suffix(title)
+            .filter(|(_, n)| Some(*n) == self.season)
+            .map_or(title, |(stem, _)| stem);
+        let n = ep.saturating_add(self.stage.max(self.split));
+        let mut terms = if n >= 100 || self.episodes >= 100 {
+            // Cover both "S01E025-E029" and "1123 - 1133" without querying
+            // each possible start number separately.
+            (n / 10..=n / 10 + 2)
+                .map(|d| format!(r#""-E{d:02}"|"-EP{d:02}"|"-{d:02}"|"- {d:02}""#))
+                .collect::<Vec<_>>()
+                .join("|")
+        } else {
+            format!(
+                r#""s{season:02} "|"s{season:02}v"|"s{season:02}."|"s{season:02}]"|"season {season}"|"season {season:02}"|"01-"|"01 -""#
+            )
+        };
+        if self.packed_count > 0 {
+            let last = self.packed_count;
+            terms.push_str(&format!(r#"|"-{last:02}"|"-E{last:02}""#));
+        }
+        Some(format!(
+            r#"{title} {terms}|"complete"|"batch" "english dub"|"dual-audio"|"dual audio"|"eng dub""#
+        ))
+    }
+
+    fn different_episode(&self, title: &str, ep: u32) -> bool {
+        let s = strip_group(title);
+        if self.feature {
+            return false;
+        }
+        if season_range().is_match(s) {
+            return false;
+        }
+        self.identity.other_season_year(s)
+            || season(s).is_some_and(|n| n != self.season.unwrap_or(1))
+            || episode(s).is_some_and(|(first, last)| {
+                ![0, self.stage, self.split, self.identity.continuous]
+                    .into_iter()
+                    .any(|offset| (first..=last).contains(&ep.saturating_add(offset)))
+            })
+    }
+}
+
 pub fn search(
     mut a: Anime,
     ep: u32,
@@ -899,26 +1135,41 @@ pub fn search(
         let mut requests: Vec<_> = queries
             .iter()
             .filter(|_| provider != "Bangumi Moe")
-            .map(|q| scope.spawn(move || releases(q)))
+            .map(|q| (scope.spawn(move || releases(q)), false))
             .collect();
+        if !custom
+            && provider != "Bangumi Moe"
+            && let Some(title) = queries.first()
+            && let Some(packs) = series.dub_pack_query(title, ep)
+        {
+            requests.push((scope.spawn(move || releases(&packs)), true));
+        }
         // Prefer Nyaa's verified HTTP metadata for a duplicate hash. Bangumi
         // supplies a magnet, so it must wait for peers to supply the file list.
         if provider != "Nyaa"
             && let Some(title) = queries.first()
         {
-            requests.push(scope.spawn(move || super::bangumi(title)));
+            requests.push((scope.spawn(move || super::bangumi(title)), false));
         }
-        for request in requests {
+        for (request, packs_only) in requests {
             match request
                 .join()
                 .unwrap_or_else(|_| Err("Release search interrupted.".into()))
             {
                 Err(e) => error = e,
                 Ok(list) => {
-                    succeeded = true;
+                    succeeded |= !packs_only;
                     for mut r in list {
                         if seen.insert(r.hash.to_ascii_lowercase()) {
-                            r.target = series.target(&r.title, ep);
+                            let title = series.identity.normalize(&r.title);
+                            r.target = series.target(&title, ep);
+                            // Keep manual searches open, but do not offer a different
+                            // numbered episode as an alternative to a missing dub.
+                            if r.target.is_none()
+                                && (packs_only || !custom && series.different_episode(&title, ep))
+                            {
+                                continue;
+                            }
                             rows.push(r);
                         }
                     }
@@ -926,7 +1177,7 @@ pub fn search(
             }
         }
     });
-    if !succeeded {
+    if !succeeded && rows.is_empty() {
         return Err(error);
     }
     rows.sort_by_cached_key(|r| {

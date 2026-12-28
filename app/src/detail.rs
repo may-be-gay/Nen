@@ -1183,7 +1183,9 @@ impl App {
             .source_policy(self.selected.as_ref().map_or(0, |a| a.id), self.ep);
         rows[..matched]
             .sort_by_cached_key(|r| (policy.rank(r), std::cmp::Reverse((r.quality(), r.seeds))));
+        let language = std::mem::take(&mut self.source_language);
         self.cancel_source();
+        self.source_language = language;
         self.notice.clear();
         self.results_rel = rows;
         self.matched_releases = matched;
