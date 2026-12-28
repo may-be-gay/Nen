@@ -1,7 +1,15 @@
-use super::{App, Context, Dialog, PathBuf, Ui, catalog, dialogs, egui, fs, mpsc, thread};
+use super::{App, Context, Dialog, PathBuf, Ui, catalog, chrome, dialogs, egui, fs, mpsc, thread};
 use catalog::Result;
+use egui::{Align2, FontId, Rect, Sense, vec2};
 use serde_json::Value;
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
 
 const REPO: &str = "may-be-gay/Nen";
 const COMMIT: &str = env!("NEN_BUILD_COMMIT");
@@ -273,18 +281,19 @@ struct Ready {
     _file: fs::File,
 }
 
-fn download(a: Release, root: &Path) -> Result<Ready> {
+fn download(a: Release, root: &Path, percent: &AtomicU8) -> Result<Ready> {
     if a.source == Source::GitHub
-        && let Ok(ready) = download_from(&a, root, Source::GitHub)
+        && let Ok(ready) = download_from(&a, root, Source::GitHub, percent)
     {
         return Ok(ready);
     }
     // Reuse the original release identity. A failed request must never change
     // which executable the user agreed to install.
-    download_from(&a, root, Source::Website)
+    download_from(&a, root, Source::Website, percent)
 }
 
-fn download_from(a: &Release, root: &Path, source: Source) -> Result<Ready> {
+fn download_from(a: &Release, root: &Path, source: Source, percent: &AtomicU8) -> Result<Ready> {
+    percent.store(0, Ordering::Relaxed);
     let dir = tempfile::tempdir_in(root).map_err(|e| e.to_string())?;
     let exe = dir.path().join(SETUP);
     let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing Windows directory.")?)
@@ -295,7 +304,7 @@ fn download_from(a: &Release, root: &Path, source: Source) -> Result<Ready> {
         Source::Website => MIRROR_URL,
     };
     let _access = crate::network::curl(&mut command, url)?;
-    let result = command
+    let mut child = command
         .args([
             "--fail",
             "--silent",
@@ -320,11 +329,31 @@ fn download_from(a: &Release, root: &Path, source: Source) -> Result<Ready> {
         ])
         .arg(&exe)
         .arg(url)
-        .status()
+        .spawn()
         .map_err(|e| e.to_string())?;
+    // Read the live file handle, not a cached Windows directory entry. Curl
+    // writes directly to disk. Only the latest percentage crosses to the UI.
+    let mut monitor = None;
+    let result = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if monitor.is_none() {
+            monitor = fs::File::open(&exe).ok();
+        }
+        if let Some(file) = &monitor
+            && let Ok(info) = file.metadata()
+        {
+            let value = (info.len().min(a.bytes) * 100 / a.bytes).min(99);
+            percent.store(value as u8, Ordering::Relaxed);
+        }
+        thread::sleep(Duration::from_millis(80));
+    };
+    drop(monitor);
     if !result.success() || fs::metadata(&exe).map(|m| m.len()).ok() != Some(a.bytes) {
         return Err("Could not download the update.".into());
     }
+    percent.store(100, Ordering::Relaxed);
     let path = root.join(SETUP);
     fs::rename(&exe, &path).map_err(|e| e.to_string())?;
     match verify(a, &path, &system) {
@@ -373,16 +402,20 @@ enum Event {
     Checked(Option<Release>),
     Ready(Ready),
 }
+struct Task {
+    result: mpsc::Receiver<Result<Event>>,
+    percent: Option<Arc<AtomicU8>>,
+}
 #[derive(Default)]
 pub(super) struct Updates {
     installed: bool,
     current: Option<Value>,
     startup: bool,
     automatic: bool,
-    task: Option<mpsc::Receiver<Result<Event>>>,
+    task: Option<Task>,
     available: Option<Release>,
     ready: Option<Ready>,
-    message: String,
+    dismissed: bool,
     confirm: bool,
 }
 impl Updates {
@@ -419,23 +452,24 @@ impl Updates {
         let short = COMMIT.get(..7).unwrap_or("dev");
         format!("Nen · Build {short}{}", if local { " (local)" } else { "" })
     }
-    fn start(&mut self, root: PathBuf) {
+    fn start(&mut self, root: PathBuf, automatic: bool) {
+        if self.task.is_some() || self.ready.is_some() {
+            return;
+        }
         let Some(current) = self.current.clone() else {
-            self.message = "This local build uses manual updates.".into();
             return;
         };
+        self.automatic = automatic;
         let update = self.available.take();
-        self.message = if update.is_some() {
-            "Downloading update…"
-        } else {
-            "Checking for updates…"
-        }
-        .into();
         let (tx, rx) = mpsc::channel();
-        self.task = Some(rx);
+        let percent = Arc::new(AtomicU8::new(0));
+        self.task = Some(Task {
+            result: rx,
+            percent: update.as_ref().map(|_| percent.clone()),
+        });
         thread::spawn(move || {
             let _ = tx.send(match update {
-                Some(a) => download(a, &root).map(Event::Ready),
+                Some(a) => download(a, &root, &percent).map(Event::Ready),
                 None => find_update(&current, github(), read_header, website).map(Event::Checked),
             });
         });
@@ -470,7 +504,159 @@ fn uninstall_button(ui: &mut Ui, enabled: bool) -> egui::Response {
     .inner
 }
 
+fn update_progress(ui: &Ui, rect: Rect, percent: u8, ready: bool) {
+    let ctx = ui.ctx();
+    let visuals = ui.visuals();
+    let painter = ui.painter();
+    let value = f32::from(percent);
+    let shown = if chrome::reduced_motion() || ready {
+        value
+    } else {
+        // A retry from the mirror starts a new transfer. Never animate backwards.
+        ctx.animate_value_with_time(ui.id().with("progress"), value, 0.16)
+            .min(value)
+    };
+    let inner = rect.shrink2(vec2(16., 0.));
+    let row = inner.left_top() + vec2(0., 18.);
+    let text = visuals.text_color();
+    let label = if ready {
+        "Update ready"
+    } else if shown >= 100. {
+        "Verifying"
+    } else {
+        "Updating"
+    };
+    let mut start = row;
+    if !ready {
+        painter.text(
+            row + vec2(5., 0.),
+            Align2::CENTER_CENTER,
+            dialogs::loading_marker(ctx),
+            FontId::monospace(13.),
+            visuals.hyperlink_color,
+        );
+        start.x += 19.;
+    }
+    painter.text(
+        start,
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        text,
+    );
+    painter.text(
+        egui::pos2(inner.right(), row.y),
+        Align2::RIGHT_CENTER,
+        format!("{:.0}%", shown),
+        chrome::bold(12.),
+        text,
+    );
+    let track = Rect::from_min_size(inner.left_top() + vec2(0., 33.), vec2(inner.width(), 4.));
+    painter.rect_filled(track, 2., visuals.window_stroke.color);
+    if shown > 0. {
+        let width = track.width() * shown / 100.;
+        painter.rect_filled(
+            Rect::from_min_size(track.min, vec2(width, track.height())),
+            2.,
+            visuals.hyperlink_color,
+        );
+    }
+}
+
 impl App {
+    // Update progress lives outside the timed toast. Keep one area and a
+    // fixed text baseline as the marker, percentage and update phase change.
+    pub(super) fn update_notification(&mut self, ctx: &Context) -> f32 {
+        let u = &mut self.updates;
+        let ready = u.ready.is_some();
+        let percent = if ready {
+            Some(100)
+        } else {
+            u.task
+                .as_ref()
+                .and_then(|t| t.percent.as_ref())
+                .map(|p| p.load(Ordering::Relaxed))
+        };
+        if percent.is_none()
+            && (u.available.is_none()
+                || u.dismissed
+                || self.dialog.is_some()
+                || self.waiting.is_some())
+        {
+            return 0.;
+        }
+        let size = vec2(248., 48.);
+        // Settings can take up 80% of the window. Keep the same gap for the
+        // offer and progress, even if Settings opens during a download.
+        let bottom = (ctx.content_rect().height() * 0.1 - size.y - 8.).clamp(6., 22.);
+        egui::Area::new(egui::Id::new("update notification"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_BOTTOM, vec2(0., -bottom))
+            .default_size(size)
+            .movable(false)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                let visuals = ui.visuals();
+                let text = visuals.text_color();
+                ui.painter().rect(
+                    rect,
+                    7.,
+                    visuals.window_fill,
+                    visuals.window_stroke,
+                    egui::StrokeKind::Inside,
+                );
+                if let Some(value) = percent {
+                    update_progress(ui, rect, value, ready);
+                    return;
+                }
+                ui.painter().text(
+                    rect.left_center() + vec2(16., 0.),
+                    Align2::LEFT_CENTER,
+                    "Update available",
+                    FontId::proportional(12.5),
+                    text,
+                );
+                let dismiss =
+                    Rect::from_center_size(rect.right_center() - vec2(20., 0.), vec2(24., 24.));
+                let action =
+                    Rect::from_center_size(rect.right_center() - vec2(76., 0.), vec2(70., 28.));
+                let hover = chrome::transition(
+                    ctx,
+                    ui.id().with("update-hover"),
+                    ui.rect_contains_pointer(action),
+                    0.16,
+                );
+                let fill = visuals.hyperlink_color.lerp_to_gamma(text, 0.18 * hover);
+                let ink = if visuals.dark_mode {
+                    egui::Color32::from_rgb(36, 32, 46)
+                } else {
+                    egui::Color32::WHITE
+                };
+                let button = egui::Button::new(
+                    egui::RichText::new("Update")
+                        .font(chrome::bold(12.))
+                        .color(ink),
+                )
+                .fill(fill)
+                .stroke(egui::Stroke::NONE);
+                if ui.put(action, button).clicked() {
+                    u.start(self.root.clone(), false);
+                    ctx.request_repaint();
+                }
+                chrome::icon(ui, "Close", dismiss.center(), text);
+                if ui
+                    .interact(dismiss, ui.id().with("close"), Sense::click())
+                    .on_hover_text("Dismiss notification")
+                    .clicked()
+                {
+                    u.dismissed = true;
+                    ctx.request_repaint();
+                }
+            });
+        size.y + 8.
+    }
+
     // Cancel and outside clicks return to the same tab. Escape and X close Settings.
     pub(super) fn settings_prompt(
         &mut self,
@@ -593,8 +779,7 @@ impl App {
                     }) {
                         Ok(_) => self.exit_nen(ctx),
                         Err(_) => {
-                            self.updates.message =
-                                "Uninstall is available after installing Nen.".into()
+                            self.notice = "Uninstall is available after installing Nen.".into()
                         }
                     }
                 }
@@ -622,50 +807,37 @@ impl App {
             // user's auto-update preference can start a background download.
             if u.current.is_some() && u.task.is_none() && u.ready.is_none() && u.available.is_none()
             {
-                u.automatic = true;
-                u.start(self.root.clone());
+                u.start(self.root.clone(), true);
             }
         }
         if let Some(task) = &u.task {
-            ctx.request_repaint_after(Duration::from_millis(120));
-            let result = match task.try_recv() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            let result = match task.result.try_recv() {
                 Ok(r) => r,
                 Err(mpsc::TryRecvError::Empty) => return,
-                Err(_) => Err("The update check stopped.".into()),
+                Err(_) => Err("The update stopped.".into()),
             };
+            let downloading = task.percent.is_some();
             u.task = None;
             match result {
-                Err(e) => u.message = e,
-                Ok(Event::Checked(None)) => u.message = "You are on the latest build".into(),
-                Ok(Event::Checked(Some(a))) => {
-                    u.message = "New update available".into();
-                    u.available = Some(a);
-                    if u.automatic && self.profiles.auto_updates {
-                        u.start(self.root.clone());
+                Err(e) => {
+                    if !u.automatic || downloading || self.profiles.auto_updates {
+                        self.notice = e;
                     }
                 }
-                Ok(Event::Ready(path)) => {
-                    u.message = "Update ready".into();
-                    u.ready = Some(path);
+                Ok(Event::Checked(None)) => {}
+                Ok(Event::Checked(Some(a))) => {
+                    u.dismissed = false;
+                    u.available = Some(a);
+                    if u.automatic && self.profiles.auto_updates {
+                        u.start(self.root.clone(), true);
+                    }
                 }
-            }
-            if u.automatic
-                && (self.profiles.auto_updates || u.available.is_some())
-                && self.playing.is_none()
-                && self.waiting.is_none()
-                && self.dialog.is_none()
-                && !u.message.is_empty()
-                && self.notice.is_empty()
-            {
-                if u.available.is_some() {
-                    self.notice = "Update available in Settings > App.".into();
-                } else {
-                    self.notice.clone_from(&u.message);
-                }
+                Ok(Event::Ready(path)) => u.ready = Some(path),
             }
         }
         if u.automatic && !self.profiles.auto_updates && u.ready.take().is_some() {
-            u.message = "Automatic update cancelled.".into();
+            self.notice = "Automatic update cancelled.".into();
         }
         // Leave open editors, room sessions and playback transitions alone.
         let can_restart = self.dialog.is_none()
@@ -684,7 +856,7 @@ impl App {
                 self.save();
                 if self.dirty {
                     self.updates.ready = None;
-                    self.updates.message = "Could not save changes. Update stopped.".into();
+                    self.notice = "Could not save changes. Update stopped.".into();
                     return;
                 }
             }
@@ -693,7 +865,7 @@ impl App {
                 cmd.args(["/S", "--updated", "--force-run"]);
                 match launch(&mut cmd) {
                     Ok(()) => self.exit_nen(ctx),
-                    Err(e) => self.updates.message = e.to_string(),
+                    Err(e) => self.notice = e.to_string(),
                 }
             }
         }
@@ -717,7 +889,7 @@ impl App {
             if !self.dirty {
                 match next.save(&self.root) {
                     Ok(()) => self.profiles = next,
-                    Err(e) => self.updates.message = e.to_string(),
+                    Err(e) => self.notice = e.to_string(),
                 }
             }
         }
@@ -745,7 +917,11 @@ impl App {
             {
                 u.confirm = true;
             }
-            let label = if u.available.is_some() {
+            let label = if u.task.as_ref().is_some_and(|t| t.percent.is_none()) {
+                "Checking…"
+            } else if u.task.is_some() || u.ready.is_some() {
+                "Updating…"
+            } else if u.available.is_some() {
                 "Update now"
             } else {
                 "Check for updates"
@@ -762,12 +938,9 @@ impl App {
                 })
                 .clicked()
             {
-                u.automatic = false;
-                u.start(self.root.clone());
+                u.start(self.root.clone(), false);
+                ui.ctx().request_repaint();
             }
         });
-        if !u.message.is_empty() {
-            ui.weak(&u.message);
-        }
     }
 }

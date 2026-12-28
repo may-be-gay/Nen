@@ -9,26 +9,6 @@ permissions:
   contents: read
 
 jobs:
-  desktop:
-    # The release workflow already checks desktop changes on the official main branch.
-    if: github.event_name != 'push' || github.repository != 'may-be-gay/Nen' || github.ref != 'refs/heads/main'
-    runs-on: windows-latest
-    timeout-minutes: 45
-    defaults:
-      run:
-        working-directory: app
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: app/packaging/package-lock.json
-      - run: npm ci --ignore-scripts --prefix packaging
-      - run: ./build.ps1
-
   together:
     runs-on: ubuntu-latest
     timeout-minutes: 5

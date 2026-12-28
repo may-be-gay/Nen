@@ -122,6 +122,7 @@ impl App {
             self.toast = None;
             return;
         }
+        let update_height = self.update_notification(ctx);
         let now = ctx.input(|i| i.time);
         if !self.notice.is_empty() {
             self.toast = Some((std::mem::take(&mut self.notice), now));
@@ -149,7 +150,7 @@ impl App {
         let mut close = false;
         egui::Area::new(egui::Id::new("notification"))
             .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_BOTTOM, vec2(0., -22.))
+            .anchor(Align2::CENTER_BOTTOM, vec2(0., -22. - update_height))
             .movable(false)
             .fade_in(false)
             .show(ctx, |ui| {
