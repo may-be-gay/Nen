@@ -33,6 +33,7 @@ try {
         }
     }
     & "$PSScriptRoot/build-engine.ps1"
+    & "$PSScriptRoot/build-media.ps1"
     node --experimental-require-module ./installer.cjs (Resolve-Path -LiteralPath $MpvPath).Path
     if ($LASTEXITCODE) { throw 'Installer build failed.' }
 } finally {

@@ -72,17 +72,21 @@ async function pack() {
   const inputs = {
     "Nen.exe": path.join(target, "release", "nen-desktop.exe"),
     "mpv.exe": process.argv[2],
-    "rqbit.exe": path.join(target, "rqbit.exe")
+    "rqbit.exe": path.join(target, "rqbit.exe"),
+    "ffmpeg.exe": path.join(target, "media", "ffmpeg.exe"),
+    "ffprobe.exe": path.join(target, "media", "ffprobe.exe")
   };
   const files = Object.keys(inputs);
   for (const file of files)
     fs.copyFileSync(inputs[file], path.join(payload, file));
   brand(path.join(payload, "Nen.exe"));
-  // Keep both notices intact without changing the repository's MIT license.
+  // Keep the notices intact without changing the repository's MIT license.
   const nen = fs.readFileSync(path.join(__dirname, "..", "LICENSE"), "utf8");
   const rqbit = fs.readFileSync(path.join(target, "rqbit-9.1.0", "LICENSE"), "utf8");
+  const ffmpeg = fs.readFileSync(path.join(target, "media", "COPYING.LGPLv2.1"), "utf8");
   fs.writeFileSync(path.join(payload, "LICENSE"),
-    nen + "\n\nrqbit 9.1.0 (modified for Nen)\n\n" + rqbit);
+    nen + "\n\nrqbit 9.1.0 (modified for Nen)\n\n" + rqbit +
+    "\n\nFFmpeg 9.1 (ffmpeg, ffprobe), LGPL 2.1 or later\nhttps://ffmpeg.org/releases/ffmpeg-9.1.tar.xz\n\n" + ffmpeg);
   fs.writeFileSync(path.join(payload, "installed.txt"), JSON.stringify(manifest));
   assert.deepEqual(fs.readdirSync(payload).sort(), [...files, "LICENSE", "installed.txt"].sort());
   // NSIS can reuse an archive left by a failed build of the same version.
