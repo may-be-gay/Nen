@@ -5,12 +5,16 @@ use egui::{RichText, vec2};
 pub(super) enum Panel {
     Range,
     Year,
+    Credits,
+    Advisory,
 }
 impl Panel {
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::Year => "My year in anime",
             Self::Range => "Edit episodes",
+            Self::Credits => "Cast and extras",
+            Self::Advisory => "Content notes",
         }
     }
     pub(super) fn size(self) -> Vec2 {
@@ -69,6 +73,123 @@ pub(super) fn action(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> egu
     ui.painter()
         .galley(left + vec2(34., -text.size().y * 0.5), text, fg);
     r
+}
+
+// A small window needs one continuous scroller. At normal sizes, keep
+// navigation and filters still, like the watch order guide.
+pub(super) fn fixed_header(ctx: &Context) -> bool {
+    let size = ctx.content_rect().size();
+    size.x >= 520. && size.y >= 440.
+}
+pub(super) fn body<T>(
+    ui: &mut Ui,
+    key: impl std::hash::Hash,
+    show: impl FnOnce(&mut Ui) -> T,
+) -> T {
+    if !fixed_header(ui.ctx()) {
+        return show(ui);
+    }
+    let mut scroll = ui.spacing().scroll;
+    scroll.floating_allocated_width = 0.;
+    scroll.bar_width = 5.;
+    scroll.floating_width = 5.;
+    ui.spacing_mut().scroll = scroll;
+    let bounds = ui.available_rect_before_wrap();
+    // The scrollbar belongs in the panel gutter, clear of row chevrons.
+    let mut clip = bounds;
+    clip.max.x = (clip.max.x + 17.).min(ui.clip_rect().right());
+    let mut content = ui.new_child(egui::UiBuilder::new().max_rect(clip).id_salt("panel list"));
+    ui.advance_cursor_after_rect(bounds);
+    chrome::vertical_scroll()
+        .auto_shrink([false, false])
+        .id_salt(key)
+        .show(&mut content, |ui| {
+            ui.set_width(bounds.width().max(1.));
+            show(ui)
+        })
+        .inner
+}
+
+pub(super) fn tabs(ui: &mut Ui, tab: &mut usize, labels: &[&str]) -> bool {
+    let old = *tab;
+    let area = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6., 2.);
+        for (i, &name) in labels.iter().enumerate() {
+            if chrome::tab(ui, name, *tab == i) {
+                *tab = i;
+            }
+        }
+    });
+    let rect = area.response.rect;
+    ui.painter().hline(
+        ui.max_rect().x_range(),
+        rect.bottom() + 1.,
+        ui.visuals().window_stroke,
+    );
+    ui.add_space(4.);
+    *tab != old
+}
+pub(super) fn filter(
+    ui: &mut Ui,
+    value: &mut String,
+    placeholder: &str,
+    width: f32,
+) -> egui::Response {
+    let resp = ui.add(chrome::input(
+        egui::TextEdit::singleline(value)
+            .margin(egui::Margin {
+                left: 32,
+                right: 10,
+                top: 8,
+                bottom: 8,
+            })
+            .char_limit(96)
+            .desired_width((width - 42.).max(24.))
+            .hint_text(RichText::new(placeholder).weak()),
+    ));
+    chrome::icon(
+        ui,
+        "Search",
+        resp.rect.left_center() + vec2(16., 0.),
+        ui.visuals().weak_text_color(),
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, placeholder));
+    resp
+}
+
+pub(super) fn select(
+    ui: &mut Ui,
+    label: &str,
+    current: &str,
+    names: &[&str],
+    width: f32,
+) -> Option<String> {
+    ui.allocate_ui_with_layout(
+        vec2(width, 33.),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            chrome::select(
+                ui,
+                label,
+                current,
+                egui::FontId::proportional(12.),
+                33.,
+                names.iter().map(|&name| (name, name)),
+                current,
+            )
+        },
+    )
+    .inner
+}
+
+pub(super) fn row(
+    ui: &mut Ui,
+    label: &str,
+    detail: &str,
+    reserve: f32,
+    selected: bool,
+) -> egui::Response {
+    item_row(ui, label, detail, reserve, selected, RowEnd::Icon("Next"))
 }
 
 pub(super) enum RowEnd<'a> {
@@ -212,6 +333,22 @@ impl App {
         match panel {
             Panel::Year => self.year_panel(ui),
             Panel::Range => self.range_panel(ui),
+            Panel::Credits => self.credits_panel(ui),
+            Panel::Advisory => self.advisory_panel(ui),
+        }
+    }
+    pub(super) fn title_links(&mut self, ui: &mut Ui, a: &Anime) {
+        let mut row = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing.x = 15.;
+            self.order_link(ui, a);
+            if a.id != 0 && !a.adult && chrome::quiet_button(ui, "Cast and extras", true) {
+                self.show_credits(ui.ctx(), a);
+            }
+        };
+        if ui.layout().is_vertical() {
+            ui.horizontal_wrapped(&mut row);
+        } else {
+            row(ui);
         }
     }
 }

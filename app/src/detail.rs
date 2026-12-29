@@ -351,7 +351,7 @@ impl App {
                     ui.label(galley);
                 }
                 let show_toggle = hide_synopsis || truncated || self.description_open;
-                let inline_order = show_toggle && !guide_below && ui.available_width() >= 225.;
+                let inline_order = show_toggle && !guide_below && ui.available_width() >= 445.;
                 if show_toggle {
                     ui.add_space(6.);
                     let (collapsed, expanded) = if hide_synopsis {
@@ -365,20 +365,20 @@ impl App {
                             self.description_open = !self.description_open;
                         }
                         if inline_order {
-                            self.order_link(ui, &a);
+                            self.title_links(ui, &a);
                         }
                     });
                 }
                 ui.add_space(14.);
                 ui.label(RichText::new(a.genres.join(" / ")).weak().size(10.));
                 if !guide_below && !inline_order {
-                    self.order_link(ui, &a);
+                    self.title_links(ui, &a);
                 }
             });
         });
 
         if guide_below {
-            self.order_link(ui, &a);
+            self.title_links(ui, &a);
         }
         ui.add_space(if narrow { 50. } else { 39. });
         let edition = edits::name(a.id);

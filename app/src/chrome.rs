@@ -148,6 +148,8 @@ impl App {
             ));
         }
         let mut close = false;
+        let mut jump = false;
+        let extras = !self.lib.private && message == credits::OFFER;
         egui::Area::new(egui::Id::new("notification"))
             .order(egui::Order::Foreground)
             .anchor(Align2::CENTER_BOTTOM, vec2(0., -22. - update_height))
@@ -186,6 +188,15 @@ impl App {
                             r.right_center() - vec2(11., 0.),
                             vec2(22., 22.),
                         );
+                        if extras {
+                            let area =
+                                Rect::from_min_max(r.min, egui::pos2(hit.left(), r.bottom()));
+                            jump = ui
+                                .interact(area, response.id.with("open"), egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("View extras")
+                                .clicked();
+                        }
                         icon(ui, "Close", hit.center(), ui.visuals().text_color());
                         close = ui
                             .interact(hit, response.id.with("close"), egui::Sense::click())
@@ -193,7 +204,10 @@ impl App {
                             .clicked();
                     });
             });
-        if close {
+        if jump {
+            self.open_extras(ctx)
+        }
+        if close || jump {
             self.toast = None;
             ctx.request_repaint();
         }
@@ -364,8 +378,15 @@ pub(super) fn disclosure(ui: &mut Ui, collapsed: &str, expanded: &str, open: boo
     quiet_link(ui, label, Some(LinkArrow::Toggle { open, other }))
 }
 
+pub(super) fn external_link(ui: &mut Ui, label: &str, url: impl Into<String>) {
+    if quiet_link(ui, label, Some(LinkArrow::External)) {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url.into()));
+    }
+}
+
 enum LinkArrow<'a> {
     Next,
+    External,
     Toggle { open: bool, other: &'a str },
 }
 
@@ -399,6 +420,7 @@ fn quiet_link(ui: &mut Ui, label: &str, arrow: Option<LinkArrow<'_>>) -> bool {
     let center = rect.right_center() - vec2(8., 0.);
     match arrow {
         Some(LinkArrow::Next) => icon(ui, "Next", center, color),
+        Some(LinkArrow::External) => icon(ui, "External", center, color),
         Some(LinkArrow::Toggle { open, .. }) => chevron(ui, response.id, center, open, color),
         None => {}
     }
@@ -487,6 +509,10 @@ pub(super) fn icon(ui: &Ui, key: &str, c: Pos2, color: Color32) {
         ));
     };
     match key {
+        "OpenLink" => {
+            line(&[(-3.5, 3.5), (3.5, -3.5)]);
+            line(&[(-3., -3.5), (3.5, -3.5), (3.5, 3.)]);
+        }
         "Compare" => {
             for x in [-4.5, 4.5] {
                 p.rect_stroke(

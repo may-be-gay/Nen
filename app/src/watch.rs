@@ -163,7 +163,7 @@ fn primary_button(ui: &Ui, label: &'static str, width: f32) -> egui::Button<'sta
 }
 
 impl Anime {
-    fn is_series(&self) -> bool {
+    pub(super) fn is_series(&self) -> bool {
         self.format != "MOVIE" && !(self.total_known && self.episodes == 1)
     }
     pub(super) fn supports_filler_skip(&self) -> bool {

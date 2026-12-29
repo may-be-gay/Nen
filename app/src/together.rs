@@ -332,6 +332,9 @@ impl App {
         self.together.title = format!("{} · Episode {}", a.title, s.episode);
         self.select(a);
         self.ep = s.episode;
+        if self.check_advisory(ctx, None) {
+            return;
+        }
         self.request_playing_title(ctx);
         self.show_all_episodes = self.ep > 50;
         self.episode_data.scroll_to = Some(self.ep);

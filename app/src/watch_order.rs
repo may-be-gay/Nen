@@ -272,11 +272,21 @@ impl App {
             fg,
         );
         if let Some(a) = self.selected.as_ref() {
-            let mut job = egui::text::LayoutJob::simple_singleline(
-                a.title.clone(),
-                FontId::proportional(12.),
-                weak,
-            );
+            let subtitle = if self.dialog == Some(Dialog::Panel(Panel::Credits))
+                && a.is_series()
+                && self.credits.episode_tab()
+            {
+                let episode = if self.edition.shown {
+                    "Original episode"
+                } else {
+                    "Episode"
+                };
+                format!("{} · {episode} {}", a.title, self.ep.max(1))
+            } else {
+                a.title.clone()
+            };
+            let mut job =
+                egui::text::LayoutJob::simple_singleline(subtitle, FontId::proportional(12.), weak);
             job.wrap =
                 egui::text::TextWrapping::truncate_at_width((bounds.width() - inset).max(1.));
             let label = painter.layout_job(job);

@@ -1,4 +1,5 @@
 use crate::library::Anime;
+pub mod credits;
 pub mod offline;
 #[path = "sources.rs"]
 pub mod sources;

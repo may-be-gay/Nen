@@ -23,7 +23,7 @@ const ANI: &str = "AniList";
 const MAL: &str = "MyAnimeList";
 const GRAPH: &str = "https://graphql.anilist.co";
 const REDIRECT: &str = "http://127.0.0.1:43188/callback";
-const CLIENT: &str = match option_env!("mal_app_id") {
+pub(super) const CLIENT: &str = match option_env!("mal_app_id") {
     Some(s) => s,
     None => "464ce8e95064e45ef657cfb068f9aa32",
 };

@@ -365,6 +365,9 @@ impl App {
         if edit.index(id).is_none() || self.together.connected() {
             return;
         }
+        if self.check_advisory(ctx, Some(edit)) {
+            return;
+        }
         self.stop_for_next();
         self.cancel_source();
         self.recovery = Default::default();

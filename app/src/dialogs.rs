@@ -109,11 +109,14 @@ impl App {
         }
         let tabbed = matches!(dialog, Dialog::Settings | Dialog::Help);
         let editor = dialog == Dialog::Shelves;
+        let cast = dialog == Dialog::Panel(Panel::Credits);
+        let fixed_header =
+            matches!(dialog, Dialog::Panel(Panel::Credits)) && panels::fixed_header(ctx);
         let batch = matches!(dialog, Dialog::Batch | Dialog::Download);
         let record = batch || matches!(dialog, Dialog::Watch | Dialog::NewList);
         let library = editor || record;
         let finding = dialog.is_source();
-        let fit_panel = matches!(dialog, Dialog::Panel(Panel::Range));
+        let fit_panel = matches!(dialog, Dialog::Panel(Panel::Range | Panel::Advisory));
         let source_size = egui::Id::new((
             "source-height",
             dialog,
@@ -268,7 +271,7 @@ impl App {
                 let compact_help = dialog == Dialog::Help && size.y < 460.;
                 let short = compact_help || (tabbed && size.y < 300.);
                 let footer_height = if short { 25. } else { 44. };
-                let header_height = if order {
+                let header_height = if order || cast {
                     watch_order::ORDER_HEADER
                 } else if short {
                     45.
@@ -311,7 +314,7 @@ impl App {
                             ui.visuals().weak_text_color(),
                         );
                     }
-                } else if order {
+                } else if order || cast {
                     self.order_heading(ui, title_area, title);
                 } else if !finding {
                     let inset = if library { 28. } else { 27. };
@@ -499,7 +502,7 @@ impl App {
                         fg,
                     );
                 }
-                if !finding && !library && !order {
+                if !finding && !library && !order && !cast {
                     ui.painter().hline(r.x_range(), top, line);
                 }
                 let body = if editor {
@@ -557,8 +560,8 @@ impl App {
                         egui::Margin {
                             left: if body.width() < 420. { 16 } else { 27 },
                             right: if body.width() < 420. { 16 } else { 27 },
-                            top: 15,
-                            bottom: 22,
+                            top: if cast { 4 } else { 15 },
+                            bottom: if fixed_header { 12 } else { 22 },
                         }
                     } else if tabbed {
                         egui::Margin::symmetric(
@@ -647,8 +650,7 @@ impl App {
                         }
                     });
                 };
-                // The guide keeps its tabs fixed and scrolls only visible rows.
-                if order {
+                if order || fixed_header {
                     draw_contents(&mut content);
                     return;
                 }
@@ -823,6 +825,10 @@ impl App {
                     "Hide Open on MyAnimeList button",
                     &mut self.lib.hide_mal,
                 );
+                ui.add_space(11.);
+                ui.separator();
+                ui.add_space(12.);
+                self.content_preferences(ui);
                 ui.add_space(11.);
                 ui.separator();
                 ui.add_space(12.);

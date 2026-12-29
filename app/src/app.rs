@@ -1,8 +1,13 @@
 #[path = "availability.rs"]
 pub(crate) mod availability;
+#[path = "credits.rs"]
+pub(crate) mod credits;
 #[path = "panels.rs"]
 mod panels;
 use panels::Panel;
+pub(crate) fn mal_client_id() -> &'static str {
+    accounts::CLIENT
+}
 #[path = "accounts.rs"]
 mod accounts;
 pub(crate) use accounts::AccountUpgrade;
@@ -82,6 +87,8 @@ use std::{
 };
 type Files = Vec<(usize, String)>;
 enum Msg {
+    Discussion(u64, u32, Result<Option<u64>>),
+    Credits(credits::Reply),
     CacheCleared(Result<()>),
     StreamCleanup(Option<&'static str>),
     Account(&'static str, Result<accounts::AccountsResult>),
@@ -115,6 +122,7 @@ enum Msg {
     CachedTitle(u64, u32, Option<String>),
     Cover(u64, Option<egui::ColorImage>),
     EpisodeStill(PathBuf, u64, bool),
+    Portrait(PathBuf, u64, bool),
     Local(u64, local::Snapshot),
 }
 #[derive(Clone)]
@@ -186,6 +194,7 @@ struct Playing {
     buffering: bool,
 }
 pub struct App {
+    credits: credits::State,
     discord: discord::Discord,
     together: together::Together,
     root: PathBuf,
@@ -288,6 +297,12 @@ pub struct App {
     dirty: bool,
     save_at: Instant,
 }
+fn next_request_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -305,6 +320,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         Self {
             discord: Default::default(),
+            credits: Default::default(),
             together: Default::default(),
             offline: catalog::offline::Store::new(&root),
             next_catalog_check: Instant::now(),
@@ -749,7 +765,9 @@ impl App {
     }
     fn open_episode(&mut self, ctx: &Context) {
         self.recovery = Default::default();
-        if self.together_select() {
+        // The room owns its selection. Each member reviews content notes
+        // only after receiving the new title and episode from the server.
+        if self.together_select() || self.check_advisory(ctx, None) {
             return;
         }
         if self
@@ -1118,6 +1136,7 @@ impl App {
             "https://episodes.metahub.space/",
             "https://s4.anilist.co/",
             "https://s5.anilist.co/",
+            "https://i.ytimg.com/vi/",
             "https://media.kitsu.io/",
             "https://media.kitsu.app/",
             "https://img1.ak.crunchyroll.com/",
@@ -1954,6 +1973,9 @@ impl App {
                 {
                     self.notice = message.into();
                 }
+                Msg::Discussion(id, n, result) => self.receive_discussion(id, n, result),
+                Msg::Credits(data) => self.receive_credits(data),
+                Msg::Portrait(dir, id, ok) => self.receive_portrait(ctx, dir, id, ok),
                 Msg::CacheCleared(result) => {
                     if result.is_ok() {
                         self.offline = catalog::offline::Store::new(&self.root);
@@ -2535,7 +2557,8 @@ impl App {
         }
     }
     fn switching_episode(&self) -> bool {
-        self.dialog.is_some_and(Dialog::is_source)
+        self.dialog == Some(Dialog::Panel(Panel::Advisory))
+            || self.dialog.is_some_and(Dialog::is_source)
             || self.dialog == Some(Dialog::Watch) && matches!(self.watch, watch::Action::Rewatch)
             || self.together.waiting_for_episode()
     }
@@ -2556,6 +2579,9 @@ impl App {
         if self.sleep.autoplay(auto, Instant::now()) && self.together.can_advance() {
             self.next_episode(ctx, item);
         } else {
+            if !replay {
+                self.offer_extras(&item);
+            }
             self.stop();
             self.torrent = None;
         }
@@ -2601,6 +2627,7 @@ impl App {
         }
         match action {
             "bookmark" => self.save_moment(),
+            msg if self.credit_action(ctx, msg) => {}
             a if a.starts_with("queue:") => self.queue_action(ctx, &a[6..]),
             a if a.starts_with("sleep:") => self.set_sleep(&a[6..]),
             "clock:0" | "clock:1" | "clock:2" => self.clock_mode = action.as_bytes()[6] - b'0',
@@ -2828,6 +2855,7 @@ impl App {
         self.discord = Default::default();
         self.profiles = profiles;
         self.accounts = Default::default();
+        self.credits = Default::default();
         self.lib = lib;
         self.downloads = Default::default();
         self.closing = Default::default();

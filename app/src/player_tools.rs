@@ -29,24 +29,31 @@ pub(super) struct ShortcutEditor {
 #[derive(Default)]
 pub(super) struct Previews {
     pub(super) count: u32,
+    pub(super) credits: credits::PlayerCredits,
     pending: HashSet<u64>,
     finished: HashMap<u64, bool>,
 }
 
 // mpv takes premultiplied BGRA. Keep the top crop used on the details page.
-fn player_still(image: &image::RgbaImage, blur: bool) -> Vec<u8> {
+pub(super) fn player_image(
+    image: &image::RgbaImage,
+    size: [u32; 2],
+    blur: bool,
+    radius: f32,
+) -> Vec<u8> {
+    let [tw, th] = size;
     use image::imageops::{FilterType, crop_imm, resize};
     let (w, h) = image.dimensions();
     let zoom = if blur { 1.2 } else { 1.0 };
-    let width = ((w.min(h * 16 / 9) as f32 / zoom) as u32).max(1);
-    let height = ((h.min(w * 9 / 16) as f32 / zoom) as u32).max(1);
+    let width = ((w.min(h * tw / th) as f32 / zoom) as u32).max(1);
+    let height = ((h.min(w * th / tw) as f32 / zoom) as u32).max(1);
     let crop = crop_imm(image, (w - width) / 2, 0, width, height);
-    let mut thumb = resize(&*crop, 80, 45, FilterType::Triangle);
+    let mut thumb = resize(&*crop, tw, th, FilterType::Triangle);
     for (x, y, pixel) in thumb.enumerate_pixels_mut() {
-        let dx = 3.5 - x.min(79 - x) as f32;
-        let dy = 3.5 - y.min(44 - y) as f32;
+        let dx = radius - 0.5 - x.min(tw - 1 - x) as f32;
+        let dy = radius - 0.5 - y.min(th - 1 - y) as f32;
         if dx > 0. && dy > 0. {
-            pixel[3] = (pixel[3] as f32 * (4.5 - dx.hypot(dy)).clamp(0., 1.)) as u8;
+            pixel[3] = (pixel[3] as f32 * (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.)) as u8;
         }
         pixel.0.swap(0, 2);
         let alpha = pixel[3] as u16;
@@ -445,7 +452,7 @@ impl App {
                 let ok = Self::read_picture(&covers, key, &url).is_some_and(|img| {
                     fs::write(
                         dir.join(format!("ep-{key:x}.bgra")),
-                        player_still(&img, key & (1 << 62) != 0),
+                        player_image(&img, [80, 45], key & (1 << 62) != 0, 4.),
                     )
                     .is_ok()
                 });
