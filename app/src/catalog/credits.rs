@@ -221,6 +221,9 @@ fn cast_rows(media: &Value, episodes: &[u32], edited: bool) -> Vec<Value> {
 pub fn roles(root: &Path, id: u64, page: u32) -> Result<Value> {
     voice_credits(root, id, page, false)
 }
+pub fn new_roles(root: &Path, id: u64) -> Result<Value> {
+    voice_credits(root, id, 1, true)
+}
 fn voice_credits(root: &Path, id: u64, page: u32, latest: bool) -> Result<Value> {
     cached(
         root,

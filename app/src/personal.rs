@@ -43,6 +43,8 @@ pub(crate) struct Video {
 pub(crate) struct Moment {
     video: Video,
     millis: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     text: String,
 }
@@ -588,9 +590,26 @@ impl App {
         self.lib.moments.push(Moment {
             video,
             millis,
+            end_ms: None,
             text: String::new(),
         });
         self.dirty = true;
         self.player_notice(&format!("Saved {} to Notes", stamp(millis as f64 / 1000.)));
+    }
+}
+
+impl App {
+    pub(super) fn replay_episode(&mut self, ctx: &Context, a: &Anime, n: u32, millis: u64) {
+        let video = Video::episode(a, n);
+        self.open_personal(
+            ctx,
+            video.clone(),
+            Some(Moment {
+                video,
+                millis,
+                end_ms: None,
+                text: String::new(),
+            }),
+        );
     }
 }

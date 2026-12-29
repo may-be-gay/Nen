@@ -14,7 +14,7 @@ eframe = { version = "0.33.3", default-features = false, features = ["accesskit"
 wgpu = { version = "27.0.1", default-features = false, features = ["dx12"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 rfd = { version = "0.17", default-features = false }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 flate2 = "1"
 tempfile = "3"

@@ -122,7 +122,7 @@ fn convert(backup: Backup, mut saved: BTreeMap<u64, BTreeMap<u32, Value>>) -> io
                         .as_str()
                         .filter(|t| !t.is_empty() && t.len() <= 1024)
                     {
-                        e.episode_titles.insert(n, title.to_owned());
+                        e.set_episode_title(n, title.to_owned());
                     }
                     e.anime.mal = p["malId"].as_u64().unwrap_or(e.anime.mal);
                     if let Some(hash) = p["hash"].as_str().filter(|s| crate::catalog::valid_hash(s))

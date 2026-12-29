@@ -1,8 +1,11 @@
 use super::*;
-use egui::{Align2, FontId, Rect, Sense, pos2, vec2};
+use egui::{Align2, FontId, Rect, Sense, vec2};
 
 #[derive(Default)]
 pub(super) struct Discover {
+    pub visited: Vec<Arc<Anime>>,
+    pub episodes: Arc<Vec<episode_search::Hit>>,
+    pub episodes_pending: bool,
     pub filters: catalog::Filters,
     pub options: Option<(Vec<String>, Vec<String>)>,
     pub options_loading: bool,
@@ -18,9 +21,67 @@ pub(super) struct Discover {
     due: Option<Instant>,
     active: Option<usize>,
     options_attempted: bool,
+    show_filters: bool,
+}
+
+impl Discover {
+    pub(super) fn receive_episodes(&mut self, rows: Vec<episode_search::Hit>) {
+        self.episodes = Arc::new(rows);
+        self.episodes_pending = false;
+    }
 }
 
 impl App {
+    pub(super) fn change_search_privacy(&mut self, ctx: &Context) {
+        // Drop pending replies as well as visible results. Tonight and For you
+        // also use the most recent Browse results, even after leaving the page.
+        if self.catalog_id != 0 {
+            self.catalog_id += 1;
+        }
+        self.dismiss_search();
+        self.history = Default::default();
+        self.discover = Discover {
+            revision: self.discover.revision,
+            options: self.discover.options.take(),
+            options_loading: self.discover.options_loading,
+            options_attempted: self.discover.options_attempted,
+            ..Default::default()
+        };
+        self.results = Arc::default();
+        self.loading = false;
+        self.pageno = 1;
+        self.search.clear();
+        self.query.clear();
+        self.access.browse = 0;
+        self.access.language.clear();
+        self.picks.limit = 0;
+        self.picks.invalidate();
+        let id = egui::Id::new("anime search input");
+        ctx.memory_mut(|m| {
+            m.surrender_focus(id);
+            m.data.remove::<egui::text_edit::TextEditState>(id);
+        });
+        // Keep the current title when starting a private watch. Do not carry
+        // that title into normal navigation when the session ends.
+        if !self.lib.private
+            && self.playing.is_none()
+            && self.waiting.is_none()
+            && !self.together.connected()
+        {
+            self.cancel_source();
+            self.selected = None;
+            self.from_shelf = false;
+            self.source_query.clear();
+            self.episode_data = Default::default();
+            self.edition = Default::default();
+            self.watch_order.reset();
+            self.credits = Default::default();
+        }
+        if self.page == "Browse" {
+            self.load_catalog(ctx);
+        }
+    }
+
     pub(super) fn search_library(&self, query: &str) -> Vec<Anime> {
         if self.lib.private || query.is_empty() {
             return Vec::new();
@@ -82,7 +143,12 @@ impl App {
         }
         active != self.discover.active
     }
-    fn choose_search(&mut self, ctx: &Context, anime: Option<Anime>, recent: Option<usize>) {
+    pub(super) fn choose_search(
+        &mut self,
+        ctx: &Context,
+        anime: Option<Anime>,
+        recent: Option<usize>,
+    ) {
         if let Some(a) = &anime {
             self.query.clone_from(&a.title);
         } else if let Some(text) = recent.and_then(|i| self.lib.recent_searches.get(i)) {
@@ -234,36 +300,56 @@ impl App {
                 ui.set_width(width - 12.);
                 ui.spacing_mut().item_spacing.y = 0.;
                 if self.discover.recent {
-                    for (i, text) in self.lib.recent_searches.iter().enumerate() {
-                        let (r, row) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 35.), Sense::click());
-                        if row.hovered() || self.discover.active == Some(i) {
-                            ui.painter()
-                                .rect_filled(r, 5., ui.visuals().widgets.hovered.bg_fill);
-                        }
-                        chrome::icon(
-                            ui,
-                            "Changelog",
-                            r.left_center() + vec2(17., 0.),
-                            ui.visuals().weak_text_color(),
-                        );
-                        let title = ui.painter().with_clip_rect(r).text(
-                            r.left_center() + vec2(39., 0.),
-                            Align2::LEFT_CENTER,
-                            text,
-                            FontId::proportional(12.5),
-                            ui.visuals().text_color(),
-                        );
-                        if title.right() > r.right() {
-                            row.clone().on_hover_text(text);
-                        }
-                        if row
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            recent = Some(i);
-                        }
-                    }
+                    let height =
+                        (35. * self.lib.recent_searches.len() as f32).min(max_height - 12.);
+                    ui.set_height(height);
+                    chrome::vertical_scroll()
+                        .id_salt("recent searches")
+                        .max_height(height)
+                        .show(ui, |ui| {
+                            for (i, text) in self.lib.recent_searches.iter().enumerate() {
+                                let (r, row) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 35.),
+                                    Sense::click(),
+                                );
+                                row.widget_info(|| {
+                                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text)
+                                });
+                                if moved && self.discover.active == Some(i) {
+                                    row.scroll_to_me(None);
+                                }
+                                if row.hovered() || self.discover.active == Some(i) {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        5.,
+                                        ui.visuals().widgets.hovered.bg_fill,
+                                    );
+                                }
+                                chrome::icon(
+                                    ui,
+                                    "Changelog",
+                                    r.left_center() + vec2(17., 0.),
+                                    ui.visuals().weak_text_color(),
+                                );
+                                let title =
+                                    Rect::from_min_max(r.min + vec2(39., 0.), r.max - vec2(8., 0.));
+                                if chrome::text_line(
+                                    ui,
+                                    title,
+                                    text,
+                                    FontId::proportional(13.),
+                                    ui.visuals().text_color(),
+                                ) {
+                                    row.clone().on_hover_text(text);
+                                }
+                                if row
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    recent = Some(i);
+                                }
+                            }
+                        });
                     return;
                 }
                 let matches = self.discover.matches.take();
@@ -273,7 +359,8 @@ impl App {
                     }
                     Some(Ok(rows)) => {
                         let gap = ui.spacing().item_spacing.y;
-                        let height = ((67.5 + gap) * rows.len() as f32 - gap).min(max_height - 12.);
+                        let height = ((SUGGESTION_HEIGHT + gap) * rows.len() as f32 - gap)
+                            .min(max_height - 12.);
                         ui.set_height(height);
                         let scroll = chrome::vertical_scroll()
                             .id_salt(self.discover.revision)
@@ -314,48 +401,49 @@ impl App {
     }
 
     fn suggestion_row(&mut self, ui: &mut Ui, anime: &Anime, active: bool) -> egui::Response {
-        let (r, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 67.5), Sense::click());
-        if response.hovered() || active {
+        let (r, response) = ui.allocate_exact_size(
+            vec2(ui.available_width(), SUGGESTION_HEIGHT),
+            Sense::click(),
+        );
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &anime.title)
+        });
+        if !ui.is_rect_visible(r) {
+            return response;
+        }
+        if response.hovered() || response.has_focus() || active {
             ui.painter()
                 .rect_filled(r, 4, ui.visuals().widgets.hovered.bg_fill);
         }
-        let cover = Rect::from_center_size(pos2(r.left() + 34., r.center().y), vec2(51., 51.));
+        let cover = Rect::from_center_size(r.left_center() + vec2(25., 0.), vec2(34., 51.));
+        ui.painter().rect_filled(cover, 3., ui.visuals().panel_fill);
         self.poster(ui, anime, cover, 1.);
-        let painter = ui.painter().with_clip_rect(r);
-        let x = cover.right() + 13.;
-        painter.text(
-            pos2(x, r.center().y - 9.),
-            Align2::LEFT_CENTER,
+        let details = title_details(anime);
+        let offset = if details.is_empty() { 9. } else { 19. };
+        let title = Rect::from_min_size(
+            r.left_center() + vec2(54., -offset),
+            vec2((r.width() - 64.).max(1.), 18.),
+        );
+        let clipped = chrome::text_line(
+            ui,
+            title,
             &anime.title,
-            chrome::bold(12.),
+            chrome::bold(13.),
             ui.visuals().text_color(),
         );
-        let mut details = vec![format_name(&anime.format).to_owned()];
-        details.push(if anime.year > 0 {
-            anime.year.to_string()
-        } else {
-            "TBA".into()
-        });
-        if !anime.genres.is_empty() {
-            details.push(
-                anime
-                    .genres
-                    .iter()
-                    .take(2)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
-        }
-        painter.text(
-            pos2(x, r.center().y + 10.),
-            Align2::LEFT_CENTER,
-            details.join(" · "),
-            FontId::proportional(11.),
+        let short = chrome::text_line(
+            ui,
+            title.translate(vec2(0., 20.)),
+            &details,
+            FontId::proportional(12.),
             ui.visuals().weak_text_color(),
         );
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        if clipped || short {
+            response.on_hover_text(format!("{}\n{details}", anime.title).trim_end())
+        } else {
+            response
+        }
     }
 
     pub(super) fn load_filter_options(&mut self, ctx: &Context) {
@@ -373,9 +461,164 @@ impl App {
         }
     }
     pub(super) fn browse_filters(&mut self, ui: &mut Ui) {
-        if !self.discover.options_attempted {
-            self.load_filter_options(ui.ctx());
+        let searching = self.discover.has_title;
+        let first = if self.results.first().is_some_and(|a| a.catalog_only) {
+            "Top rated"
+        } else {
+            "Trending"
+        };
+        let mut section = None;
+        let bar = ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6., 3.);
+            for (title, season) in [(first, false), ("This season", true)] {
+                if chrome::tab(
+                    ui,
+                    title,
+                    !searching && self.discover.filters.this_season == season,
+                ) {
+                    section = Some(season);
+                }
+            }
+            if searching {
+                chrome::tab(ui, "Search", true);
+            }
+            let mut room = ui.available_size_before_wrap().x;
+            let tools = if self.lib.private { 0. } else { 72. };
+            if room < tools + 34. {
+                ui.end_row();
+                room = ui.available_size_before_wrap().x;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let compact = room < 304.;
+                ui.spacing_mut().item_spacing.x = if compact { 6. } else { 12. };
+                if !self.lib.private {
+                    for (tab, label, icon) in [
+                        (0, "Tonight", "Changelog"),
+                        (2, "Saved searches", "Bookmark"),
+                    ] {
+                        let pressed = if compact {
+                            chrome::square_sized(ui, icon, label, true, 30.).clicked()
+                        } else {
+                            chrome::quiet_button(ui, label, true)
+                        };
+                        if pressed {
+                            self.open_picks(tab);
+                        }
+                    }
+                }
+                let toggle = if room - tools < panels::action_width(ui, "Filters") {
+                    chrome::square_sized(ui, "Settings", "Filters", true, 30.)
+                } else {
+                    panels::action(ui, "Settings", "Filters", self.discover.show_filters)
+                };
+                if toggle.clicked() {
+                    self.discover.show_filters = !self.discover.show_filters;
+                }
+            });
+        });
+        let bounds = bar.response.rect;
+        ui.painter().hline(
+            bounds.x_range(),
+            bounds.bottom() + 1.,
+            ui.visuals().window_stroke,
+        );
+        ui.add_space(10.);
+        if let Some(season) = section {
+            self.search.clear();
+            self.query.clear();
+            self.discover.has_title = false;
+            self.discover.filters = catalog::Filters {
+                this_season: season,
+                ..Default::default()
+            };
         }
+
+        let changed = if self.discover.show_filters {
+            if !self.discover.options_attempted {
+                self.load_filter_options(ui.ctx());
+            }
+            let mut changed = self.filter_fields(ui);
+            ui.add_space(6.);
+            ui.horizontal(|ui| {
+                if chrome::quiet_button(ui, "Clear all", false) {
+                    let f = &mut self.discover.filters;
+                    changed |= *f != catalog::Filters::default();
+                    *f = Default::default();
+                    self.picks.limit = 0;
+                    self.access.browse = 0;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new("Show results").min_size(egui::vec2(106., 30.)))
+                        .clicked()
+                    {
+                        self.discover.show_filters = false;
+                    }
+                });
+            });
+            ui.add_space(10.);
+            changed
+        } else {
+            self.active_filters(ui)
+        };
+        if changed {
+            let f = &mut self.discover.filters;
+            f.this_season = false;
+            let (title, _) = parse_query(&self.search);
+            self.search = f.query(&title);
+            self.query.clone_from(&self.search);
+        }
+        if changed || section.is_some() {
+            self.pageno = 1;
+            self.load_catalog(ui.ctx());
+        }
+    }
+
+    // Episode counts and track availability only filter the current results.
+    fn active_filters(&mut self, ui: &mut Ui) -> bool {
+        let f = &mut self.discover.filters;
+        let mut changed = false;
+        let fields = [
+            &mut f.genre,
+            &mut f.tag,
+            &mut f.year,
+            &mut f.season,
+            &mut f.format,
+            &mut f.status,
+        ];
+        if fields.iter().all(|s| s.is_empty()) && self.picks.limit == 0 && self.access.browse == 0 {
+            return false;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(7., 5.);
+            for value in fields {
+                if !value.is_empty() && remove_filter(ui, format_name(value)) {
+                    value.clear();
+                    changed = true;
+                }
+            }
+            if self.picks.limit > 0 {
+                let label = if self.picks.limit == 1 {
+                    "1 episode".into()
+                } else {
+                    format!("Up to {} episodes", self.picks.limit)
+                };
+                if remove_filter(ui, &label) {
+                    self.picks.limit = 0;
+                }
+            }
+            if self.access.browse > 0
+                && let Some(mode) = availability::MODES.get(self.access.browse)
+                && remove_filter(ui, &format!("{mode} · {}", self.access.language))
+            {
+                self.access.browse = 0;
+            }
+        });
+        ui.add_space(10.);
+        changed
+    }
+
+    fn filter_fields(&mut self, ui: &mut Ui) -> bool {
         let mut changed = false;
         let empty = Vec::new();
         let (genres, tags) = self
@@ -385,137 +628,137 @@ impl App {
             .map(|(g, t)| (g, t))
             .unwrap_or((&empty, &empty));
         let year = catalog::calendar().0;
-        let cols = if ui.available_width() < 325. {
+        let years: Vec<_> = (1940..=year + 1).rev().map(|v| v.to_string()).collect();
+        let width = ui.available_width();
+        let cols = if width >= 1120. {
+            8
+        } else if width >= 526. {
+            4
+        } else if width >= 246. {
             2
-        } else if ui.ctx().content_rect().width() <= 1004. {
-            3
         } else {
-            6
+            1
         };
-        let w = (ui.available_width() - 12. * (cols - 1) as f32) / cols as f32;
-        ui.add_space(8.);
+        let step = (width + 10.) / cols as f32;
         let f = &mut self.discover.filters;
-        egui::Grid::new("browse filters")
+        egui::Grid::new(("browse filters", cols))
             .num_columns(cols)
-            .spacing(vec2(12., 8.))
+            .min_col_width(0.)
+            .spacing(vec2(10., 10.))
             .show(ui, |ui| {
-                changed |= choice(
-                    ui,
+                for (i, label) in [
                     "Genre",
-                    &mut f.genre,
-                    genres.iter().map(String::as_str),
-                    w,
-                );
-                changed |= choice(ui, "Tag", &mut f.tag, tags.iter().map(String::as_str), w);
-                if cols == 2 {
-                    ui.end_row();
+                    "Tag",
+                    "Year",
+                    "Season",
+                    "Format",
+                    "Airing status",
+                    "Episodes",
+                    "Tracks",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let x = (i % cols) as f32;
+                    let w = (step * (x + 1.)).round() - (step * x).round() - 10.;
+                    ui.vertical(|ui| {
+                        ui.set_width(w);
+                        ui.spacing_mut().item_spacing.y = 5.;
+                        panels::caption(ui, label);
+                        match i {
+                            0 => {
+                                changed |= choice(
+                                    ui,
+                                    label,
+                                    &mut f.genre,
+                                    genres.iter().map(String::as_str),
+                                )
+                            }
+                            1 => {
+                                changed |=
+                                    choice(ui, label, &mut f.tag, tags.iter().map(String::as_str))
+                            }
+                            2 => {
+                                changed |=
+                                    choice(ui, label, &mut f.year, years.iter().map(String::as_str))
+                            }
+                            3 => changed |= choice(ui, label, &mut f.season, SEASONS),
+                            4 => changed |= choice(ui, label, &mut f.format, FORMATS),
+                            5 => changed |= choice(ui, label, &mut f.status, STATUSES),
+                            6 => panels::dropdown(
+                                ui,
+                                label,
+                                &mut self.picks.limit,
+                                &[
+                                    (0, "Any"),
+                                    (1, "1 episode"),
+                                    (6, "Up to 6"),
+                                    (12, "Up to 12"),
+                                    (13, "Up to 13"),
+                                    (24, "Up to 24"),
+                                    (26, "Up to 26"),
+                                    (50, "Up to 50"),
+                                ],
+                                w,
+                            ),
+                            _ => {
+                                let mut modes = availability::MODES;
+                                modes[0] = "Any";
+                                panels::dropdown(
+                                    ui,
+                                    label,
+                                    &mut self.access.browse,
+                                    &modes.into_iter().enumerate().collect::<Vec<_>>(),
+                                    w,
+                                );
+                            }
+                        }
+                    });
+                    if (i + 1) % cols == 0 {
+                        ui.end_row();
+                    }
                 }
-                let years: Vec<_> = (1940..=year + 1).rev().map(|v| v.to_string()).collect();
-                changed |= choice(ui, "Year", &mut f.year, years.iter().map(String::as_str), w);
-                if cols == 3 {
-                    ui.end_row();
-                }
-                changed |= choice(ui, "Season", &mut f.season, SEASONS, w);
-                if cols == 2 {
-                    ui.end_row();
-                }
-                changed |= choice(ui, "Format", &mut f.format, FORMATS, w);
-                changed |= choice(ui, "Airing status", &mut f.status, STATUSES, w);
-                ui.end_row();
             });
-        if changed {
-            f.this_season = false;
-            let (title, _) = parse_query(&self.search);
-            self.search = f.query(&title);
-            self.query.clone_from(&self.search);
+        if self.access.browse > 0 {
+            ui.add_space(8.);
+            ui.horizontal_wrapped(|ui| {
+                ui.set_height(33.);
+                ui.add_space((width - 226.).max(0.));
+                ui.add_sized(
+                    vec2(78., 33.),
+                    egui::Label::new(egui::RichText::new("Language").weak().size(12.)),
+                )
+                .on_hover_text("Track availability comes from episodes checked on this profile.");
+                availability::language_picker(ui, &mut self.access.language);
+            });
         }
-        ui.add_space(19.);
-        let searching = !self.search.is_empty();
-        let (bar, _) = ui.allocate_exact_size(
-            vec2(ui.available_width(), if searching { 34. } else { 32. }),
-            Sense::hover(),
-        );
-        ui.painter().hline(
-            bar.x_range(),
-            bar.bottom() - 0.5,
-            ui.visuals().window_stroke,
-        );
-        let mut x = bar.left();
-        for (label, season, width) in [
-            ("Trending", false, 46.),
-            ("This season", true, 60.),
-            ("Search", false, 35.),
-        ] {
-            let search = label == "Search";
-            if search && !searching {
-                break;
-            }
-            let active = if searching {
-                search
-            } else {
-                f.this_season == season
-            };
-            let area = Rect::from_min_size(pos2(x, bar.top()), vec2(width, bar.height() - 1.));
-            let response = ui.interact(
-                area,
-                ui.id().with(label),
-                if search {
-                    Sense::hover()
-                } else {
-                    Sense::click()
-                },
-            );
-            let fg = ui.visuals().text_color();
-            ui.painter().text(
-                area.left_top() + vec2(0., 1.),
-                Align2::LEFT_TOP,
-                label,
-                FontId::proportional(12.),
-                if active || response.hovered() {
-                    fg
-                } else {
-                    ui.visuals().weak_text_color()
-                },
-            );
-            if active {
-                ui.painter().hline(
-                    area.x_range(),
-                    area.bottom() - 1.,
-                    egui::Stroke::new(1.8_f32, fg),
-                );
-            }
-            if !search
-                && response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-            {
-                self.search.clear();
-                self.query.clear();
-                self.discover.has_title = false;
-                *f = catalog::Filters {
-                    this_season: season,
-                    ..Default::default()
-                };
-                changed = true;
-            }
-            x += width + 25.5;
-        }
-        ui.add_space(14.);
-        if !self.search.is_empty() {
-            ui.label(
-                egui::RichText::new(format!("Results for {}", self.search))
-                    .weak()
-                    .size(11.)
-                    .line_height(Some(17.)),
-            );
-            ui.add_space(18.);
-        }
-        if changed {
-            self.pageno = 1;
-            self.load_catalog(ui.ctx());
-        }
+        changed
     }
 }
+
+fn remove_filter(ui: &mut Ui, label: &str) -> bool {
+    ui.add(
+        egui::Button::new(egui::RichText::new(format!("{label}   ×")).size(12.))
+            .min_size(vec2(0., 28.)),
+    )
+    .on_hover_text(format!("Remove {label}"))
+    .clicked()
+}
+
+pub(super) fn title_details(anime: &Anime) -> String {
+    let mut details = Vec::new();
+    if !anime.format.is_empty() {
+        details.push(format_name(&anime.format).to_owned());
+    }
+    if anime.year > 0 {
+        details.push(anime.year.to_string());
+    }
+    if !anime.genres.is_empty() {
+        details.push(anime.genres[..anime.genres.len().min(2)].join(", "));
+    }
+    details.join(" · ")
+}
+
 pub(super) fn format_name(value: &str) -> &str {
     match value {
         "TV" => "TV series",
@@ -542,33 +785,26 @@ fn choice<'a>(
     label: &str,
     value: &mut String,
     options: impl IntoIterator<Item = &'a str>,
-    w: f32,
 ) -> bool {
-    let mut changed = false;
-    ui.vertical(|ui| {
-        ui.set_width(w);
-        ui.weak(egui::RichText::new(label).size(11.));
-        ui.add_space(7.);
-        let items = std::iter::once("")
-            .chain(options)
-            .map(|v| (v, format_name(v)));
-        if let Some(new) = chrome::select(
-            ui,
-            label,
-            format_name(value),
-            egui::FontId::proportional(11.),
-            37.,
-            items,
-            value,
-        ) && new != *value
-        {
-            *value = new;
-            changed = true;
-        }
-    });
-    changed
+    let items = std::iter::once("")
+        .chain(options)
+        .map(|v| (v, format_name(v)));
+    if let Some(new) = chrome::select(
+        ui,
+        label,
+        format_name(value),
+        FontId::proportional(12.),
+        33.,
+        items,
+        value,
+    ) && new != *value
+    {
+        *value = new;
+        return true;
+    }
+    false
 }
-
+const SUGGESTION_HEIGHT: f32 = 63.;
 const SEASONS: [&str; 4] = ["WINTER", "SPRING", "SUMMER", "FALL"];
 const FORMATS: [&str; 6] = ["TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA"];
 const STATUSES: [&str; 5] = [
@@ -658,7 +894,8 @@ fn page_numbers(page: u32, last: u32) -> Vec<u32> {
 
 impl App {
     pub(super) fn catalog_page(&mut self, ui: &mut Ui) {
-        if self.loading {
+        self.episode_hits(ui);
+        if self.loading || (self.results.is_empty() && self.discover.episodes_pending) {
             ui.horizontal(|ui| {
                 ui.label(dialogs::loading_marker(ui.ctx()));
                 ui.weak("Loading…");
@@ -670,15 +907,70 @@ impl App {
             return;
         }
         if self.results.is_empty() {
-            ui.add_space(51.);
-            ui.label(egui::RichText::new("No titles found").font(chrome::bold(20.)));
-            ui.add_space(8.);
-            ui.weak("Try another title.");
-            ui.add_space(104.);
-        } else {
+            if !self.discover.episodes.is_empty() {
+                return;
+            }
+            library_tools::empty(
+                ui,
+                "Search",
+                "No titles found",
+                "Try another title or change the filters.",
+            );
+        } else if self.access.browse == 0 && self.picks.limit == 0 {
             self.cards(ui, &Arc::clone(&self.results), "", true);
+        } else {
+            let matches = |a: &Anime| {
+                self.picks.matches(a)
+                    && (self.access.browse == 0
+                        || self.lib.availability.matches(
+                            a,
+                            self.access.browse,
+                            &self.access.language,
+                        ))
+            };
+            let mut rows = self
+                .results
+                .iter()
+                .filter(|a| matches(a))
+                .cloned()
+                .collect::<Vec<_>>();
+            if self.pageno == 1
+                && self.access.browse != 0
+                && self.access.browse != 3
+                && self.search.is_empty()
+                && self.discover.filters == catalog::Filters::default()
+                && !self.lib.private
+            {
+                for entry in self.lib.entries.values() {
+                    let a = &entry.anime;
+                    if matches(a)
+                        && !a.adult
+                        && (self.lib.show_adult || !a.genres.iter().any(|g| g == "Ecchi"))
+                        && !rows.iter().any(|r| r.id == a.id)
+                    {
+                        rows.push(a.clone())
+                    }
+                }
+            }
+            if rows.is_empty() {
+                library_tools::empty(
+                    ui,
+                    "Search",
+                    "No matches on this page",
+                    if self.discover.more || self.pageno > 1 {
+                        "Try another page or change the filters."
+                    } else {
+                        "Try changing the filters."
+                    },
+                );
+            } else {
+                self.cards(ui, &rows, "", true);
+            }
         }
         let page = self.pageno;
+        if page == 1 && !self.discover.more && self.discover.last <= 1 {
+            return;
+        }
         let numbers = page_numbers(page, self.discover.last);
         let mut buttons = vec![(
             "Previous".to_owned(),

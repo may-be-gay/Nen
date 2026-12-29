@@ -110,8 +110,10 @@ impl App {
         let tabbed = matches!(dialog, Dialog::Settings | Dialog::Help);
         let editor = dialog == Dialog::Shelves;
         let cast = dialog == Dialog::Panel(Panel::Credits);
-        let fixed_header = matches!(dialog, Dialog::Panel(Panel::Credits | Panel::Series))
-            && panels::fixed_header(ctx);
+        let fixed_header = matches!(
+            dialog,
+            Dialog::Panel(Panel::Credits | Panel::Picks | Panel::Series)
+        ) && panels::fixed_header(ctx);
         let batch = matches!(dialog, Dialog::Batch | Dialog::Download);
         let record = batch || matches!(dialog, Dialog::Watch | Dialog::NewList);
         let library = editor || record;
@@ -812,6 +814,7 @@ impl App {
                     self.dirty = true;
                 }
                 if switch(ui, "Private session", &mut self.lib.private) {
+                    self.change_search_privacy(ui.ctx());
                     self.playback = Default::default();
                     self.dirty = true;
                     if let Some(p) = &mut self.playing {

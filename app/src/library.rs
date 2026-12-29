@@ -122,12 +122,17 @@ pub struct Entry {
     pub positions: BTreeMap<u32, f64>,
     pub durations: BTreeMap<u32, f64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub episode_titles: BTreeMap<u32, String>,
+    pub episode_titles: std::sync::Arc<BTreeMap<u32, String>>,
     pub sources: BTreeMap<u32, (String, Option<u64>, usize)>,
     pub updated: u64,
     pub lists: Vec<String>,
 }
 impl Entry {
+    // Search can keep a snapshot while playback learns another episode title.
+    pub fn set_episode_title(&mut self, n: u32, title: String) {
+        std::sync::Arc::make_mut(&mut self.episode_titles).insert(n, title);
+    }
+
     // Resume the most recent file, even if a later episode was marked watched by hand.
     // An imported list without a file starts at the next episode.
     pub fn continue_episode(&self) -> u32 {
@@ -431,6 +436,7 @@ pub struct Library {
     pub exit_after_downloads: bool,
     pub together_history: Vec<crate::app::together::WatchPoint>,
     pub player: crate::options::Options,
+    pub picks: crate::app::picks::Preferences,
     pub interests: crate::app::credits::Interests,
     pub availability: crate::app::availability::Availability,
     pub manual_source: bool,
@@ -525,6 +531,7 @@ impl Default for Library {
             together_history: vec![],
             player: Default::default(),
             interests: Default::default(),
+            picks: Default::default(),
             availability: Default::default(),
             manual_source: false,
             qualities: vec![1080, 720, 480, 360],

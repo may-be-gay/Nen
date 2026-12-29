@@ -988,6 +988,10 @@ impl App {
     }
 }
 
+pub(super) fn intermission(id: u64, n: u32) -> bool {
+    !guide::following(id, n..=n, false, None).is_empty()
+}
+
 fn arc_option(ui: &mut Ui, first: u32, last: u32, name: &str) -> bool {
     let w = ui.available_width();
     let (r, response) = ui.allocate_exact_size(vec2(w, 32.), Sense::click());

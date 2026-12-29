@@ -5,6 +5,7 @@ use egui::{RichText, vec2};
 pub(super) enum Panel {
     Series,
     Story,
+    Picks,
     Range,
     Year,
     Cuts,
@@ -17,6 +18,7 @@ impl Panel {
             Self::Series => "Series",
             Self::Year => "My year in anime",
             Self::Range => "Edit episodes",
+            Self::Picks => "Discover",
             Self::Story => "Continue in story order",
             Self::Cuts => "Compare versions",
             Self::Credits => "Cast and extras",
@@ -399,6 +401,16 @@ impl App {
             Some(open) => RowEnd::Disclosure(if open { "Hide arcs" } else { "Show arcs" }, open),
             None => RowEnd::Icon("Next"),
         };
+        self.poster_choice(ui, a, detail, selected, end)
+    }
+    pub(super) fn poster_choice(
+        &mut self,
+        ui: &mut Ui,
+        a: &Anime,
+        detail: &str,
+        selected: bool,
+        end: RowEnd<'_>,
+    ) -> bool {
         let r = item_row(ui, &a.title, detail, 42., selected, end);
         let poster =
             egui::Rect::from_center_size(r.rect.left_center() + vec2(25., 0.), vec2(30., 45.));
@@ -414,6 +426,7 @@ impl App {
             Panel::Series => self.series_panel(ui),
             Panel::Year => self.year_panel(ui),
             Panel::Range => self.range_panel(ui),
+            Panel::Picks => self.picks_panel(ui),
             Panel::Story => self.story_panel(ui),
             Panel::Cuts => self.compare_cuts(ui),
             Panel::Credits => self.credits_panel(ui),

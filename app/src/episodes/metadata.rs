@@ -557,3 +557,110 @@ pub fn cached_rows(root: &Path, id: u64, mal: u64, p: u32) -> Vec<Episode> {
     }
     rows.rows.into_values().collect()
 }
+
+// Index filenames once on the search worker. Never request metadata for
+// the titles in a profile as a side effect of searching for a word.
+#[derive(Default)]
+pub struct SearchCache {
+    files: std::collections::HashSet<String>,
+    kitsu: BTreeMap<(u64, u64), Vec<u32>>,
+    old: BTreeMap<u64, Vec<std::path::PathBuf>>,
+}
+impl SearchCache {
+    pub fn scan(root: &Path) -> Self {
+        let mut index = Self::default();
+        for file in fs::read_dir(root.join("catalog"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = file.file_name();
+            let Some(key) = name.to_str().and_then(|s| s.strip_suffix(".json")) else {
+                continue;
+            };
+            if let Some(s) = key.strip_prefix("kitsu-") {
+                let mut fields = s.split('-');
+                if let (Some(id), Some(series), Some(p), None) =
+                    (fields.next(), fields.next(), fields.next(), fields.next())
+                {
+                    if let (Ok(id), Ok(series), Ok(p)) = (id.parse(), series.parse(), p.parse()) {
+                        index.kitsu.entry((id, series)).or_default().push(p);
+                    }
+                    continue;
+                }
+            } else if !key.starts_with("episodes-v2-") && !key.starts_with("artwork-") {
+                continue;
+            }
+            index.files.insert(key.to_owned());
+        }
+        for file in fs::read_dir(root.join("episodes"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = file.file_name();
+            let Some((id, page)) = name
+                .to_str()
+                .and_then(|s| s.strip_suffix(".json"))
+                .and_then(|s| s.split_once('-'))
+            else {
+                continue;
+            };
+            if let Ok(mal) = id.parse()
+                && page.trim_end_matches("-images").parse::<u32>().is_ok()
+            {
+                index.old.entry(mal).or_default().push(file.path());
+            }
+        }
+        index
+    }
+    pub fn rows(&self, root: &Path, id: u64, mal: u64) -> Vec<Episode> {
+        let key = key(id, mal);
+        let mut state = State::default();
+        let mut map = self
+            .files
+            .contains(&key)
+            .then(|| cached::<Mapping>(root, &key))
+            .flatten();
+        if let Some(m) = map.as_mut() {
+            state.merge(std::mem::take(&mut m.rows))
+        }
+        let k = format!("kitsu-{id}-{mal}");
+        if self.files.contains(&k)
+            && let Some(k) = cached::<Kitsu>(root, &k)
+            && let Some(pages) = self.kitsu.get(&(id, k.id))
+        {
+            for p in pages {
+                if let Some(extra) = cached(root, &format!("kitsu-{id}-{}-{p}", k.id)) {
+                    state.merge_fallback(extra)
+                }
+            }
+        }
+        if let Some(m) = map
+            && !m.imdb.is_empty()
+            && let Some(extra) = cached::<Data>(root, &format!("{key}-{}", m.imdb))
+        {
+            state.merge_fallback(extra.rows)
+        }
+        if !split(id) && mal != 0 && mal != 61469 {
+            let art = format!("artwork-{id}-{mal}");
+            if self.files.contains(&art)
+                && let Some(extra) = cached(root, &art)
+            {
+                state.merge_fallback(extra)
+            }
+            if let Some(paths) = self.old.get(&mal) {
+                for path in paths {
+                    if let Ok(bytes) = fs::read(path)
+                        && let Ok(rows) = serde_json::from_slice(&bytes)
+                    {
+                        state.merge_fallback(rows)
+                    }
+                }
+            }
+        }
+        let mut rows = state.rows.into_values().collect::<Vec<_>>();
+        rows.sort_by_key(|r| r.number);
+        rows
+    }
+}

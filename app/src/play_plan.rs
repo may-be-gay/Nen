@@ -57,6 +57,9 @@ fn series_target(item: &Item, skip: impl Fn(&Anime, u32) -> bool) -> Option<(&An
 
 impl App {
     pub(super) fn has_next_video(&self, item: &Item) -> bool {
+        if let Some(next) = self.rerun_next(item) {
+            return next;
+        }
         self.room_queue_available()
             || self.first_queued().is_some()
             || match item {

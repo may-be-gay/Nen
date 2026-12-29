@@ -84,7 +84,7 @@ impl App {
                     && let Some(title) = crate::episodes::valid_title(&row.title)
                     && crate::episodes::saved_title(entry, row.number) != Some(title)
                 {
-                    entry.episode_titles.insert(row.number, title.to_owned());
+                    entry.set_episode_title(row.number, title.to_owned());
                     self.dirty = true;
                 } else {
                     self.dirty |= crate::episodes::save_title(entry, row.number, &row.title);

@@ -323,6 +323,7 @@ impl App {
         self.library_tools.summary = None;
         self.accounts.invalidate_previews();
         self.library_tools.report = None;
+        self.picks.invalidate();
         self.schedule.invalidate();
     }
 
@@ -519,6 +520,9 @@ impl App {
         let time = now();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8., 6.);
+            if !self.lib.private && chrome::quiet_button(ui, "Tonight and reruns", true) {
+                self.open_picks(0);
+            }
             for (kind, label, hint) in SMART {
                 let count = self.smart_items(kind, time).len();
                 let active = self.library_tools.smart == kind;

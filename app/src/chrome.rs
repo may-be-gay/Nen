@@ -150,6 +150,7 @@ impl App {
         let mut close = false;
         let mut jump = false;
         let extras = !self.lib.private && message == credits::OFFER;
+        let undo = !self.lib.private && message == "Hidden from suggestions · Undo";
         let actionable = self
             .schedule
             .notice_target
@@ -194,13 +195,15 @@ impl App {
                             r.right_center() - vec2(11., 0.),
                             vec2(22., 22.),
                         );
-                        if actionable || extras {
+                        if actionable || undo || extras {
                             let area =
                                 Rect::from_min_max(r.min, egui::pos2(hit.left(), r.bottom()));
                             jump = ui
                                 .interact(area, response.id.with("open"), egui::Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(if extras {
+                                .on_hover_text(if undo {
+                                    "Restore suggestion"
+                                } else if extras {
                                     "View extras"
                                 } else {
                                     "Go to first unwatched episode"
@@ -217,6 +220,8 @@ impl App {
         if jump {
             if extras {
                 self.open_extras(ctx)
+            } else if undo {
+                self.undo_hide()
             } else {
                 self.open_alert();
             }
@@ -1216,8 +1221,12 @@ impl App {
                 .frame(false)
                 .font(FontId::proportional(12.))
                 .hint_text(
-                    egui::RichText::new("Search for anime")
-                        .color(ui.visuals().weak_text_color().gamma_multiply(0.65)),
+                    egui::RichText::new(if sr.width() < 176. {
+                        "Search"
+                    } else {
+                        "Search for anime"
+                    })
+                    .color(ui.visuals().weak_text_color().gamma_multiply(0.65)),
                 )
                 .vertical_align(Align::Center),
         );

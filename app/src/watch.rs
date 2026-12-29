@@ -248,6 +248,7 @@ impl App {
             Note,
             Preferences,
             Reminders,
+            HideSuggestion,
             Range,
             Queue(personal::QueueAction),
             AniList,
@@ -265,6 +266,13 @@ impl App {
             menu.add(Item::Favorite, "Heart", "Favorite");
         }
         menu.add(Item::Save, "Bookmark", "Save");
+        if self.page == "Home"
+            && self.picks.special(shelf)
+            && !shelf.starts_with("Pinned · ")
+            && !self.lib.private
+        {
+            menu.add(Item::HideSuggestion, "Close", "Not interested");
+        }
         let mut status = Menu::new();
         status.add(Item::Edit, "Edit", "Edit progress");
         if !self.lib.private && a.row_count() > 1 {
@@ -330,6 +338,7 @@ impl App {
             Item::Edit => self.edit_watch(a),
             Item::Note => self.open_note(a, 0),
             Item::Reminders => self.toggle_reminder(a),
+            Item::HideSuggestion => self.hide_suggestion(a),
             Item::Range => self.edit_range(a, 1),
             Item::Queue(place) => {
                 self.queue_from_menu(&target.ctx, personal::Video::episode(a, 1), place)

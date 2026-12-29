@@ -24,6 +24,11 @@ struct Visit {
     search: String,
     filters: catalog::Filters,
     rows: Arc<Vec<Anime>>,
+    hits: Arc<Vec<episode_search::Hit>>,
+    hits_pending: bool,
+    tracks: usize,
+    language: String,
+    limit: u32,
     more: bool,
     last: u32,
     failed: bool,
@@ -75,6 +80,11 @@ impl App {
         };
         let changed = h.here.as_ref().is_none_or(|v| {
             v.page != self.page
+                || self.page == "Browse"
+                    && self.selected.is_none()
+                    && (v.search != self.search
+                        || v.number != self.pageno
+                        || v.filters != self.discover.filters)
                 || v.expanded != self.expanded
                 || v.folder.as_ref() != folder
                 || v.series.as_ref().map(|a| a.id) != self.selected.as_ref().map(|a| a.id)
@@ -105,6 +115,11 @@ impl App {
             v.search.clone_from(&self.search);
             v.filters.clone_from(&self.discover.filters);
             v.rows = Arc::clone(&self.results);
+            v.hits = Arc::clone(&self.discover.episodes);
+            v.hits_pending = self.discover.episodes_pending;
+            v.tracks = self.access.browse;
+            v.language.clone_from(&self.access.language);
+            v.limit = self.picks.limit;
             v.number = self.pageno;
             v.more = self.discover.more;
             v.last = self.discover.last;
@@ -145,6 +160,11 @@ impl App {
             self.query.clone_from(&v.search);
             self.discover.filters.clone_from(&v.filters);
             self.results = Arc::clone(&v.rows);
+            self.discover.episodes = Arc::clone(&v.hits);
+            self.discover.episodes_pending = v.hits_pending;
+            self.access.browse = v.tracks;
+            self.access.language.clone_from(&v.language);
+            self.picks.limit = v.limit;
             self.pageno = v.number;
             self.discover.more = v.more;
             self.discover.last = v.last;
@@ -159,6 +179,10 @@ impl App {
         self.notice.clear();
         if reload {
             self.load_catalog(ctx);
+        } else if self.page == "Browse" && self.discover.episodes_pending {
+            // The original reply belongs to another catalog request now.
+            let query = discover::parse_query(&self.search).0;
+            self.find_episodes(ctx, &query);
         }
         if let Some(a) = series {
             self.select(a);

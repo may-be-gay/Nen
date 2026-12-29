@@ -71,6 +71,8 @@ pub(crate) struct Availability {
 }
 #[derive(Default)]
 pub(super) struct Controls {
+    pub browse: usize,
+    pub language: String,
     pub source: usize,
     coverage: String,
     pub pending: bool,
@@ -145,6 +147,15 @@ impl Controls {
     }
 }
 
+pub(super) const MODES: [&str; 7] = [
+    "Any tracks",
+    "Complete audio",
+    "Partial audio",
+    "Unknown audio",
+    "Subtitles",
+    "Audio description",
+    "Descriptive captions",
+];
 fn span(first: u32, last: u32) -> String {
     if first == last {
         first.to_string()

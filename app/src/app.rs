@@ -4,6 +4,8 @@ pub(crate) mod availability;
 pub(crate) mod credits;
 #[path = "panels.rs"]
 mod panels;
+#[path = "picks.rs"]
+pub(crate) mod picks;
 use panels::Panel;
 pub(crate) fn mal_client_id() -> &'static str {
     accounts::CLIENT
@@ -24,6 +26,8 @@ mod dialogs;
 mod discover;
 #[path = "edition.rs"]
 mod edition;
+#[path = "episode_search.rs"]
+mod episode_search;
 #[path = "local.rs"]
 mod local;
 #[path = "markers.rs"]
@@ -88,7 +92,9 @@ use std::{
 type Files = Vec<(usize, String)>;
 enum Msg {
     Discussion(u64, u32, Result<Option<u64>>),
+    EpisodeMatches(u64, Vec<episode_search::Hit>),
     Credits(credits::Reply),
+    Picks(u64, picks::Reply),
     CacheCleared(Result<()>),
     StreamCleanup(Option<&'static str>),
     Account(&'static str, Result<accounts::AccountsResult>),
@@ -194,6 +200,7 @@ struct Playing {
     buffering: bool,
 }
 pub struct App {
+    picks: picks::State,
     access: availability::Controls,
     credits: credits::State,
     discord: discord::Discord,
@@ -323,6 +330,7 @@ impl App {
             discord: Default::default(),
             credits: Default::default(),
             access: Default::default(),
+            picks: Default::default(),
             together: Default::default(),
             offline: catalog::offline::Store::new(&root),
             next_catalog_check: Instant::now(),
@@ -498,6 +506,7 @@ impl App {
         let revision = self.shelf_revision;
         self.shelves.clear();
         self.shelf_pending.clear();
+        self.shelf_pending.insert("Trending".into());
         self.shelf_end.clear();
         if !force {
             self.trending = Arc::new(
@@ -574,6 +583,7 @@ impl App {
         self.catalog_id += 1;
         let id = self.catalog_id;
         let q = discover::parse_query(&self.search).0;
+        self.find_episodes(ctx, &q);
         self.discover.has_title = !q.is_empty();
         let p = self.pageno;
         self.loading = true;
@@ -704,7 +714,13 @@ impl App {
         self.descending = false;
         self.description_open = false;
         self.episodes_open = true;
-        self.selected = Some(Arc::new(a));
+        let selected = Arc::new(a);
+        if !self.lib.private && !selected.adult {
+            self.discover.visited.retain(|a| a.id != selected.id);
+            self.discover.visited.insert(0, selected.clone());
+            self.discover.visited.truncate(24);
+        }
+        self.selected = Some(selected);
         self.set_query();
         self.notice.clear();
     }
@@ -1277,6 +1293,46 @@ impl App {
                 .collect(),
         )
     }
+    fn home_shelves(&mut self, ui: &mut Ui) {
+        let mut personal = false;
+        let mut populated = false;
+        for name in self.lib.home_order() {
+            if !personal && name != "Continue watching" {
+                populated |= self.personal_shelves(ui);
+                personal = true;
+            }
+            if self.lib.hidden.contains(&name) {
+                continue;
+            }
+            let items = self.shelf_items(&name);
+            if !items.is_empty() {
+                self.cards(ui, &items, &name, false);
+                populated = true;
+            } else if !matches!(
+                name.as_str(),
+                "Continue watching" | "New episodes" | "Friends watching" | "Trending"
+            ) && !self.shelves.contains_key(&name)
+                && ui.next_widget_position().y < ui.clip_rect().bottom() + 180.
+            {
+                // Empty genres still need their first page. Keep the same
+                // visibility and concurrency limits as the populated shelves.
+                self.fetch_shelf(ui.ctx(), &name, 1);
+            }
+        }
+        if !populated {
+            if !self.shelf_pending.is_empty() {
+                ui.weak(format!("{}  Loading", dialogs::loading_marker(ui.ctx())));
+            } else {
+                library_tools::empty(
+                    ui,
+                    "Home",
+                    "No titles to show",
+                    "Browse for a title or choose more shelves.",
+                );
+            }
+        }
+    }
+
     fn cards(&mut self, ui: &mut Ui, items: &[Anime], shelf: &str, grid: bool) {
         let popup_open = egui::Popup::is_any_open(ui.ctx());
         let available = ui.available_width();
@@ -1293,7 +1349,9 @@ impl App {
             ui.next_widget_position(),
             egui::vec2(available, width * 1.5 + 134.),
         );
+        let special = self.page == "Home" && self.picks.special(shelf);
         let genre = self.page == "Home"
+            && !special
             && !matches!(
                 shelf,
                 "Trending" | "Continue watching" | "Friends watching" | "New episodes"
@@ -1482,6 +1540,18 @@ impl App {
                             if chrome::quiet_button(ui, "Calendar", true) {
                                 self.open_calendar();
                             }
+                        } else if special {
+                            if chrome::quiet_button(
+                                ui,
+                                if shelf.starts_with("Pinned · ") {
+                                    "View more"
+                                } else {
+                                    "Manage"
+                                },
+                                true,
+                            ) {
+                                self.manage_shelf(ui.ctx(), shelf);
+                            }
                         } else if chrome::quiet_button(ui, "View more", true) {
                             if remote {
                                 self.page = "Browse".into();
@@ -1512,9 +1582,7 @@ impl App {
             }
         }
         if items.is_empty() {
-            if shelf == "Continue watching" && self.page == "Home" {
-                ui.weak("Your recent watches will appear here.");
-            } else if self.shelf_pending.contains(shelf) {
+            if self.shelf_pending.contains(shelf) {
                 ui.weak("Loading…");
             } else if self.page == "Lists" {
                 ui.add_space(14.);
@@ -1671,6 +1739,8 @@ impl App {
                 }
                 let meta = if list && self.lib.lists.iter().any(|l| l == shelf) {
                     String::new()
+                } else if special && let Some(s) = self.picks.caption(shelf, a.id) {
+                    s
                 } else if list && !matches!(shelf, "Friends watching" | "Continue watching") {
                     self.lib.entries.get(&a.id).map_or_else(String::new, |e| {
                         shelves::list_caption(e, self.lib.spoiler_protection, self.pace_cuts())
@@ -1709,7 +1779,7 @@ impl App {
                         ui.visuals().weak_text_color(),
                         width,
                     );
-                    job.wrap.max_rows = if regular_list || shelf == "Continue watching" {
+                    job.wrap.max_rows = if regular_list || special || shelf == "Continue watching" {
                         2
                     } else {
                         1
@@ -1943,7 +2013,7 @@ impl App {
                     && crate::episodes::valid_title(&row.title).is_some()
                     && e.episode_titles.get(ep) != Some(&row.title)
                 {
-                    e.episode_titles.insert(*ep, row.title.clone());
+                    e.set_episode_title(*ep, row.title.clone());
                 }
                 e.record_episode(*ep, pos, p.duration, p.end);
                 if let Some(gap) = gap
@@ -1977,6 +2047,7 @@ impl App {
                     self.notice = message.into();
                 }
                 Msg::Discussion(id, n, result) => self.receive_discussion(id, n, result),
+                Msg::Picks(request, data) => self.receive_picks(request, data),
                 Msg::Credits(data) => self.receive_credits(data),
                 Msg::Portrait(dir, id, ok) => self.receive_portrait(ctx, dir, id, ok),
                 Msg::CacheCleared(result) => {
@@ -2005,28 +2076,31 @@ impl App {
                         }
                     }
                 }
-                Msg::Home(revision, result) if revision == self.shelf_revision => match result {
-                    Ok(items) => {
-                        if items.first().is_none_or(|a| !a.catalog_only)
-                            && let Ok(bytes) = serde_json::to_vec(&items)
-                        {
-                            let _ = fs::write(
-                                self.root.join(if self.lib.show_adult {
-                                    "trending-all.json"
-                                } else {
-                                    "trending.json"
-                                }),
-                                bytes,
-                            );
+                Msg::Home(revision, result) if revision == self.shelf_revision => {
+                    self.shelf_pending.remove("Trending");
+                    match result {
+                        Ok(items) => {
+                            if items.first().is_none_or(|a| !a.catalog_only)
+                                && let Ok(bytes) = serde_json::to_vec(&items)
+                            {
+                                let _ = fs::write(
+                                    self.root.join(if self.lib.show_adult {
+                                        "trending-all.json"
+                                    } else {
+                                        "trending.json"
+                                    }),
+                                    bytes,
+                                );
+                            }
+                            self.invalidate_lists();
+                            self.trending = Arc::new(items);
                         }
-                        self.invalidate_lists();
-                        self.trending = Arc::new(items);
+                        Err(e) if self.trending.is_empty() && crate::network::status().is_ok() => {
+                            self.notice = format!("Could not load trending titles: {e}")
+                        }
+                        _ => {}
                     }
-                    Err(e) if self.trending.is_empty() && crate::network::status().is_ok() => {
-                        self.notice = format!("Could not load trending titles: {e}")
-                    }
-                    _ => {}
-                },
+                }
                 Msg::Shelf(rev, name, page, result) if rev == self.shelf_revision => {
                     self.shelf_pending.remove(&name);
                     if let Ok(mut rows) = result {
@@ -2058,6 +2132,9 @@ impl App {
                 Msg::Changes(result) => self.changes.append(result),
                 Msg::Suggestions(id, result) if id == self.discover.revision => {
                     self.discover.matches = Some(result);
+                }
+                Msg::EpisodeMatches(id, rows) if id == self.catalog_id => {
+                    self.discover.receive_episodes(rows)
                 }
                 Msg::Catalog(id, result) if id == self.catalog_id => {
                     self.loading = false;
@@ -2590,6 +2667,17 @@ impl App {
             .playing
             .as_ref()
             .is_some_and(|p| self.personal.replaying(p));
+        if self.rerun_next(&item).is_some() {
+            if self.sleep.autoplay(true, Instant::now()) && self.sleep != play_plan::Sleep::End {
+                self.sleep.advance();
+                self.play_rerun(ctx);
+            } else {
+                self.stop();
+                self.torrent = None;
+                self.picks.clear_session();
+            }
+            return;
+        }
         if !replay {
             self.smart_finished(&item);
         }
@@ -2617,6 +2705,10 @@ impl App {
         }
     }
     fn next_episode(&mut self, ctx: &Context, item: Item) {
+        if self.rerun_next(&item).is_some() {
+            self.play_rerun(ctx);
+            return;
+        }
         if self.play_from_room_queue() {
             return;
         }
@@ -2763,6 +2855,7 @@ impl App {
                 {
                     let item = p.item.clone();
                     if action == "story-next"
+                        && self.rerun_next(&item).is_none()
                         && !self.personal.replaying(p)
                         && self.offer_story(&item)
                     {
@@ -2904,6 +2997,7 @@ impl App {
         self.accounts = Default::default();
         self.credits = Default::default();
         self.access = Default::default();
+        self.picks = Default::default();
         self.lib = lib;
         self.downloads = Default::default();
         self.closing = Default::default();
@@ -3117,6 +3211,7 @@ impl eframe::App for App {
         if !self.switching_episode() {
             self.sleep = Default::default();
             self.personal.clear_pending();
+            self.picks.clear_session();
         }
         // Keep fullscreen across player restarts. Guests waiting for the
         // host can still leave fullscreen while no player handles their keys.
@@ -3184,7 +3279,7 @@ impl eframe::App for App {
                         self.header(ui);
                         self.network_alert(ui);
                         ui.add_space(if self.page == "Browse" && self.selected.is_none() {
-                            63.
+                            16.
                         } else if self.page == "Lists" && self.visible_series().is_none() {
                             23.
                         } else if narrow && self.visible_series().is_some() {
@@ -3229,22 +3324,7 @@ impl eframe::App for App {
                                     );
                                 }
                             }
-                            "Home" => {
-                                for name in self.lib.home_order() {
-                                    if self.lib.hidden.contains(&name) {
-                                        continue;
-                                    }
-                                    let items = self.shelf_items(&name);
-                                    if !items.is_empty()
-                                        || !matches!(
-                                            name.as_str(),
-                                            "Friends watching" | "New episodes"
-                                        )
-                                    {
-                                        self.cards(ui, &items, &name, false);
-                                    }
-                                }
-                            }
+                            "Home" => self.home_shelves(ui),
                             _ => {
                                 self.browse_filters(ui);
                                 self.catalog_page(ui);

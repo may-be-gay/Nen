@@ -19,7 +19,25 @@ impl State {
     }
 }
 
+impl Interests {
+    pub(in crate::app) fn follow_role(&self, key: &str) -> Option<&str> {
+        self.creators
+            .get(key)?
+            .role
+            .lines()
+            .next()?
+            .split(" (")
+            .next()
+    }
+}
+
 impl App {
+    pub(in crate::app) fn follow_portrait(&mut self, ui: &Ui, key: &str, rect: Rect) {
+        if let Some(c) = self.lib.interests.creators.get(key).cloned() {
+            self.creator_face(ui, rect.center(), &c, rect.width().min(rect.height()));
+        }
+    }
+
     pub(in crate::app) fn credits_panel(&mut self, ui: &mut Ui) -> bool {
         let Some(a) = self.selected.clone() else {
             return true;
@@ -172,6 +190,7 @@ impl App {
                     } else {
                         self.lib.interests.creators.insert(c.key(), c.clone());
                     }
+                    self.picks.invalidate();
                     self.dirty = true;
                 }
                 if inline {

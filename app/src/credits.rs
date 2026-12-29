@@ -805,3 +805,15 @@ impl App {
         .inner
     }
 }
+
+impl Interests {
+    pub(super) fn follows(&self) -> Vec<(String, (bool, u64, String))> {
+        self.creators
+            .iter()
+            .map(|(key, c)| (key.clone(), (c.studio, c.id, c.name.clone())))
+            .collect()
+    }
+    pub(super) fn unfollow(&mut self, key: &str) {
+        self.creators.remove(key);
+    }
+}

@@ -221,7 +221,8 @@ pub fn parse(v: &Value) -> Option<Anime> {
         },
     })
 }
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Filters {
     pub genre: String,
     pub tag: String,

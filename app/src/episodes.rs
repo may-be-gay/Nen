@@ -73,7 +73,7 @@ pub fn save_title(entry: &mut Entry, ep: u32, title: &str) -> bool {
     let Some(title) = valid_title(title) else {
         return false;
     };
-    entry.episode_titles.insert(ep, title.to_owned());
+    entry.set_episode_title(ep, title.to_owned());
     true
 }
 

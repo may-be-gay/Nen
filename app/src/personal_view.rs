@@ -312,6 +312,11 @@ impl App {
                     );
                 }
                 let time = stamp(m.millis as f64 / 1000.);
+                let time = if m.end_ms.is_some() {
+                    format!("↻ {time}")
+                } else {
+                    time
+                };
                 let title = if matches!(m.video.key, Key::Local(..)) && self.lib.spoiler_protection
                 {
                     "Local file"

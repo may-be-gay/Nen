@@ -40,6 +40,18 @@ fn normalized(s: &str) -> String {
 fn number(pattern: &Regex, title: &str) -> Option<u32> {
     pattern.captures(title)?[1].parse().ok()
 }
+pub(crate) fn season_label(s: &str) -> Option<u32> {
+    let s = normalized(s.trim());
+    // A cour or part can end in a number without being a separate season.
+    season(&s).or_else(|| {
+        if part(&s).is_some() || s.ends_with(" season") {
+            return None;
+        }
+        sequel_suffix(&s)
+            .filter(|(base, _)| !base.ends_with(" part") && !base.ends_with(" cour"))
+            .map(|(_, n)| n)
+    })
+}
 fn season(s: &str) -> Option<u32> {
     number(re!(r"\bs(\d{1,2})\b"), s)
 }

@@ -128,6 +128,13 @@ impl Library {
             self.player.one_pace = Default::default();
         }
     }
+    pub fn playback_speed(&self, id: Option<u64>) -> f64 {
+        id.and_then(|id| self.anime_choices(id))
+            .and_then(|c| c.speed)
+            .or(self.player.global.speed)
+            .filter(|n| (0.25..=100.).contains(n))
+            .unwrap_or(1.)
+    }
     pub fn choices(&self, id: Option<u64>) -> &Choices {
         id.and_then(|id| self.anime_choices(id))
             .unwrap_or(&self.player.global)
