@@ -69,9 +69,9 @@ fn download_menu(
     a: &Anime,
     edit: &Edit,
 ) -> Option<RowAction> {
-    let on_row = row.secondary_clicked() || row.context_menu_opened();
+    let on_row = action_menu::requested(row);
     let popup = if on_row {
-        egui::Popup::context_menu(row)
+        action_menu::context_popup(row)
     } else if button.clicked() || button.secondary_clicked() || button.context_menu_opened() {
         let popup = egui::Popup::menu(button).align(egui::RectAlign::BOTTOM_END);
         if button.secondary_clicked() {

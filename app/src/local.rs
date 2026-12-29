@@ -29,7 +29,7 @@ fn refresh_menu(target: &egui::Response) -> bool {
 }
 
 fn local_menu(target: &egui::Response, icon: &'static str, label: &'static str) -> bool {
-    if !target.secondary_clicked() && !target.context_menu_opened() {
+    if !action_menu::requested(target) {
         return false;
     }
     let mut menu = Menu::new();

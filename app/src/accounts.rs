@@ -1,4 +1,6 @@
 use super::*;
+#[path = "sync_preview.rs"]
+mod preview;
 use crate::library::Entry;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1048,6 +1050,7 @@ const EDIT_WAIT: Duration = Duration::from_secs(12);
 const RETRY_WAIT: Duration = Duration::from_secs(60);
 const PERIOD: Duration = Duration::from_secs(300);
 struct Connected {
+    preview: Option<preview::LastCheck>,
     totals: Option<WatchTotals>,
     before_import: Option<Arc<HashSet<u64>>>,
     user: String,
@@ -1061,6 +1064,7 @@ impl Connected {
     fn loaded(user: String, synced: u64, at: Instant, totals: Option<WatchTotals>) -> Self {
         Self {
             totals,
+            preview: None,
             user,
             synced,
             due: at + OPEN_WAIT,
@@ -1098,12 +1102,15 @@ enum ProfileEdit {
 
 enum AccountPrompt {
     Switch(u32),
+    Disconnect(&'static str),
     Import(&'static str),
     Restore(Box<Library>),
 }
 
 #[derive(Default)]
 pub(super) struct Accounts {
+    range: preview::RangeEdit,
+    comparing: bool,
     edit: ProfileEdit,
     focus_editor: bool,
     prompt: Option<AccountPrompt>,
@@ -1182,14 +1189,6 @@ impl Accounts {
             }
         }
     }
-    pub(super) fn profile_label(&mut self, root: &Path, id: u32) -> String {
-        self.load(root, id);
-        let mut label = String::from("Current profile");
-        for (provider, account) in &self.users {
-            label.push_str(&format!(" · {provider}: {}", account.user));
-        }
-        label
-    }
     pub(super) fn cancel_if_private(&mut self, private: bool) {
         if private {
             self.cancel();
@@ -1244,12 +1243,29 @@ fn repeat_count(v: &Value) -> Result<u32> {
         .map(|n| n as u32)
         .ok_or_else(|| "Invalid rewatch count.".into())
 }
-fn describe_entry(e: &Entry) -> String {
-    if e.repeat > 0 {
-        format!("{} ({}, ×{})", e.status, e.progress, e.repeat)
-    } else {
-        format!("{} ({})", e.status, e.progress)
+fn watch_label(e: &Entry) -> &'static str {
+    match e.status.as_str() {
+        "CURRENT" => "Watching",
+        "COMPLETED" => "Completed",
+        "PLANNING" => "Watch Later",
+        "DROPPED" => "Dropped",
+        "PAUSED" => "Paused",
+        "REPEATING" => "Rewatching",
+        _ => "Local",
     }
+}
+
+fn describe_entry(e: &Entry) -> String {
+    let mut text = format!("{} · {}", watch_label(e), e.progress);
+    if e.repeat > 0 {
+        let times = if e.repeat == 1 {
+            "rewatch"
+        } else {
+            "rewatches"
+        };
+        text.push_str(&format!(" · {} {times}", e.repeat))
+    }
+    text
 }
 fn state(e: Option<&Entry>) -> Option<(&str, u32, u32)> {
     e.map(|v| (v.status.as_str(), v.progress, v.repeat))
@@ -1259,6 +1275,40 @@ fn exceeds_total(e: &Entry) -> bool {
         .episode_total()
         .is_some_and(|total| e.progress > total)
 }
+// Keep only the identifiers and bounds needed to check an incoming row.
+// Full local entries include private history and media paths.
+#[derive(Clone, Copy)]
+struct TitleMatch {
+    mal: u64,
+    movie: Option<bool>,
+    total: Option<u32>,
+}
+impl TitleMatch {
+    fn of(a: &Anime) -> Self {
+        Self {
+            mal: a.mal,
+            movie: (!a.format.is_empty()).then_some(a.format == "MOVIE"),
+            total: a.episode_total(),
+        }
+    }
+    fn allows(self, other: &Entry, local_progress: u32) -> bool {
+        let b = Self::of(&other.anime);
+        (self.mal == 0 || b.mal == 0 || self.mal == b.mal)
+            && self.movie.zip(b.movie).is_none_or(|(a, b)| a == b)
+            && self.total.zip(b.total).is_none_or(|(a, b)| a == b)
+            && self.total.is_none_or(|n| other.progress <= n)
+            && b.total.is_none_or(|n| local_progress <= n)
+    }
+}
+fn compatible_entries(a: &Entry, b: &Entry) -> bool {
+    a.anime.id != 0
+        && a.anime.id == b.anime.id
+        && !a.anime.catalog_only
+        && !b.anime.catalog_only
+        && !exceeds_total(a)
+        && !exceeds_total(b)
+        && TitleMatch::of(&a.anime).allows(b, a.progress)
+}
 fn can_send(e: &Entry) -> bool {
     valid_status(&e.status)
         && !exceeds_total(e)
@@ -1266,6 +1316,7 @@ fn can_send(e: &Entry) -> bool {
         && (e.status != "CURRENT"
             || e.progress > 0
             || e.repeat > 0
+            || e.count_updated>0
             // A later edit can finish before episode 1. Do not create a
             // zero-progress entry online just to remember the gap.
             || (!e.watched.is_empty() && !e.edit_progress_protected())
@@ -1329,6 +1380,7 @@ struct SyncInput {
     before_import: Option<Arc<HashSet<u64>>>,
     mode: Mode,
     local: WatchList,
+    titles: BTreeMap<u64, TitleMatch>,
     // Never send metadata from the public search index to either account.
     unverified: BTreeMap<u64, Anime>,
     // Local only. Neither provider gets edit IDs, offsets or partial episodes.
@@ -1340,12 +1392,24 @@ struct SyncInput {
     favorite_edits: BTreeMap<u64, bool>,
 }
 impl SyncInput {
+    fn compatible(&self, row: &Entry) -> bool {
+        let id = row.anime.id;
+        self.titles.get(&id).is_none_or(|info| {
+            info.allows(row, self.local.get(&id).map_or(0, |watch| watch.progress))
+        })
+    }
     fn for_library(lib: &Library, mode: Mode) -> Self {
         Self {
             before_import: None,
             mode,
             linked_edits: None,
             local: snapshot(lib),
+            titles: lib
+                .entries
+                .iter()
+                .filter(|(id, e)| **id == e.anime.id && !e.anime.catalog_only)
+                .map(|(&id, e)| (id, TitleMatch::of(&e.anime)))
+                .collect(),
             unverified: lib
                 .entries
                 .iter()
@@ -1479,7 +1543,7 @@ fn plan_sync(
         baseline.retain(|id, _| !input.local.contains_key(id) || before.contains(id));
     }
     for (&id, row) in remote {
-        if input.unverified.contains_key(&id) {
+        if input.unverified.contains_key(&id) || row.anime.id != id || !input.compatible(row) {
             plan.unverified += 1;
             continue;
         }
@@ -1625,6 +1689,7 @@ fn plan_sync(
 }
 
 struct Pull {
+    preview: preview::LastCheck,
     input: SyncInput,
     plan: Plan,
     favorites: Option<Favorites>,
@@ -1746,7 +1811,10 @@ fn merge_changes(source: Vec<Entry>, target: Remote, provider: &str) -> Vec<Chan
         }
         let there = targets.remove(&item.anime.id);
         if let Some(old) = &there {
-            if old.status == "REPEATING" || old.progress > item.progress {
+            if !compatible_entries(&item, old)
+                || old.status == "REPEATING"
+                || old.progress > item.progress
+            {
                 continue;
             }
             if old.status == "COMPLETED" {
@@ -1860,6 +1928,7 @@ pub(super) struct AccountsResult {
     result: Outcome,
 }
 enum Outcome {
+    Compared(preview::LastCheck),
     Favorites(BTreeMap<u64, bool>),
     Synced(Box<Pull>),
     Merge(&'static str, Vec<Change>),
@@ -1870,6 +1939,7 @@ enum Outcome {
     },
 }
 enum Task {
+    Compare,
     Favorites(BTreeMap<u64, bool>),
     Sync(SyncInput),
     Merge(&'static str, PathBuf),
@@ -1908,13 +1978,27 @@ fn authorize(
 }
 fn current(changes: &[Change], entries: &BTreeMap<u64, Entry>, local: bool) -> bool {
     changes.iter().all(|row| {
-        row.choice == Choice::Keep
-            || state(entries.get(&row.id()))
-                == state(if local {
-                    row.here.as_ref()
-                } else {
-                    row.there.as_ref()
-                })
+        if row.choice == Choice::Keep {
+            return true;
+        }
+        let previous = if local {
+            row.here.as_ref()
+        } else {
+            row.there.as_ref()
+        };
+        let present = entries.get(&row.id());
+        if state(present) != state(previous) {
+            return false;
+        }
+        let Some((a, b)) = present.zip(previous) else {
+            return true;
+        };
+        // A refreshed list can move an entry to a different mapping even
+        // when its watch count is identical. Require another review then.
+        a.anime.id == row.id()
+            && compatible_entries(a, b)
+            && (a.anime.mal == b.anime.mal || (local && b.anime.mal == 0))
+            && (a.anime.format == "MOVIE") == (b.anime.format == "MOVIE")
     })
 }
 
@@ -1963,6 +2047,14 @@ fn resolve_changes(
         let there = change.there.as_ref().ok_or("Missing provider entry.")?;
         let mut row = there.clone();
         value.put(&mut row);
+        if !valid_status(&row.status)
+            || !compatible_entries(here, there)
+            || !compatible_entries(here, &row)
+        {
+            return Err(
+                "The title or episode count needs verification. Refresh to compare again.".into(),
+            );
+        }
         if value != &Watch::from_entry(there) {
             send.push(Change {
                 here: Some(row.clone()),
@@ -2010,6 +2102,16 @@ fn perform(
                 result: Outcome::Favorites(edits),
             });
         }
+        Task::Compare => {
+            let Remote { rows, mal_ids } = read_list(&mut auth, provider, &cancel)?;
+            active(&cancel)?;
+            let entries = rows.into_iter().map(|e| (e.anime.id, e)).collect();
+            let comparison = preview::LastCheck::read(&entries, &auth, &mal_ids);
+            return Ok(AccountsResult {
+                auth,
+                result: Outcome::Compared(comparison),
+            });
+        }
         Task::Sync(mut input) => {
             let Remote { rows, mal_ids } = read_list(&mut auth, provider, &cancel)?;
             // A build without a stored baseline always initializes in read-only
@@ -2054,13 +2156,22 @@ fn perform(
             } else {
                 None
             };
+            let mut preview = preview::LastCheck::read(&remote, &auth, &mal_ids);
+            for change in &plan.uploads {
+                if change.choice == Choice::Upload
+                    && let Some(e) = &change.here
+                {
+                    preview.entries.insert(change.id(), e.clone());
+                }
+            }
             let catalog = remote
                 .into_values()
-                .filter(|e| !input.unverified.contains_key(&e.anime.id))
+                .filter(|e| !input.unverified.contains_key(&e.anime.id) && input.compatible(e))
                 .map(|e| e.anime)
                 .chain(confirmed)
                 .collect();
             Outcome::Synced(Box::new(Pull {
+                preview,
                 input,
                 plan,
                 favorites,
@@ -2127,12 +2238,12 @@ fn account_rule(ui: &mut Ui) {
 }
 
 fn account_separator(ui: &mut Ui) {
-    ui.add_space(23.);
+    ui.add_space(15.);
     account_rule(ui);
-    ui.add_space(20.);
+    ui.add_space(15.);
 }
 
-pub(super) fn sync_time(seconds: u64) -> Option<String> {
+fn local_sync_time(seconds: u64) -> Option<windows_sys::Win32::Foundation::SYSTEMTIME> {
     use windows_sys::Win32::{
         Foundation::{FILETIME, SYSTEMTIME},
         System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
@@ -2154,6 +2265,25 @@ pub(super) fn sync_time(seconds: u64) -> Option<String> {
     } {
         return None;
     }
+    Some(local)
+}
+
+fn sync_stamp(seconds: u64) -> Option<String> {
+    let local = local_sync_time(seconds)?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][local.wMonth as usize - 1];
+    Some(format!(
+        "{month} {}, {}:{:02} {}",
+        local.wDay,
+        (local.wHour + 11) % 12 + 1,
+        local.wMinute,
+        if local.wHour < 12 { "AM" } else { "PM" }
+    ))
+}
+
+pub(super) fn sync_time(seconds: u64) -> Option<String> {
+    let local = local_sync_time(seconds)?;
     Some(format!(
         "{}/{}/{}, {}:{:02}:{:02} {}",
         local.wMonth,
@@ -2166,7 +2296,7 @@ pub(super) fn sync_time(seconds: u64) -> Option<String> {
     ))
 }
 
-fn account_button(ui: &Ui, label: &str, selected: bool) -> egui::Button<'static> {
+pub(super) fn account_button(ui: &Ui, label: &str, selected: bool) -> egui::Button<'static> {
     let mut text = egui::RichText::new(label);
     if selected {
         text = text.color(if ui.visuals().dark_mode {
@@ -2191,9 +2321,93 @@ fn review_height(ui: &Ui, controls: f32) -> f32 {
     (height * 0.5).min((height * 0.85 - controls).max(76.))
 }
 
+fn review_field(
+    ui: &mut Ui,
+    provider: &str,
+    row: (&Entry, &Entry, usize),
+    choice: &mut Choice,
+    one_title: bool,
+    stacked: bool,
+) {
+    let (here, there, i) = row;
+    let field = ["Watch status", "Episode progress", "Rewatches"][i];
+    let value = |entry: &Entry| match i {
+        0 => watch_label(entry).to_owned(),
+        1 => entry.progress.to_string(),
+        _ => entry.repeat.to_string(),
+    };
+
+    let width = ui.available_width();
+    let button = if stacked {
+        (width - 8.) * 0.5
+    } else if provider == MAL {
+        184.
+    } else {
+        148.
+    };
+    let label = if stacked {
+        width
+    } else {
+        width - button * 2. - 16.
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.set_row_height(36.);
+        if one_title {
+            ui.allocate_ui_with_layout(
+                egui::vec2(label, 36.),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_width(label);
+                    ui.label(field);
+                },
+            );
+        } else {
+            ui.allocate_ui_with_layout(
+                egui::vec2(label, 36.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(label);
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&here.anime.title).font(chrome::bold(13.)),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&here.anime.title);
+                    ui.weak(egui::RichText::new(field).size(12.));
+                },
+            );
+        }
+        if stacked {
+            ui.end_row();
+        }
+        for (name, side, entry) in [
+            ("Nen", Choice::Upload, here),
+            (provider, Choice::Download, there),
+        ] {
+            let name = if name == MAL && button < 172. {
+                "MAL"
+            } else {
+                name
+            };
+            let text = format!("{name} · {}", value(entry));
+            if ui
+                .add_sized(
+                    [button, 36.],
+                    account_button(ui, &text, *choice == side).truncate(),
+                )
+                .on_hover_text(format!("Keep {text}"))
+                .clicked()
+            {
+                *choice = side;
+            }
+        }
+    });
+}
+
 fn review_fields(ui: &mut Ui, review: &mut Review) {
     let provider = review.provider;
-    ui.label(egui::RichText::new("Choose which values to keep.").size(12.));
     let mut rows = vec![];
     for change in &review.changes {
         let (Some(here), Some(there)) = (&change.here, &change.there) else {
@@ -2205,66 +2419,103 @@ fn review_fields(ui: &mut Ui, review: &mut Review) {
             }
         }
     }
+    let one_title = review.changes.len() == 1 && rows.len() > 1;
+    if one_title && let Some(&(entry, _, _)) = rows.first() {
+        let title = &entry.anime.title;
+        ui.add(egui::Label::new(egui::RichText::new(title).font(chrome::bold(14.))).truncate())
+            .on_hover_text(title);
+    }
     account_rule(ui);
-    chrome::vertical_scroll()
-        .id_salt(("review", provider))
-        .max_height(review_height(ui, 340.))
-        .show_rows(ui, 76., rows.len(), |ui, range| {
-            for &(here, there, i) in &rows[range] {
-                let field = ["Watch status", "Episode progress", "Rewatches"][i];
-                let value = |entry: &Entry| match i {
-                    0 => entry.status.clone(),
-                    1 => entry.progress.to_string(),
-                    _ => entry.repeat.to_string(),
-                };
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.;
-                    ui.add(egui::Label::new(format!("{} - {field}", here.anime.title)).truncate());
-                    ui.weak(
-                        egui::RichText::new(format!(
-                            "Nen: {} · {provider}: {}",
-                            value(here),
-                            value(there)
-                        ))
-                        .size(11.),
-                    );
+    let stacked = ui.available_width() < 480.;
+    let bulk = rows.len() > 1;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8., 6.);
+        ui.spacing_mut().button_padding = egui::vec2(9., 6.);
+        // Fit complete rows without cutting a pair of choices in half.
+        let row = if stacked { 78. } else { 36. };
+        let gap = ui.spacing().item_spacing.y;
+        let height = review_height(ui, if one_title { 268. } else { 240. });
+        let visible = ((height + gap) / (row + gap)).floor().max(1.);
+        chrome::vertical_scroll()
+            .id_salt(("review", provider))
+            .max_height(visible * (row + gap) - gap)
+            .show_rows(ui, row, rows.len(), |ui, range| {
+                for &(here, there, i) in &rows[range] {
                     let choice = &mut review
                         .choices
                         .entry(here.anime.id)
                         .or_insert([Choice::Keep; 3])[i];
-                    ui.horizontal(|ui| {
-                        for (name, side) in [("Nen", Choice::Upload), (provider, Choice::Download)]
-                        {
-                            if ui
-                                .add(account_button(ui, &format!("Use {name}"), *choice == side))
-                                .clicked()
-                            {
-                                *choice = side;
-                            }
-                        }
-                    });
-                });
-            }
-        });
-    account_rule(ui);
-    ui.label("Select all");
-    ui.horizontal(|ui| {
-        for (label, choice) in [("Nen", Choice::Upload), (provider, Choice::Download)] {
-            let selected = rows.iter().all(|(here, _, field)| {
-                review
-                    .choices
-                    .get(&here.anime.id)
-                    .is_some_and(|v| v[*field] == choice)
-            });
-            if ui.add(account_button(ui, label, selected)).clicked() {
-                for (here, _, _) in &rows {
-                    review.choices.insert(here.anime.id, [choice; 3]);
+                    review_field(ui, provider, (here, there, i), choice, one_title, stacked);
                 }
-            }
+            });
+        if bulk {
+            ui.horizontal_wrapped(|ui| {
+                ui.set_row_height(29.);
+                ui.spacing_mut().item_spacing.x = 18.;
+                for (label, choice) in [("Nen", Choice::Upload), (provider, Choice::Download)] {
+                    if chrome::quiet_button(ui, &format!("Use {label} for all"), false) {
+                        for (here, _, _) in &rows {
+                            review.choices.insert(here.anime.id, [choice; 3]);
+                        }
+                    }
+                }
+            });
         }
     });
     account_rule(ui);
 }
+// Each selection names the value to keep. The action names its destination.
+fn sync_action(review: &Review) -> String {
+    let provider = review.provider;
+    let (mut local, mut remote) = (false, false);
+    let mut single = None;
+    let mut count = 0;
+    for change in &review.changes {
+        let (Some(here), Some(there)) = (&change.here, &change.there) else {
+            continue;
+        };
+        let choices = review
+            .choices
+            .get(&change.id())
+            .copied()
+            .unwrap_or([Choice::Keep; 3]);
+        for (field, changed) in changed_fields(here, Some(there)).into_iter().enumerate() {
+            if !changed {
+                continue;
+            }
+            let (name, from, to) = match choices[field] {
+                Choice::Download => {
+                    local = true;
+                    ("Nen", here, there)
+                }
+                Choice::Upload => {
+                    remote = true;
+                    (provider, there, here)
+                }
+                Choice::Keep => return "Choose values".into(),
+            };
+            count += 1;
+            single = Some((field, name, from, to));
+        }
+    }
+    if count == 1
+        && let Some((field, name, from, to)) = single
+    {
+        return match field {
+            0 => format!("Set {name} to {}", watch_label(to)),
+            1 if to.progress < from.progress => format!("Set {name} back to {}", to.progress),
+            1 => format!("Update {name} to {}", to.progress),
+            _ => format!("Set {name} rewatches to {}", to.repeat),
+        };
+    }
+    match (local, remote) {
+        (true, true) => format!("Update Nen and {provider}"),
+        (true, false) => "Update Nen".into(),
+        (false, true) => format!("Update {provider}"),
+        _ => "No changes".into(),
+    }
+}
+
 fn resolved_values(review: &Review) -> Option<WatchList> {
     let mut resolved = WatchList::new();
     for change in &review.changes {
@@ -2348,6 +2599,9 @@ fn review_merge(ui: &mut Ui, review: &mut Review, source: &str) {
 }
 impl App {
     pub(super) fn account_tick(&mut self, ctx: &Context) {
+        if self.dialog != Some(Dialog::Settings) || self.tab != "Account" || self.lib.private {
+            self.accounts.comparing = false;
+        }
         if self.lib.private {
             return;
         }
@@ -2362,8 +2616,14 @@ impl App {
             self.accounts.last_save = Some(self.save_at);
             self.accounts.observe(snapshot(&self.lib), at);
         }
-        if self.accounts.busy || self.accounts.review.is_some() || crate::network::status().is_err()
+        if self.accounts.busy
+            || self.accounts.review.is_some()
+            || self.accounts.prompt.is_some()
+            || crate::network::status().is_err()
         {
+            return;
+        }
+        if self.accounts.comparing || self.dialog == Some(Dialog::Panel(Panel::Range)) {
             return;
         }
         if !self.accounts.favorite_edits.is_empty()
@@ -2445,6 +2705,7 @@ impl App {
         provider: &'static str,
         result: Result<AccountsResult>,
     ) {
+        self.accounts.invalidate_previews();
         self.accounts.busy = false;
         self.accounts.watch_pending = false;
         let background = std::mem::take(&mut self.accounts.background);
@@ -2485,10 +2746,32 @@ impl App {
         at: Instant,
     ) -> Result<()> {
         let AccountsResult { mut auth, result } = data;
+        if let Outcome::Compared(comparison) = result {
+            let account = self
+                .accounts
+                .users
+                .get_mut(provider)
+                .ok_or("Account disconnected.")?;
+            if auth.user != account.user {
+                return Err("Account changed.".into());
+            }
+            account.preview = Some(comparison);
+            account.retry = false;
+            self.accounts.notice.clear();
+            return Ok(());
+        }
         let stale = match &result {
-            Outcome::Synced(pull) => pull.input.local != snapshot(&self.lib),
+            Outcome::Synced(pull) => {
+                pull.input.local != snapshot(&self.lib)
+                    || pull.plan.downloads.iter().any(|row| {
+                        self.lib.entries.get(&row.anime.id).is_some_and(|local| {
+                            !local.anime.catalog_only
+                                && !TitleMatch::of(&local.anime).allows(row, local.progress)
+                        })
+                    })
+            }
             Outcome::Applied { downloads, .. } => !current(downloads, &self.lib.entries, true),
-            Outcome::Merge(..) | Outcome::Favorites(_) => false,
+            Outcome::Compared(_) | Outcome::Merge(..) | Outcome::Favorites(_) => false,
         };
         let path = self.account_path(provider);
         if stale {
@@ -2538,6 +2821,7 @@ impl App {
             self.accounts.notice.clear();
         }
         match result {
+            Outcome::Compared(_) => return Ok(()),
             Outcome::Favorites(edits) => {
                 self.accounts
                     .favorite_edits
@@ -2545,12 +2829,14 @@ impl App {
             }
             Outcome::Synced(pull) => {
                 let Pull {
+                    preview,
                     input,
                     plan,
                     favorites,
                     catalog,
                 } = *pull;
                 account.before_import = None;
+                account.preview = Some(preview);
                 // A matching progress record may still predate genres and release dates.
                 for anime in catalog {
                     if let Some(entry) = self.lib.entries.get_mut(&anime.id) {
@@ -2626,6 +2912,7 @@ impl App {
                 sent,
                 merged,
             } => {
+                account.preview = None;
                 self.accounts.notice =
                     format!("Imported {} titles. Sent {sent} titles.", downloads.len());
                 for change in downloads {
@@ -2660,6 +2947,7 @@ impl App {
                 || self.accounts.users.contains_key(provider)
             {
                 self.accounts.users.remove(provider);
+                self.accounts.invalidate_previews();
                 if provider == ANI {
                     self.accounts.favorite_edits.clear();
                 }
@@ -2686,6 +2974,8 @@ impl App {
         if !background {
             self.accounts.notice = if login.is_some() {
                 "Finish signing in in your browser."
+            } else if matches!(task, Task::Compare) {
+                "Checking watch progress…"
             } else {
                 "Updating list…"
             }
@@ -2723,7 +3013,7 @@ impl App {
             let description = if cache {
                 "Remove temporary streams and catalog data for all profiles? Saved videos will stay."
             } else {
-                "Clear saved positions, sources, watch time and local Watch together history in this profile? Lists, notes and watched episodes will stay."
+                "Clear saved positions, sources, watch dates, watch time and local Watch together history in this profile? Lists, notes and watched episodes will stay."
             };
             if let Some(yes) =
                 self.confirm_settings_action(ctx, &format!("{action}?"), &[description], action)
@@ -2756,13 +3046,12 @@ impl App {
                         self.lib.local_positions.clear();
                         self.lib.local_stamps.clear();
                         self.lib.watch_millis.clear();
+                        self.lib.title_millis.clear();
                         self.lib.together_history.clear();
                         self.lib.player.release_names.clear();
                         self.lib.player.release_providers.clear();
                         for entry in self.lib.entries.values_mut() {
-                            entry.positions.clear();
-                            entry.durations.clear();
-                            entry.sources.clear();
+                            entry.clear_playback_history();
                         }
                         self.dirty = true;
                         self.notice = "Watch history cleared.".into();
@@ -2797,16 +3086,19 @@ impl App {
                     "Switch",
                 )
             }
+            AccountPrompt::Disconnect(provider) => self.confirm_settings_action(
+                ctx,
+                &format!("Disconnect {provider}?"),
+                &["Your lists and watch history will stay on this device."],
+                "Disconnect",
+            ),
             AccountPrompt::Import(source) => {
                 let target = if *source == ANI { MAL } else { ANI };
-                let question =
-                    format!("This will import all of your {source} history to {target}, continue?");
-                let details = "Missing anime will be added. Existing entries will be updated where data is missing or progress is behind. Higher episode and rewatch counts will be kept. Existing scores and notes will be kept.";
                 self.confirm_settings_action(
                     ctx,
-                    &format!("Import from {source}"),
-                    &[&question, details],
-                    "Continue",
+                    &format!("Import from {source} to {target}?"),
+                    &["Nen adds missing titles and fills gaps. It keeps existing scores, notes and the higher episode and rewatch counts."],
+                    "Review changes",
                 )
             }
             AccountPrompt::Restore(lib) => {
@@ -2825,6 +3117,26 @@ impl App {
             Some(false) => {}
             Some(true) => match prompt {
                 AccountPrompt::Switch(id) => self.switch_profile(ctx, id),
+                AccountPrompt::Disconnect(provider) => {
+                    if self.accounts.busy {
+                        self.accounts.notice = "Wait for the current sync to finish.".into();
+                    } else {
+                        match fs::remove_file(self.account_path(provider)) {
+                            Ok(_) => {
+                                self.accounts.users.remove(provider);
+                                self.accounts.invalidate_previews();
+                                if provider == ANI {
+                                    self.accounts.favorite_edits.clear();
+                                    self.lib.public_user.clear();
+                                    self.friends = Default::default();
+                                    self.dirty = true;
+                                }
+                                self.accounts.notice.clear();
+                            }
+                            Err(e) => self.accounts.notice = e.to_string(),
+                        }
+                    }
+                }
                 AccountPrompt::Import(source) => {
                     let target = if source == ANI { MAL } else { ANI };
                     self.account_request(
@@ -2843,7 +3155,16 @@ impl App {
                     }
                     for (month, millis) in lib.watch_millis {
                         let current = self.lib.watch_millis.entry(month).or_default();
-                        *current = (*current).max(millis);
+                        if millis > *current {
+                            *current = millis;
+                            if let Some(titles) = lib.title_millis.get(&month) {
+                                let total =
+                                    titles.values().fold(0u64, |sum, n| sum.saturating_add(*n));
+                                if total <= millis {
+                                    self.lib.title_millis.insert(month, titles.clone());
+                                }
+                            }
+                        }
                     }
                     for list in lib.lists {
                         if !self.lib.lists.contains(&list) {
@@ -3061,7 +3382,6 @@ impl App {
 
     fn profile_row(&mut self, ui: &mut Ui, id: u32, name: &str) {
         let active = id == self.profiles.active;
-        let detail = active.then(|| self.accounts.profile_label(&self.root, id));
         let text = if active {
             ui.visuals().hyperlink_color
         } else {
@@ -3090,14 +3410,13 @@ impl App {
                     ui.set_width(width);
                     if active {
                         ui.add_space(1.);
-                    }
-                    if detail.is_none() {
+                    } else {
                         ui.add_space(9.);
                     }
                     ui.label(egui::RichText::new(name).font(font).color(text));
-                    if let Some(detail) = detail {
+                    if active {
                         ui.add_space(2.);
-                        ui.weak(egui::RichText::new(detail).size(11.));
+                        ui.weak(egui::RichText::new("Current profile").size(11.));
                     }
                 },
             );
@@ -3128,6 +3447,7 @@ impl App {
         ui.add_space(13.);
         account_rule(ui);
         let active = self.profiles.active;
+        self.accounts.load(&self.root, active);
         let profiles = self.profiles.names.clone();
         self.profile_row(ui, active, &profiles[&active]);
         for (id, name) in profiles {
@@ -3161,9 +3481,17 @@ impl App {
             ui.weak("End the private session to sync your accounts.");
         }
         ui.spacing_mut().item_spacing.y = 0.;
-        self.account_panel(ui, ANI);
-        account_separator(ui);
-        self.account_panel(ui, MAL);
+        self.sync_preview(ui);
+        account_heading(ui, "Accounts");
+        ui.add_space(4.);
+        for provider in [ANI, MAL] {
+            if provider == MAL {
+                ui.add_space(8.);
+                account_rule(ui);
+            }
+            ui.add_space(8.);
+            ui.push_id(provider, |ui| self.account_panel(ui, provider));
+        }
         account_separator(ui);
         account_heading(ui, "Local data");
         ui.add_space(13.);
@@ -3207,105 +3535,125 @@ impl App {
         });
     }
     fn account_panel(&mut self, ui: &mut Ui, provider: &'static str) {
-        self.accounts.load(&self.root, self.profiles.active);
         let path = self.account_path(provider);
-        let title = if let Some(account) = self.accounts.users.get(provider) {
-            format!("{provider} for {}", account.user)
-        } else {
-            provider.into()
-        };
-        account_heading(ui, &title);
+        let connected = path.exists();
+        let reconnect = !connected
+            && (self.accounts.users.contains_key(provider)
+                || self
+                    .profiles
+                    .reconnect
+                    .get(&self.profiles.active)
+                    .is_some_and(|p| p.contains_key(provider)));
         let busy = self.accounts.busy || self.accounts.review.is_some();
-        ui.add_space(13.);
-        if let Some(account) = self.accounts.users.get(provider) {
-            let line = sync_time(account.synced)
-                .map(|date| format!("Last sync: {date}."))
-                .unwrap_or_else(|| "No sync yet.".into());
-            ui.label(line);
-            if !account.message.is_empty() {
+        let active = self
+            .accounts
+            .active
+            .as_ref()
+            .is_some_and(|(name, _)| *name == provider);
+        let account = self.accounts.users.get(provider);
+        let synced = account.map_or(0, |a| a.synced);
+        let stamp = sync_stamp(synced).map(|date| format!("Last sync · {date}"));
+        let user = account.map(|a| a.user.clone()).unwrap_or_default();
+        let compact = ui.available_width() < 400.;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = 30.;
+            ui.spacing_mut().button_padding = egui::vec2(8., 5.);
+            ui.spacing_mut().item_spacing.x = 6.;
+            let tools = if connected {
+                if active { 110. } else { 70. }
+            } else {
+                108.
+            };
+            let time_width = if connected && !compact && !active {
+                164.
+            } else {
+                0.
+            };
+            let width = (ui.available_width() - tools - time_width - 8.).max(72.);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 40.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    if user.is_empty() {
+                        ui.add_space(10.);
+                    }
+                    ui.label(egui::RichText::new(provider).font(chrome::bold(13.)));
+                    if !user.is_empty() {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&user).weak().size(12.))
+                                .truncate(),
+                        )
+                        .on_hover_text(&user);
+                    }
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if connected {
+                    let source = if provider == ANI { MAL } else { ANI };
+                    let mut menu = Menu::new();
+                    if !self.lib.private && self.account_path(source).exists() {
+                        menu.add("import", "Download", format!("Import from {source}"));
+                        menu.divide();
+                    }
+                    menu.add("disconnect", "Close", format!("Disconnect {provider}"));
+                    match menu.more(ui, &format!("{provider} options"), !busy, 30.) {
+                        Some("import") => {
+                            self.accounts.prompt = Some(AccountPrompt::Import(source))
+                        }
+                        Some("disconnect") => {
+                            self.accounts.prompt = Some(AccountPrompt::Disconnect(provider))
+                        }
+                        _ => {}
+                    }
+                }
+                if active {
+                    if ui.button("Cancel").clicked() {
+                        self.accounts.cancel();
+                    }
+                } else if connected {
+                    let date = stamp.as_deref().unwrap_or("No sync yet");
+                    let full = sync_time(synced).unwrap_or_else(|| "No sync yet".into());
+                    let hint = format!("Sync {provider}\n{full}");
+                    if chrome::square_sized(ui, "Refresh", &hint, !busy && !self.lib.private, 30.)
+                        .clicked()
+                    {
+                        self.sync_request(ui.ctx(), provider, Mode::Refresh);
+                    }
+                    if !compact {
+                        ui.label(egui::RichText::new(date).weak().size(11.5))
+                            .on_hover_text(full);
+                    }
+                } else {
+                    let label = if reconnect { "Reconnect" } else { "Connect" };
+                    if ui
+                        .add_enabled(!busy && !self.lib.private, egui::Button::new(label))
+                        .on_hover_text(format!("{label} {provider}"))
+                        .clicked()
+                    {
+                        self.sync_request(ui.ctx(), provider, Mode::Refresh);
+                    }
+                }
+            });
+        });
+        if connected {
+            if let Some(account) = self.accounts.users.get(provider)
+                && !account.message.is_empty()
+            {
                 ui.label(&account.message);
             }
-            ui.add_space(if provider == MAL { 11. } else { 10. });
-        } else if !path.exists()
-            && let Some(previous) = self
-                .profiles
-                .reconnect
-                .get(&self.profiles.active)
-                .and_then(|map| map.get(provider))
+        } else if let Some(previous) = self
+            .profiles
+            .reconnect
+            .get(&self.profiles.active)
+            .and_then(|map| map.get(provider))
         {
+            ui.add_space(4.);
             ui.weak(format!(
-                "Sign in again to reconnect {previous}. Your local lists and progress are saved."
+                "Reconnect {previous}. Your local lists and progress are saved."
             ));
-            ui.add_space(10.);
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.;
-            let (action, width) = if path.exists() {
-                ("Refresh", 71.)
-            } else if provider == ANI {
-                ("Connect AniList", 117.)
-            } else {
-                ("Connect MyAnimeList", 152.)
-            };
-            if ui
-                .add_enabled(
-                    !busy && !self.lib.private,
-                    egui::Button::new(action).min_size(egui::vec2(width, 36.)),
-                )
-                .clicked()
-            {
-                self.sync_request(ui.ctx(), provider, Mode::Refresh);
-            }
-            if self
-                .accounts
-                .active
-                .as_ref()
-                .is_some_and(|(name, _)| *name == provider)
-                && ui.button("Cancel").clicked()
-            {
-                self.accounts.cancel();
-            }
-            if path.exists()
-                && ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new("Disconnect").min_size(egui::vec2(92., 36.)),
-                    )
-                    .clicked()
-            {
-                match fs::remove_file(&path) {
-                    Ok(_) => {
-                        self.accounts.users.remove(provider);
-                        if provider == ANI {
-                            self.accounts.favorite_edits.clear();
-                            self.lib.public_user.clear();
-                            self.friends = Default::default();
-                            self.dirty = true;
-                        }
-                        self.accounts.notice.clear();
-                    }
-                    Err(e) => self.accounts.notice = e.to_string(),
-                }
-            }
-            let (source, width) = if provider == ANI {
-                (MAL, 174.)
-            } else {
-                (ANI, 139.)
-            };
-            ui.spacing_mut().button_padding.x = 13.;
-            if path.exists()
-                && self.account_path(source).exists()
-                && ui
-                    .add_enabled(
-                        !busy && !self.lib.private,
-                        egui::Button::new(format!("Import from {source}"))
-                            .min_size(egui::vec2(width, 36.)),
-                    )
-                    .clicked()
-            {
-                self.accounts.prompt = Some(AccountPrompt::Import(source));
-            }
-        });
     }
 
     fn account_review(&mut self, ctx: &Context, mut review: Review) {
@@ -3322,24 +3670,28 @@ impl App {
                 review_merge(ui, &mut review, source);
                 (
                     review.changes.iter().any(|c| c.choice == Choice::Upload),
-                    "Apply changes",
+                    format!("Import to {provider}"),
                 )
             } else {
                 review_fields(ui, &mut review);
                 desired = resolved_values(&review);
-                (desired.is_some(), "Apply sync")
+                (desired.is_some(), sync_action(&review))
             };
-            ui.horizontal_wrapped(|ui| {
-                let apply = ui.add_enabled(!private && ready, account_button(ui, label, true));
-                let cancel = ui.button("Cancel");
-                if apply.clicked() {
-                    Some(true)
-                } else if cancel.clicked() {
-                    Some(false)
-                } else {
-                    None
-                }
-            })
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 36.),
+                egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                |ui| {
+                    let apply = ui.add_enabled(!private && ready, account_button(ui, &label, true));
+                    let cancel = chrome::quiet_button(ui, "Cancel", false);
+                    if apply.clicked() {
+                        Some(true)
+                    } else if cancel {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                },
+            )
             .inner
         });
         if action.is_none() {

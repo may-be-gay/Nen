@@ -3,6 +3,7 @@ use egui::{Align2, FontId, Rect, Sense, StrokeKind, UiBuilder, pos2, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Dialog {
+    Panel(Panel),
     Settings,
     Help,
     Shelves,
@@ -112,13 +113,22 @@ impl App {
         let record = batch || matches!(dialog, Dialog::Watch | Dialog::NewList);
         let library = editor || record;
         let finding = dialog.is_source();
+        let fit_panel = matches!(dialog, Dialog::Panel(Panel::Range));
         let source_size = egui::Id::new((
             "source-height",
             dialog,
             std::mem::discriminant(&self.source_view),
         ));
         let source_limit = ctx.content_rect().size() * vec2(0.9, 0.85);
-        let size = if order {
+        let size = if let Dialog::Panel(panel) = dialog {
+            let mut size = panel.size();
+            if fit_panel {
+                size.y = ctx
+                    .data(|d| d.get_temp::<f32>(source_size))
+                    .unwrap_or(size.y);
+            }
+            size.min(source_limit)
+        } else if order {
             self.order_size(ctx)
         } else if dialog == Dialog::Help {
             // Keep the same size across Help tabs. Leave room for wrapped answers.
@@ -143,6 +153,7 @@ impl App {
         let size = size.min(ctx.content_rect().size() - vec2(32., 32.));
         let watch_title;
         let title = match dialog {
+            Dialog::Panel(panel) => panel.title(),
             Dialog::Sources if self.source_switch.is_some() => "Change source",
             Dialog::Sources => "Choose a source",
             Dialog::Continuing | Dialog::Finding | Dialog::Resuming | Dialog::SourceError => "Nen",
@@ -188,7 +199,7 @@ impl App {
             (watch::Action::Preferences { .. }, Dialog::Watch) => Some("Anime settings".to_owned()),
             _ => None,
         };
-        let compact_heading = record_label.is_some() || dialog == Dialog::Download;
+        let compact_heading = record_label.is_some() || batch;
         let mut record_caption = None;
         if record {
             size = size.min(source_limit);
@@ -242,6 +253,10 @@ impl App {
             })
             .stroke(ctx.style().visuals.window_stroke);
         let id = egui::Id::new(("dialog", dialog));
+        let first_frame = ctx.read_response(id.with("close")).is_none();
+        if first_frame && self.return_focus.is_none() {
+            self.return_focus = ctx.memory(|m| m.focused());
+        }
         let modal = egui::Modal::new(id)
             .area(egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, vec2(-5., 0.)))
             .frame(frame)
@@ -346,6 +361,21 @@ impl App {
                     .interact(x, id.with("close"), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Close");
+                close_button.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("Close {title}"),
+                    )
+                });
+                if first_frame
+                    && self.return_focus.is_some()
+                    && !tabbed
+                    && dialog != Dialog::NewList
+                    && !ctx.input(|i| i.pointer.any_down())
+                {
+                    close_button.request_focus();
+                }
                 if close_button.hovered() || close_button.has_focus() {
                     ui.painter()
                         .rect_filled(x, 5., ui.visuals().widgets.hovered.bg_fill);
@@ -414,6 +444,9 @@ impl App {
                             let mut next = None;
                             for (index, &name) in tabs.iter().enumerate() {
                                 let button = chrome::nav_row(side, name, self.tab == name, true);
+                                if first_frame && self.return_focus.is_some() && self.tab == name {
+                                    button.request_focus();
+                                }
                                 if button.clicked() {
                                     next = Some(index);
                                 }
@@ -496,7 +529,7 @@ impl App {
                 content.set_clip_rect(body.intersect(ui.clip_rect()));
                 content.spacing_mut().item_spacing = vec2(8., 8.);
                 content.spacing_mut().button_padding = vec2(12., 7.);
-                if tabbed || editor {
+                if tabbed || editor || matches!(dialog, Dialog::Panel(_)) {
                     let bar = &mut content.spacing_mut().scroll;
                     bar.floating = true;
                     bar.floating_width = 6.;
@@ -520,7 +553,14 @@ impl App {
                     scroll = scroll.id_salt((dialog, title));
                 }
                 let mut draw_contents = |ui: &mut Ui| {
-                    let margin = if tabbed {
+                    let margin = if matches!(dialog, Dialog::Panel(_)) {
+                        egui::Margin {
+                            left: if body.width() < 420. { 16 } else { 27 },
+                            right: if body.width() < 420. { 16 } else { 27 },
+                            top: 15,
+                            bottom: 22,
+                        }
+                    } else if tabbed {
                         egui::Margin::symmetric(
                             if ctx.content_rect().width() <= 548. {
                                 15
@@ -541,6 +581,7 @@ impl App {
                             | Dialog::SourceError
                             | Dialog::Sources => self.source_picker(ui, dialog),
                             Dialog::Help => self.help_tab(ui, compact_help),
+                            Dialog::Panel(panel) => close |= self.panel_contents(ui, panel),
                             Dialog::Settings => self.settings_tab(ui),
                             Dialog::Shelves => self.shelves_tab(ui),
                             Dialog::Watch => close |= self.watch_contents(ui),
@@ -648,12 +689,12 @@ impl App {
                         }
                     }
                 }
-                if finding || batch {
+                if finding || batch || fit_panel {
                     let height = (content_size.y
-                        + if dialog == Dialog::Download {
-                            88.
+                        + if fit_panel {
+                            header_height + 4.
                         } else if batch {
-                            124.
+                            88.
                         } else {
                             82.
                         })
@@ -692,6 +733,13 @@ impl App {
             }
             if self.dialog == Some(dialog) {
                 self.dialog = None;
+            }
+        }
+        if self.dialog.is_none() && self.return_focus.is_some() {
+            if ctx.input(|i| i.pointer.any_released()) {
+                self.return_focus = None
+            } else {
+                ctx.request_repaint();
             }
         }
     }

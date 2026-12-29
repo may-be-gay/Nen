@@ -101,6 +101,7 @@ pub(super) struct State {
     tab: Tab,
     smart: Smart,
     year: Option<u32>,
+    report: Option<watch_statistics::Report>,
     summary: Option<watch_statistics::Stats>,
     // Player start time separates consecutive videos from the same title.
     sample: Option<(Instant, Instant)>,
@@ -320,6 +321,8 @@ impl App {
     pub(super) fn invalidate_lists(&mut self) {
         self.local_shelves.clear();
         self.library_tools.summary = None;
+        self.accounts.invalidate_previews();
+        self.library_tools.report = None;
         self.schedule.invalidate();
     }
 
@@ -330,6 +333,7 @@ impl App {
             self.source_switch.is_none()
                 && !self.lib.private
                 && !p.private
+                && !self.personal.replaying(p)
                 && p.video_ready
                 && p.window_ready
                 && !p.end
@@ -342,8 +346,22 @@ impl App {
             Instant::now(),
         );
         if elapsed > 0 {
-            let ms = self.lib.watch_millis.entry(month()).or_default();
+            let month = month();
+            let ms = self.lib.watch_millis.entry(month).or_default();
             *ms = ms.saturating_add(elapsed);
+            if let Some(id) = playing
+                .and_then(|p| p.item.series_id())
+                .filter(|&id| id > 0)
+            {
+                let title = self
+                    .lib
+                    .title_millis
+                    .entry(month)
+                    .or_default()
+                    .entry(id)
+                    .or_default();
+                *title = title.saturating_add(elapsed);
+            }
         }
         if self.page != "Lists" {
             self.library_tools.tab = Tab::Lists;

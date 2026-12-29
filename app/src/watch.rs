@@ -235,7 +235,7 @@ impl App {
     }
 
     pub(super) fn card_menu(&mut self, target: &Response, a: &Anime, shelf: &str) {
-        if !target.secondary_clicked() && !target.context_menu_opened() {
+        if !action_menu::requested(target) {
             return;
         }
         #[derive(Clone, Copy)]
@@ -248,6 +248,7 @@ impl App {
             Note,
             Preferences,
             Reminders,
+            Range,
             Queue(personal::QueueAction),
             AniList,
             Mal,
@@ -266,6 +267,9 @@ impl App {
         menu.add(Item::Save, "Bookmark", "Save");
         let mut status = Menu::new();
         status.add(Item::Edit, "Edit", "Edit progress");
+        if !self.lib.private && a.row_count() > 1 {
+            status.add(Item::Range, "Lists", "Edit episodes");
+        }
         if !done {
             status.add(Item::Complete, "Complete", "Mark as completed");
         }
@@ -326,6 +330,7 @@ impl App {
             Item::Edit => self.edit_watch(a),
             Item::Note => self.open_note(a, 0),
             Item::Reminders => self.toggle_reminder(a),
+            Item::Range => self.edit_range(a, 1),
             Item::Queue(place) => {
                 self.queue_from_menu(&target.ctx, personal::Video::episode(a, 1), place)
             }
@@ -342,13 +347,14 @@ impl App {
     }
 
     pub(super) fn episode_menu(&mut self, target: &Response, a: &Anime, n: u32) {
-        if !target.secondary_clicked() && !target.context_menu_opened() {
+        if !action_menu::requested(target) {
             return;
         }
         #[derive(Clone, Copy)]
         enum Item {
             Complete,
             Reset,
+            Range,
             Source,
             Note,
             Queue,
@@ -365,6 +371,9 @@ impl App {
         let mut status = Menu::new();
         if !watched {
             status.add(Item::Complete, "Complete", "Mark as completed");
+        }
+        if !self.lib.private && aired && a.row_count() > 1 {
+            status.add(Item::Range, "Lists", "Edit episodes");
         }
         if time > 0. {
             status.add(Item::Reset, "Reset", "Reset watch time");
@@ -394,6 +403,7 @@ impl App {
                 self.lib.entry(a).complete_episode(n);
                 self.dirty = true;
             }
+            Item::Range => self.edit_range(a, n),
             Item::Reset => {
                 self.lib.entry(a).reset_time(n);
                 self.dirty = true;

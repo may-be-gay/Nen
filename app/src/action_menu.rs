@@ -26,6 +26,34 @@ struct MenuState {
     crossing: bool,
 }
 
+pub(super) fn requested(target: &Response) -> bool {
+    target.secondary_clicked()
+        || target.context_menu_opened()
+        || target.has_focus()
+            && target
+                .ctx
+                .input(|i| i.modifiers.shift && i.key_pressed(Key::F10))
+}
+pub(super) fn context_popup(target: &Response) -> Popup<'_> {
+    let id = Popup::default_response_id(target);
+    let key = id.with("keyboard origin");
+    let fresh = target.has_focus()
+        && target
+            .ctx
+            .input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F10));
+    if fresh {
+        target.ctx.data_mut(|d| d.insert_temp(key, target.id));
+        target.scroll_to_me(None);
+    } else if target.secondary_clicked() {
+        target.ctx.data_mut(|d| d.remove::<egui::Id>(key));
+    }
+    if fresh || target.ctx.data(|d| d.get_temp::<egui::Id>(key)).is_some() {
+        Popup::menu(target).open_memory(fresh.then_some(true.into()))
+    } else {
+        Popup::context_menu(target)
+    }
+}
+
 fn flyout(button: &Response) -> Popup<'_> {
     Popup::from_response(button)
         .id(button.id.with("flyout"))
@@ -73,7 +101,43 @@ impl<T: Copy> Menu<T> {
     }
 
     pub fn context(self, target: &Response) -> Option<T> {
-        self.show(Popup::context_menu(target), None)
+        self.show(context_popup(target), None)
+    }
+
+    pub fn more(self, ui: &mut Ui, label: &str, enabled: bool, side: f32) -> Option<T> {
+        let button = ui
+            .add_enabled(
+                enabled,
+                egui::Button::new("")
+                    .frame(false)
+                    .min_size(vec2(side, side)),
+            )
+            .on_hover_text(label)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+        let hot =
+            enabled && (button.has_focus() || button.hovered() || button.context_menu_opened());
+        if hot {
+            ui.painter()
+                .rect_filled(button.rect, 5., ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        chrome::icon(
+            ui,
+            "More",
+            button.rect.center(),
+            if hot {
+                ui.visuals().text_color()
+            } else {
+                ui.visuals().weak_text_color()
+            },
+        );
+        if !enabled || !(button.clicked() || button.context_menu_opened()) {
+            return None;
+        }
+        self.show(
+            Popup::menu(&button).align(egui::RectAlign::BOTTOM_END),
+            None,
+        )
     }
 
     pub fn show(self, popup: Popup<'_>, heading: Option<&str>) -> Option<T> {
@@ -82,7 +146,9 @@ impl<T: Copy> Menu<T> {
             return None;
         }
         let id = popup.get_id();
-        let ctx = popup.ctx();
+        let ctx = &popup.ctx().clone();
+        let key = id.with("keyboard origin");
+        let origin = ctx.data(|d| d.get_temp::<egui::Id>(key));
         let frame = egui::Frame::popup(&ctx.style())
             .inner_margin(4)
             .fill(ctx.style().visuals.window_fill)
@@ -184,7 +250,7 @@ impl<T: Copy> Menu<T> {
                     }
                 }
                 if panel.is_none() && !back {
-                    let focus = navigate(ui, &buttons, false, fresh || moving);
+                    let focus = navigate(ui, &buttons, fresh && origin.is_some(), fresh || moving);
                     if let Some(i) = focus
                         && matches!(self.entries[i].choice, Choice::Panel(_))
                         && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
@@ -230,6 +296,14 @@ impl<T: Copy> Menu<T> {
                     ui.close();
                 }
             });
+        if let Some(from) = origin
+            && !Popup::is_id_open(ctx, id)
+        {
+            ctx.data_mut(|d| d.remove::<egui::Id>(key));
+            if !ctx.input(|i| i.pointer.any_released()) {
+                ctx.memory_mut(|m| m.request_focus(from));
+            }
+        }
         choice
     }
 

@@ -420,7 +420,7 @@ fn quiet_link(ui: &mut Ui, label: &str, arrow: Option<LinkArrow<'_>>) -> bool {
         .clicked()
 }
 
-fn chevron(ui: &Ui, id: egui::Id, center: Pos2, open: bool, color: Color32) {
+pub(super) fn chevron(ui: &Ui, id: egui::Id, center: Pos2, open: bool, color: Color32) {
     let t = transition(ui.ctx(), id.with("rotate"), open, 0.15);
     let rotation = egui::emath::Rot2::from_angle(t * std::f32::consts::PI);
     let points = [vec2(-4.5, -2.), vec2(0., 2.5), vec2(4.5, -2.)].map(|v| center + rotation * v);
@@ -487,6 +487,95 @@ pub(super) fn icon(ui: &Ui, key: &str, c: Pos2, color: Color32) {
         ));
     };
     match key {
+        "Compare" => {
+            for x in [-4.5, 4.5] {
+                p.rect_stroke(
+                    Rect::from_center_size(c + vec2(x, 0.), vec2(6., 12.)),
+                    1.5,
+                    pen,
+                    StrokeKind::Middle,
+                );
+            }
+        }
+        "Copy" => {
+            p.rect_stroke(
+                Rect::from_center_size(c + vec2(1.8, 1.8), vec2(10., 10.)),
+                2.,
+                pen,
+                StrokeKind::Middle,
+            );
+            line(&[
+                (-5.5, 3.),
+                (-6.5, 2.),
+                (-6.5, -5.),
+                (-5., -6.5),
+                (2., -6.5),
+                (3., -5.5),
+            ]);
+        }
+        "Phone" => {
+            p.rect_stroke(
+                Rect::from_center_size(c, vec2(9., 15.)),
+                2.,
+                pen,
+                StrokeKind::Middle,
+            );
+            line(&[(-1.2, 4.8), (1.2, 4.8)]);
+        }
+        "Music" => {
+            line(&[(-3.8, 4.2), (-3.8, -4.), (5.5, -6.5), (5.5, 2.4)]);
+            line(&[(-3.8, -1.4), (5.5, -3.9)]);
+            for (x, y) in [(-5.6, 4.5), (3.7, 2.7)] {
+                p.circle_stroke(c + vec2(x, y), 1.95, pen);
+            }
+        }
+        "Studio" => {
+            line(&[(-7., 6.5), (7., 6.5)]);
+            line(&[(-5.5, 6.5), (-5.5, -6.5), (2., -6.5), (2., 6.5)]);
+            line(&[(2., -2.), (5.5, -2.), (5.5, 6.5)]);
+            for x in [-3.2, -0.5] {
+                for y in [-3.3, -0.4, 2.5] {
+                    p.circle_filled(c + vec2(x, y), 0.75, color);
+                }
+            }
+        }
+        "Share" => {
+            for (x, y) in [(-5., 0.), (5., -5.), (5., 5.)] {
+                p.circle_stroke(c + vec2(x, y), 2.2, pen);
+            }
+            line(&[(3., -4.), (-3., -0.8)]);
+            line(&[(3., 4.), (-3., 0.8)]);
+        }
+        "Calendar" => {
+            p.rect_stroke(
+                Rect::from_center_size(c + vec2(0., 0.8), vec2(14., 12.)),
+                2.,
+                pen,
+                StrokeKind::Middle,
+            );
+            for x in [-3.5, 3.5] {
+                line(&[(x, -7.), (x, -3.5)]);
+            }
+            line(&[(-6.5, -1.4), (6.5, -1.4)]);
+            for x in [-3., 0., 3.] {
+                p.circle_filled(c + vec2(x, 2.5), 0.75, color);
+            }
+        }
+        "Statistics" => {
+            for (x, h) in [(-5., 6.), (0., 13.), (5., 9.)] {
+                p.rect_filled(
+                    Rect::from_min_size(c + vec2(x - 1.25, 6.5 - h), vec2(2.5, h)),
+                    1.,
+                    color,
+                );
+            }
+        }
+        "Smart lists" => {
+            line(&[(-7., -3.), (0., -6.5), (7., -3.), (0., 0.5), (-7., -3.)]);
+            for y in [0.2, 3.3] {
+                line(&[(-7., y), (0., y + 3.5), (7., y)]);
+            }
+        }
         "Edit" => pencil_icon(p, c, color),
         "More" => {
             for x in [-5., 0., 5.] {
@@ -1181,11 +1270,32 @@ pub(super) fn select_value<'a, T: Copy + PartialEq>(
         button.request_focus();
     }
     let open = egui::Popup::is_id_open(ui.ctx(), id);
+    if button.gained_focus() {
+        button.scroll_to_me(None);
+    }
+    if button.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                button.id,
+                egui::EventFilter {
+                    vertical_arrows: open,
+                    escape: open,
+                    ..Default::default()
+                },
+            )
+        });
+    }
+    ui.ctx()
+        .accesskit_node_builder(button.id, |node| node.set_expanded(open));
     let fg = ui.visuals().text_color();
     ui.painter().rect(
         rect,
         4.,
-        ui.visuals().panel_fill,
+        if button.has_focus() || button.hovered() || open {
+            ui.visuals().widgets.hovered.bg_fill
+        } else {
+            ui.visuals().panel_fill
+        },
         ui.visuals().window_stroke,
         StrokeKind::Inside,
     );
@@ -1219,6 +1329,11 @@ pub(super) fn select_value<'a, T: Copy + PartialEq>(
     let end = options.len().saturating_sub(1);
     let before = index;
     if was_open {
+        if key(egui::Key::Escape) {
+            egui::Popup::close_id(ui.ctx(), id);
+            button.request_focus();
+            return None;
+        }
         if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
             egui::Popup::close_id(ui.ctx(), id);
             return None;
@@ -1234,6 +1349,7 @@ pub(super) fn select_value<'a, T: Copy + PartialEq>(
         }
         if key(egui::Key::Enter) || key(egui::Key::Space) {
             egui::Popup::close_id(ui.ctx(), id);
+            button.request_focus();
             return options.get(index).map(|&(value, _)| value);
         }
     }
@@ -1271,6 +1387,22 @@ pub(super) fn select_value<'a, T: Copy + PartialEq>(
                     let (row, res) = ui
                         .allocate_exact_size(vec2(ui.available_width(), 32.), egui::Sense::click());
                     let res = res.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    res.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            selected,
+                            title,
+                        )
+                    });
+                    ui.ctx().accesskit_node_builder(res.id, |n| {
+                        n.set_role(egui::accesskit::Role::ListBoxOption)
+                    });
+                    if i == index {
+                        ui.ctx().accesskit_node_builder(button.id, |n| {
+                            n.set_active_descendant(res.id.value().into())
+                        });
+                    }
                     if i == index && (!was_open || before != index) {
                         res.scroll_to_me(None);
                     }

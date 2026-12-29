@@ -1,3 +1,8 @@
+#[path = "availability.rs"]
+pub(crate) mod availability;
+#[path = "panels.rs"]
+mod panels;
+use panels::Panel;
 #[path = "accounts.rs"]
 mod accounts;
 pub(crate) use accounts::AccountUpgrade;
@@ -249,6 +254,7 @@ pub struct App {
     notice: String,
     dialog: Option<Dialog>,
     quality_open: bool,
+    return_focus: Option<egui::Id>,
     tab: &'static str,
     changes: changelog::History,
     discover: discover::Discover,
@@ -366,6 +372,7 @@ impl App {
             notice: String::new(),
             dialog: None,
             quality_open: false,
+            return_focus: None,
             tab: "App",
             changes: Default::default(),
             discover: Default::default(),
@@ -1515,6 +1522,20 @@ impl App {
                 let t = chrome::transition(ui.ctx(), cover.id.with(a.id), hover, 0.18);
                 ui.painter().rect_filled(rect, 4., ui.visuals().window_fill);
                 self.poster(ui, a, rect, 1. + 0.025 * t);
+                cover.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        if shelf == "Continue watching" {
+                            format!("Resume {}", a.title)
+                        } else {
+                            a.title.clone()
+                        },
+                    )
+                });
+                if cover.gained_focus() {
+                    cover.scroll_to_me(None);
+                }
                 let cover = cover.on_hover_cursor(egui::CursorIcon::PointingHand);
                 if (shelf == "Continue watching"
                     || (list && !self.lib.lists.iter().any(|l| l == shelf))
@@ -1614,6 +1635,9 @@ impl App {
                         ui.visuals().text_color()
                     },
                 );
+                label.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &a.title)
+                });
                 let label = label.on_hover_cursor(egui::CursorIcon::PointingHand);
                 let mut card_response = cover.clone().union(label.clone());
                 if !popup_open && (cover.clicked() || label.clicked()) {
@@ -1673,6 +1697,9 @@ impl App {
                         egui::vec2(width, galley.size().y),
                         egui::Sense::click(),
                     );
+                    info.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, galley.text())
+                    });
                     ui.painter()
                         .galley(area.min, galley, ui.visuals().weak_text_color());
                     let info = info.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2797,6 +2824,7 @@ impl App {
         profiles.active = id;
         profiles.save(&self.root)?;
         self.together = Default::default();
+        self.return_focus = None;
         self.discord = Default::default();
         self.profiles = profiles;
         self.accounts = Default::default();
@@ -3150,6 +3178,22 @@ impl eframe::App for App {
             });
         if let Some(dialog) = self.dialog {
             self.show_dialog(ctx, dialog);
+        } else if let Some(id) = self.return_focus {
+            // egui still blocks the underlying controls for one frame after
+            // dismissing a modal. Restore focus once its layer is gone.
+            if ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+                self.return_focus = None;
+            } else if ctx.memory(|m| m.top_modal_layer().is_some()) {
+                ctx.request_repaint();
+            } else {
+                self.return_focus = None;
+                if let Some(target) = ctx.read_response(id)
+                    && target.enabled()
+                {
+                    target.request_focus();
+                    target.scroll_to_me(None);
+                }
+            }
         }
         self.notifications(ctx);
         self.startup_overlay(ctx);

@@ -439,8 +439,9 @@ impl Entry {
         }
         state.watched = true;
         for &n in &edit.episodes {
-            if n > self.progress && !self.manual.contains(&n) && self.edits.covers(id, n) {
+            if !self.is_watched(n) && !self.manual.contains(&n) && self.edits.covers(id, n) {
                 self.watched.insert(n);
+                self.watched_at.insert(n, updated);
             }
         }
         self.advance_pending();

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod calendar;
 #[path = "schedule/view.rs"]
 mod view;
+pub(super) use view::year_of;
 
 const DAY: u64 = 86_400;
 const MAX_AGE: u64 = 42 * DAY;

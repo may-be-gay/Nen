@@ -45,6 +45,13 @@ pub(super) fn local(seconds: u64) -> Option<(u64, String)> {
     ))
 }
 
+pub(in crate::app) fn year_of(ms: u64) -> Option<u32> {
+    if ms == 0 {
+        return None;
+    }
+    let (day, _) = local(ms / 1000)?;
+    Some(date(day * DAY)?.wYear as u32)
+}
 fn label(day: u64) -> String {
     let Some(d) = date(day * DAY) else {
         return String::new();

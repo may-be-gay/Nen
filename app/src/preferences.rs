@@ -6,6 +6,21 @@ use egui::{RichText, vec2};
 fn caption(ui: &mut Ui, label: &str) {
     ui.label(RichText::new(label).font(chrome::bold(11.5)));
 }
+pub(super) fn episode_field(ui: &mut Ui, label: &str, value: &mut String) -> bool {
+    caption(ui, label);
+    let r = ui.add(chrome::input(
+        egui::TextEdit::singleline(value)
+            .id_salt(label)
+            .char_limit(6)
+            .desired_width(f32::INFINITY)
+            .min_size(vec2(0., 37.))
+            .vertical_align(egui::Align::Center)
+            .margin(egui::Margin::symmetric(11, 9)),
+    ));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, label));
+    r.changed()
+}
+
 fn choices(ui: &mut Ui, label: &str, value: &mut String, options: &[(&str, &str)]) -> bool {
     caption(ui, label);
     let text = options

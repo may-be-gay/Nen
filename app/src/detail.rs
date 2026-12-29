@@ -843,13 +843,6 @@ impl App {
             } else if targeted {
                 p.rect_filled(r, 0, ui.visuals().window_fill);
             }
-            if targeted {
-                let bar = Rect::from_min_max(
-                    r.left_top() + egui::vec2(0., 5.),
-                    r.left_bottom() + egui::vec2(3., -5.),
-                );
-                p.rect_filled(bar, 1., ui.visuals().hyperlink_color);
-            }
             p.hline(r.x_range(), r.bottom(), ui.visuals().window_stroke);
             let entry = self.lib.entries.get(&a.id);
             let watched = entry.is_some_and(|e| e.is_watched(n));
@@ -924,6 +917,9 @@ impl App {
                         resp.clone().on_hover_text(hint);
                     }
                 }
+            }
+            if resp.gained_focus() {
+                resp.scroll_to_me(None);
             }
             resp.widget_info(|| {
                 let text = if title.is_empty() {
@@ -1509,6 +1505,9 @@ fn release_row(ui: &mut Ui, r: &Release, current: Option<&str>) -> bool {
         vec2(ui.available_width(), 30. + title.size().y + meta.size().y),
         Sense::click(),
     );
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     if ui.is_rect_visible(rect) {
         let hover = chrome::transition(
             ui.ctx(),

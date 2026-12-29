@@ -1,0 +1,217 @@
+use super::*;
+use egui::{RichText, vec2};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Panel {
+    Range,
+    Year,
+}
+impl Panel {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Year => "My year in anime",
+            Self::Range => "Edit episodes",
+        }
+    }
+    pub(super) fn size(self) -> Vec2 {
+        match self {
+            _ => vec2(680., 555.),
+        }
+    }
+}
+
+pub(super) fn caption(ui: &mut Ui, text: impl Into<String>) {
+    ui.label(RichText::new(text).weak().size(12.));
+}
+pub(super) fn heading(ui: &mut Ui, text: impl Into<String>) {
+    ui.label(RichText::new(text).font(chrome::bold(15.)));
+}
+pub(super) fn action_width(ui: &Ui, label: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            label.into(),
+            egui::FontId::proportional(13.),
+            ui.visuals().text_color(),
+        )
+        .size()
+        .x
+        .ceil()
+        + 46.
+}
+pub(super) fn action(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> egui::Response {
+    let fg = if !primary {
+        ui.visuals().text_color()
+    } else if ui.visuals().dark_mode {
+        Color32::from_rgb(36, 32, 46)
+    } else {
+        Color32::WHITE
+    };
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.into(), egui::FontId::proportional(13.), fg);
+    let size = vec2(text.size().x.ceil() + 46., 32.);
+    let mut button = egui::Button::new("").min_size(size);
+    if primary {
+        button = button
+            .fill(ui.visuals().hyperlink_color)
+            .stroke(egui::Stroke::NONE);
+    }
+    let r = ui
+        .add(button)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), label));
+    let left = r.rect.left_center();
+    if primary && (r.hovered() || r.has_focus()) {
+        ui.painter()
+            .rect_filled(r.rect, 4., fg.gamma_multiply(0.09));
+    }
+    chrome::icon(ui, icon, left + vec2(19., 0.), fg);
+    ui.painter()
+        .galley(left + vec2(34., -text.size().y * 0.5), text, fg);
+    r
+}
+
+pub(super) enum RowEnd<'a> {
+    Icon(&'a str),
+    Disclosure(&'a str, bool),
+}
+
+pub(super) fn item_row(
+    ui: &mut Ui,
+    label: &str,
+    detail: &str,
+    reserve: f32,
+    selected: bool,
+    end: RowEnd<'_>,
+) -> egui::Response {
+    let w = ui.available_width().max(1.);
+    let fg = ui.visuals().text_color();
+    let muted = ui.visuals().weak_text_color();
+    let mut job = egui::text::LayoutJob::default();
+    if !label.is_empty() {
+        job.append(
+            label,
+            0.,
+            egui::TextFormat {
+                font_id: chrome::bold(13.),
+                line_height: Some(18.),
+                color: fg,
+                ..Default::default()
+            },
+        );
+    }
+    if !detail.is_empty() {
+        let newline = if label.is_empty() { "" } else { "\n" };
+        job.append(
+            &format!("{newline}{detail}"),
+            0.,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(12.),
+                line_height: Some(17.),
+                color: muted,
+                ..Default::default()
+            },
+        );
+    }
+    let extra = match end {
+        RowEnd::Icon(_) => 0.,
+        RowEnd::Disclosure(_, _) => 65.,
+    };
+    job.wrap.max_width = (w - 45. - reserve - extra).max(12.);
+    job.wrap.max_rows = 4;
+    let text = ui.fonts_mut(|f| f.layout_job(job));
+    let min = if label.is_empty() {
+        31.
+    } else if reserve > 0. {
+        56.
+    } else {
+        44.
+    };
+    let (r, response) = ui.allocate_exact_size(
+        vec2(w, (text.size().y + 12.).max(min)),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| {
+        let action = match end {
+            RowEnd::Icon(_) => "",
+            RowEnd::Disclosure(label, _) => label,
+        };
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("{label} {detail} {action}"),
+        )
+    });
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    if ui.is_rect_visible(r) {
+        let hot = selected || response.has_focus() || response.hovered();
+        if hot {
+            ui.painter()
+                .rect_filled(r, 5., ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        if text.elided {
+            response.clone().on_hover_text(format!("{label}\n{detail}"));
+        }
+        ui.painter().galley(
+            r.left_center() + vec2(10. + reserve, -text.size().y * 0.5),
+            text,
+            fg,
+        );
+        let shade = if hot { fg } else { muted };
+        let center = r.right_center() - vec2(17., 0.);
+        match end {
+            RowEnd::Icon(icon) => chrome::icon(ui, icon, center, shade),
+            RowEnd::Disclosure(text, open) => {
+                ui.painter().text(
+                    center - vec2(12., 0.),
+                    egui::Align2::RIGHT_CENTER,
+                    text,
+                    egui::FontId::proportional(12.),
+                    if response.hovered() || response.has_focus() {
+                        fg
+                    } else {
+                        muted
+                    },
+                );
+                chrome::chevron(ui, response.id, center, open, muted);
+            }
+        }
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+impl App {
+    pub(super) fn title_choice(&mut self, ui: &mut Ui, a: &Anime, detail: &str) -> bool {
+        self.title_row(ui, a, detail, false, None)
+    }
+    pub(super) fn title_row(
+        &mut self,
+        ui: &mut Ui,
+        a: &Anime,
+        detail: &str,
+        selected: bool,
+        arcs: Option<bool>,
+    ) -> bool {
+        let end = match arcs {
+            Some(open) => RowEnd::Disclosure(if open { "Hide arcs" } else { "Show arcs" }, open),
+            None => RowEnd::Icon("Next"),
+        };
+        let r = item_row(ui, &a.title, detail, 42., selected, end);
+        let poster =
+            egui::Rect::from_center_size(r.rect.left_center() + vec2(25., 0.), vec2(30., 45.));
+        if ui.is_rect_visible(poster) {
+            ui.painter()
+                .rect_filled(poster, 3., ui.visuals().panel_fill);
+            self.poster(ui, a, poster, 1.);
+        }
+        r.clicked()
+    }
+    pub(super) fn panel_contents(&mut self, ui: &mut Ui, panel: Panel) -> bool {
+        match panel {
+            Panel::Year => self.year_panel(ui),
+            Panel::Range => self.range_panel(ui),
+        }
+    }
+}

@@ -112,6 +112,10 @@ pub struct Entry {
     pub completed: Option<u64>,
     pub manual: BTreeSet<u32>,
     pub episode_updated: BTreeMap<u32, u64>,
+    // Completion and last playback can be years apart. A zero means the
+    // provider supplied a count but we never saw this episode finish.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub watched_at: BTreeMap<u32, u64>,
     pub hidden_continue: bool,
     pub watched: BTreeSet<u32>,
     pub episode: u32,
@@ -186,6 +190,12 @@ impl Entry {
             self.started = ms;
         }
         if let Some(n) = episode {
+            if self.is_watched(n) {
+                let previous = self.episode_updated.get(&n).copied().unwrap_or(0);
+                self.watched_at.entry(n).or_insert(previous);
+            } else {
+                self.watched_at.insert(n, 0);
+            }
             self.episode_updated.insert(n, ms);
         }
         ms
@@ -204,6 +214,7 @@ impl Entry {
         for &n in self
             .episode_updated
             .keys()
+            .chain(self.watched_at.keys())
             .chain(self.positions.keys())
             .chain(&self.watched)
             .chain(&self.manual)
@@ -212,7 +223,12 @@ impl Entry {
             run.episodes.entry(n).or_insert_with(|| EpisodeProgress {
                 watched: self.is_watched(n),
                 manual: self.manual.contains(&n),
-                updated: self.episode_updated.get(&n).copied().unwrap_or(ms),
+                updated: self
+                    .watched_at
+                    .get(&n)
+                    .or_else(|| self.episode_updated.get(&n))
+                    .copied()
+                    .unwrap_or(0),
                 position: self.positions.get(&n).copied().unwrap_or_default(),
                 duration: self.durations.get(&n).copied().unwrap_or_default(),
             });
@@ -221,6 +237,7 @@ impl Entry {
         self.edits = Default::default();
         self.started = ms;
         self.episode_updated.clear();
+        self.watched_at.clear();
         self.count_updated = 0;
         self.manual.clear();
         self.positions.clear();
@@ -259,7 +276,7 @@ impl Entry {
     }
     pub fn record_episode(&mut self, n: u32, position: f64, duration: f64, ended: bool) {
         self.edits.last = None;
-        self.touch(Some(n));
+        let at = self.touch(Some(n));
         self.hidden_continue = false;
         self.episode = n;
         self.positions.insert(n, if ended { 0. } else { position });
@@ -268,6 +285,9 @@ impl Entry {
             self.status = "CURRENT".into();
         }
         if !self.manual.contains(&n) && (ended || duration > 0. && position / duration > 0.85) {
+            if !self.is_watched(n) {
+                self.watched_at.insert(n, at);
+            }
             self.mark_watched(n);
             self.check_completion();
         }
@@ -282,13 +302,35 @@ impl Entry {
         }
     }
     pub fn complete_episode(&mut self, n: u32) {
-        self.touch(Some(n));
+        let at = self.touch(Some(n));
+        if !self.is_watched(n) {
+            self.watched_at.insert(n, at);
+        }
         self.manual.insert(n);
         if self.status.is_empty() || self.status == "PLANNING" {
             self.status = "CURRENT".into();
         }
         self.mark_watched(n);
         self.check_completion();
+    }
+    pub(crate) fn clear_playback_history(&mut self) {
+        self.positions.clear();
+        self.durations.clear();
+        self.sources.clear();
+        self.watched_at.clear();
+        self.episode_updated.clear();
+        self.edits.last = None;
+        self.edits.records.retain(|_, p| p.watched);
+        for p in self
+            .history
+            .iter_mut()
+            .flat_map(|run| run.episodes.values_mut())
+            .chain(self.edits.records.values_mut())
+        {
+            p.updated = 0;
+            p.position = 0.;
+            p.duration = 0.;
+        }
     }
     pub fn reset_time(&mut self, n: u32) {
         self.touch(Some(n));
@@ -380,6 +422,8 @@ pub struct Library {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub skip_filler: BTreeSet<u64>,
     pub watch_millis: BTreeMap<u32, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub title_millis: BTreeMap<u32, BTreeMap<u64, u64>>,
     pub cache_limit_gb: u32,
     pub saved_downloads: BTreeMap<PathBuf, u64>,
     pub download_folder: Option<PathBuf>,
@@ -470,6 +514,7 @@ impl Default for Library {
             moments: vec![],
             skip_filler: Default::default(),
             watch_millis: Default::default(),
+            title_millis: Default::default(),
             cache_limit_gb: 0,
             saved_downloads: Default::default(),
             download_folder: None,
@@ -589,6 +634,9 @@ impl Library {
         })
     }
     pub fn delete_watch(&mut self, id: u64) {
+        for titles in self.title_millis.values_mut() {
+            titles.remove(&id);
+        }
         if let Some(e) = self.entries.get_mut(&id) {
             if e.favorite || !e.lists.is_empty() {
                 *e = Entry {
