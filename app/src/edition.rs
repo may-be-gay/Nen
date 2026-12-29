@@ -67,6 +67,7 @@ pub(super) fn download_label(id: u64, source: usize) -> String {
 #[derive(Clone, Copy)]
 enum RowAction {
     Compare,
+    Share,
     Note,
     Download(usize),
     Queue(personal::QueueAction),
@@ -124,6 +125,7 @@ fn download_menu(
         }
         if !app.lib.private {
             more.add(RowAction::Note, "Note", "Personal note");
+            more.add(RowAction::Share, "Share", "Recommend");
         }
         menu.divide();
         menu.panel("More", "More", more);
@@ -354,8 +356,7 @@ impl App {
             self.notice = message.into();
             return;
         }
-        if self.together.connected() {
-            self.notice = "Leave Watch together to play a fan edit.".into();
+        if self.select_room_edit(edit) {
             return;
         }
         let Some(a) = self.selected.as_ref() else {
@@ -381,7 +382,7 @@ impl App {
         let Some(id) = self.selected.as_ref().map(|a| a.id) else {
             return;
         };
-        if edit.index(id).is_none() || self.together.connected() {
+        if edit.index(id).is_none() || !self.room_matches_edit(id, edit) {
             return;
         }
         if self.check_advisory(ctx, Some(edit)) {
@@ -593,8 +594,8 @@ impl App {
     }
 
     pub(super) fn edition_rows(&mut self, ui: &mut Ui, a: &Anime, open: f32) {
-        if self.together.connected() {
-            ui.weak("Solo playback only");
+        if !self.room_can_edit() {
+            ui.weak("Only the host can start an edit. Everyone needs a compatible version.");
         } else if let Some(entry) = self.lib.entries.get(&a.id)
             && !entry.watched.is_empty()
         {
@@ -635,7 +636,7 @@ impl App {
             let edit = self.pace_cuts().pick(listing);
             let number = offset + position + 1;
             let rect = row(i);
-            let enabled = self.episodes_open && !self.together.connected();
+            let enabled = self.episodes_open && self.room_can_edit();
             // Keep the download button outside the play target.
             let download =
                 Rect::from_center_size(rect.right_center() - vec2(24., 0.), vec2(32., 32.));
@@ -705,6 +706,7 @@ impl App {
                         self.edition.comparison = Comparison::Edit(listing);
                         self.open_dialog(Dialog::Panel(Panel::Cuts));
                     }
+                    Some(RowAction::Share) => self.recommend(a, None, Some(edit)),
                     Some(RowAction::Note) => self.open_edit_note(a, edit),
                     Some(RowAction::Download(source)) => self.download_edit(a.id, edit, source),
                     Some(RowAction::Queue(place)) => {

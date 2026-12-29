@@ -480,8 +480,11 @@ impl App {
                 if let Some(edit) = edits::catalog(a.id).get(n as usize - 1)
                     && edit.id != current.episode_id()
                 {
-                    self.sleep.advance();
-                    self.open_edit(ctx, self.pace_cuts().pick(edit));
+                    let cut = self.pace_cuts().pick(edit);
+                    if !self.select_room_edit(cut) {
+                        self.sleep.advance();
+                        self.open_edit(ctx, cut);
+                    }
                 }
             }
             Item::Series(a, current) => {

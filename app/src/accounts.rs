@@ -92,7 +92,7 @@ impl WatchTotals {
     }
 }
 
-fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+pub(super) fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: bytes
             .len()
@@ -3353,11 +3353,13 @@ impl App {
                 id = id
                     .checked_add(1)
                     .ok_or_else(|| Error::other("Too many profiles."))?;
-                let [library, ani, mal, smart] = Profiles::files(&self.root, id);
+                let [library, ani, mal, smart, group, pin] = Profiles::files(&self.root, id);
                 if !library.try_exists()?
                     && !ani.try_exists()?
                     && !mal.try_exists()?
                     && !smart.try_exists()?
+                    && !group.try_exists()?
+                    && !pin.try_exists()?
                 {
                     break;
                 }

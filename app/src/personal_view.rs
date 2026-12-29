@@ -5,6 +5,7 @@ fn action_icon(ui: &mut Ui, center: egui::Pos2, action: &str, enabled: bool) -> 
     let label = match action {
         "up" => "Move up",
         "down" => "Move down",
+        "share" => "Recommend this moment",
         "edit" => "Edit note",
         "delete" => "Remove moment",
         _ => "Remove from queue",
@@ -48,6 +49,7 @@ fn action_icon(ui: &mut Ui, center: egui::Pos2, action: &str, enabled: bool) -> 
                 pen,
             ));
         }
+        "share" => chrome::icon(ui, "Share", center, fg),
         "edit" => {
             p.add(egui::Shape::line(
                 vec![
@@ -292,7 +294,10 @@ impl App {
                         .id_salt(("moment", index))
                         .max_rect(r),
                 );
-                let play = r.with_max_x(r.right() - 78.).shrink2(vec2(0., 3.));
+                let share = m.video.id().is_some();
+                let play = r
+                    .with_max_x(r.right() - if share { 113. } else { 78. })
+                    .shrink2(vec2(0., 3.));
                 let click = ui
                     .interact(play, ui.id().with("play"), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -386,6 +391,9 @@ impl App {
                 if clipped {
                     click.on_hover_text(format!("{title}\n{details}\n{preview}").trim());
                 }
+                if share && action_icon(ui, pos2(r.right() - 89., y), "share", true) {
+                    choice = Some(("share", index));
+                }
                 for (offset, action) in [(54., "edit"), (19., "delete")] {
                     if action_icon(ui, pos2(r.right() - offset, y), action, true) {
                         choice = Some((action, index));
@@ -424,6 +432,7 @@ impl App {
         if let Some((action, index)) = choice {
             let current = self.personal.editing.take();
             match action {
+                "share" => self.share_saved_moment(index),
                 "play" => {
                     let moment = self.lib.moments[index].clone();
                     self.open_personal(ui.ctx(), moment.video.clone(), Some(moment));

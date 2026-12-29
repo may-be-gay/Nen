@@ -245,6 +245,7 @@ impl App {
             Complete,
             Remove,
             Edit,
+            Share,
             Note,
             Preferences,
             Reminders,
@@ -291,6 +292,9 @@ impl App {
         let mut more = Menu::new();
         if !self.lib.private {
             more.add(Item::Note, "Note", "Personal note");
+            if a.id != 0 {
+                more.add(Item::Share, "Share", "Recommend");
+            }
             if self.can_remind(a) {
                 let icon = if self.lib.reminders.contains_key(&a.id) {
                     "Mute bell"
@@ -336,6 +340,7 @@ impl App {
                 self.dirty = true;
             }
             Item::Edit => self.edit_watch(a),
+            Item::Share => self.recommend(a, None, None),
             Item::Note => self.open_note(a, 0),
             Item::Reminders => self.toggle_reminder(a),
             Item::HideSuggestion => self.hide_suggestion(a),
@@ -366,6 +371,7 @@ impl App {
             Compare,
             Range,
             Source,
+            Share,
             Note,
             Queue,
             SoloQueue(personal::QueueAction),
@@ -412,6 +418,9 @@ impl App {
         }
         if !self.lib.private {
             more.add(Item::Note, "Note", "Personal note");
+            if a.id != 0 && aired {
+                more.add(Item::Share, "Share", "Recommend");
+            }
         }
         menu.panel("More", "More", more);
         let Some(action) = menu.context(target) else {
@@ -428,6 +437,7 @@ impl App {
                 self.lib.entry(a).reset_time(n);
                 self.dirty = true;
             }
+            Item::Share => self.recommend(a, Some(n), None),
             Item::Note => self.open_note(a, n),
             Item::Queue => self.queue_episode(a, n),
             Item::SoloQueue(place) => {

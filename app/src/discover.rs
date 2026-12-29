@@ -56,6 +56,7 @@ impl App {
         self.access.language.clear();
         self.picks.limit = 0;
         self.picks.invalidate();
+        self.share = Default::default();
         let id = egui::Id::new("anime search input");
         ctx.memory_mut(|m| {
             m.surrender_focus(id);
@@ -155,6 +156,10 @@ impl App {
             self.query.clone_from(text);
         }
         self.query = self.query.trim().to_owned();
+        if self.query.to_ascii_lowercase().starts_with("nen:") {
+            self.import_share(ctx);
+            return;
+        }
         if !self.lib.private && !self.query.is_empty() {
             self.lib.recent_searches.retain(|q| q != &self.query);
             self.lib.recent_searches.insert(0, self.query.clone());
@@ -220,6 +225,18 @@ impl App {
                 self.focus_search();
                 return;
             }
+        }
+        if self
+            .query
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("nen:")
+        {
+            self.dismiss_search();
+            if submit || field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.import_share(ui.ctx());
+            }
+            return;
         }
         if field.changed() || field.gained_focus() {
             self.dismiss_search();

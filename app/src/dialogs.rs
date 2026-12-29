@@ -120,7 +120,15 @@ impl App {
         let finding = dialog.is_source();
         let fit_panel = matches!(
             dialog,
-            Dialog::Panel(Panel::Cuts | Panel::Story | Panel::Range | Panel::Advisory)
+            Dialog::Panel(
+                Panel::Group
+                    | Panel::Phone
+                    | Panel::Cuts
+                    | Panel::Story
+                    | Panel::Range
+                    | Panel::Recommend
+                    | Panel::Advisory
+            )
         );
         let source_size = egui::Id::new((
             "source-height",
@@ -838,6 +846,12 @@ impl App {
                 ui.add_space(11.);
                 ui.separator();
                 ui.add_space(12.);
+                if !self.lib.private {
+                    self.phone_preferences(ui);
+                    ui.add_space(11.);
+                    ui.separator();
+                    ui.add_space(12.);
+                }
                 self.update_actions(ui);
             }
             "Account" => self.account_settings(ui),

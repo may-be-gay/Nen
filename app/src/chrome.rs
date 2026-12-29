@@ -1217,7 +1217,7 @@ impl App {
             Rect::from_min_max(sr.min + vec2(36., 9.), sr.max - vec2(36., 9.)),
             egui::TextEdit::singleline(&mut self.query)
                 .id(search_id)
-                .char_limit(200)
+                .char_limit(2048)
                 .frame(false)
                 .font(FontId::proportional(12.))
                 .hint_text(

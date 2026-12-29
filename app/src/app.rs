@@ -12,6 +12,10 @@ pub(crate) fn mal_client_id() -> &'static str {
 }
 #[path = "accounts.rs"]
 mod accounts;
+#[path = "companion.rs"]
+mod companion;
+#[path = "remote.rs"]
+mod remote;
 pub(crate) use accounts::AccountUpgrade;
 #[path = "action_menu.rs"]
 mod action_menu;
@@ -92,6 +96,7 @@ use std::{
 type Files = Vec<(usize, String)>;
 enum Msg {
     Discussion(u64, u32, Result<Option<u64>>),
+    Recommendation(u64, Option<Anime>),
     EpisodeMatches(u64, Vec<episode_search::Hit>),
     Credits(credits::Reply),
     Picks(u64, picks::Reply),
@@ -193,6 +198,8 @@ struct Playing {
     window_ready: bool,
     video_ready: bool,
     episode_panel_start: Option<u32>,
+    shared: bool,
+    phone: bool,
     previews: player_tools::Previews,
     started: Instant,
     paused: bool,
@@ -205,6 +212,9 @@ pub struct App {
     credits: credits::State,
     discord: discord::Discord,
     together: together::Together,
+    group: companion::Group,
+    share: personal::recommend::Share,
+    phone: remote::Phone,
     root: PathBuf,
     parent: isize,
     repaint: Context,
@@ -332,6 +342,9 @@ impl App {
             access: Default::default(),
             picks: Default::default(),
             together: Default::default(),
+            group: Default::default(),
+            share: Default::default(),
+            phone: Default::default(),
             offline: catalog::offline::Store::new(&root),
             next_catalog_check: Instant::now(),
             root,
@@ -1932,6 +1945,8 @@ impl App {
                 self.source_language.clear();
                 self.dialog = None;
                 self.playing = Some(Playing {
+                    shared: self.together.connected(),
+                    phone: false,
                     player,
                     edit_stream: None,
                     edit_url: None,
@@ -1971,6 +1986,9 @@ impl App {
             || !p.video_ready
             || p.duration <= 0.
         {
+            return;
+        }
+        if p.shared && !self.can_record_shared(&p.item, p.position, p.end) {
             return;
         }
         let pos = if p.end { 0. } else { p.position };
@@ -2032,6 +2050,7 @@ impl App {
     fn stop(&mut self) {
         self.preparation = Default::default();
         self.record();
+        self.group.end_video();
         self.playing = None;
     }
     fn tick(&mut self, ctx: &Context) {
@@ -2047,6 +2066,7 @@ impl App {
                     self.notice = message.into();
                 }
                 Msg::Discussion(id, n, result) => self.receive_discussion(id, n, result),
+                Msg::Recommendation(id, a) => self.accept_recommendation(id, a),
                 Msg::Picks(request, data) => self.receive_picks(request, data),
                 Msg::Credits(data) => self.receive_credits(data),
                 Msg::Portrait(dir, id, ok) => self.receive_portrait(ctx, dir, id, ok),
@@ -2720,7 +2740,10 @@ impl App {
         self.personal.active = false;
         if let Item::Edit(a, edit, _) = &item {
             if let Some(next) = edit.next(a.id) {
-                self.open_edit(ctx, self.pace_cuts().pick(next));
+                let cut = self.pace_cuts().pick(next);
+                if !self.select_room_edit(cut) {
+                    self.open_edit(ctx, cut);
+                }
             } else {
                 self.stop();
             }
@@ -2748,11 +2771,14 @@ impl App {
         }
     }
     fn player_action(&mut self, ctx: &Context, action: &str) {
-        if self.together.connected() && self.session_action(action) {
+        if (action == "focus-video" || self.together.connected()) && self.session_action(action) {
             return;
         }
         match action {
             "bookmark" => self.save_moment(),
+            msg if msg.starts_with("share:") => self.share_playing(ctx, &msg[6..]),
+            "companion" if !self.lib.private && !self.mini => self.group.panel = !self.group.panel,
+            "remote-off" => self.phone = Default::default(),
             msg if msg.starts_with("track-info:") => self.receive_tracks(&msg[11..]),
             msg if self.credit_action(ctx, msg) => {}
             a if a.starts_with("queue:") => self.queue_action(ctx, &a[6..]),
@@ -2940,7 +2966,8 @@ impl App {
         }
         // Hidden library controls may still have focus during the first
         // player frame. Only a visible text field should own the arrow keys.
-        let keyboard = !self.together.connected() || !ctx.wants_keyboard_input();
+        let keyboard =
+            !(self.group.panel || self.together.connected()) || !ctx.wants_keyboard_input();
         if keyboard && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.playing.as_ref().is_none_or(|p| {
                 !p.video_ready
@@ -2992,6 +3019,9 @@ impl App {
         profiles.save(&self.root)?;
         self.together = Default::default();
         self.return_focus = None;
+        self.group = Default::default();
+        self.share = Default::default();
+        self.phone = Default::default();
         self.discord = Default::default();
         self.profiles = profiles;
         self.accounts = Default::default();
@@ -3115,6 +3145,8 @@ impl eframe::App for App {
         self.account_tick(ctx);
         self.update_tick(ctx);
         self.session_tick(ctx);
+        self.companion_tick(ctx);
+        self.phone_tick(ctx);
         self.discord_tick(ctx);
         if self.lib.system_theme {
             self.lib.light = ctx.input(|i| i.raw.system_theme == Some(egui::Theme::Light));
@@ -3200,7 +3232,9 @@ impl eframe::App for App {
             return;
         }
         if self.playing.is_some() {
-            if (!self.fullscreen && !self.mini) || self.together.needs_confirmation() {
+            if !self.mini && !self.together.needs_confirmation() && self.group.panel {
+                self.group_side(ctx);
+            } else if (!self.fullscreen && !self.mini) || self.together.needs_confirmation() {
                 self.session_panel(ctx, true);
             }
             if self.playing.is_some() {

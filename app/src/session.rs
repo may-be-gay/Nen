@@ -48,7 +48,10 @@ pub struct WatchPoint {
     pub episode: u32,
     pub title: String,
     pub position: f64,
+    #[serde(default)]
     pub completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<String>,
 }
 
 fn valid_episode(id: u64, episode: u32, title: &str) -> bool {
@@ -59,10 +62,33 @@ fn valid_episode(id: u64, episode: u32, title: &str) -> bool {
         && !title.chars().any(char::is_control)
 }
 
+fn edit_key(id: u64, key: &str) -> bool {
+    matches!(id, 21 | 269)
+        && (1..=80).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+}
 impl WatchPoint {
-    pub fn valid(&self) -> bool {
+    fn well_formed(&self) -> bool {
         valid_episode(self.media_id, self.episode, &self.title)
             && (0.0..=86400.).contains(&self.position)
+            && self
+                .edit
+                .as_ref()
+                .is_none_or(|k| edit_key(self.media_id, k))
+    }
+    // The catalog can gain earlier edits. Keep saved positions tied to the release ID.
+    pub fn episode_number(&self) -> Option<u32> {
+        match self.edit.as_deref() {
+            Some(key) => {
+                Some(crate::edits::lookup(self.media_id, key)?.index(self.media_id)? as u32 + 1)
+            }
+            None => Some(self.episode),
+        }
+    }
+    pub fn valid(&self) -> bool {
+        self.well_formed() && self.episode_number().is_some()
     }
 }
 
@@ -79,6 +105,23 @@ pub struct Selection {
     pub media_id: u64,
     pub episode: u32,
     pub hash: Option<String>,
+    #[serde(default)]
+    pub edit: Option<String>,
+}
+impl Selection {
+    pub fn matches_edit(&self, id: u64, edit: &crate::edits::Edit) -> bool {
+        self.media_id == id
+            && self.edit.as_ref() == Some(&edit.id)
+            && edit.index(id).is_some_and(|i| i as u32 + 1 == self.episode)
+    }
+}
+#[derive(Debug, Deserialize)]
+pub struct Poll {
+    pub id: String,
+    pub ids: Vec<u64>,
+    pub count: usize,
+    pub answered: bool,
+    pub fresh: Option<Vec<u64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,6 +149,15 @@ pub struct Room {
     pub ready_check: bool,
     #[serde(default)]
     pub buffering_protection: bool,
+    #[serde(default)]
+    pub room_plus: bool,
+    #[serde(default)]
+    pub manual_order: bool,
+    #[serde(default)]
+    pub all_updated: bool,
+    #[serde(default)]
+    pub cut_status: String,
+    pub poll: Option<Poll>,
 }
 
 pub fn valid_code(code: &str) -> bool {
@@ -131,12 +183,28 @@ impl Room {
                             && item.name.len() <= 40
                     })
             })
+            && self.poll.as_ref().is_none_or(|p| {
+                p.id.len() <= 40
+                    && p.ids.len() <= 6
+                    && p.count <= self.members.len()
+                    && p.ids.iter().all(|id| {
+                        self.queue
+                            .as_ref()
+                            .is_some_and(|q| q.iter().any(|item| item.media_id == *id))
+                    })
+                    && p.fresh.as_ref().is_none_or(|list| {
+                        list.len() <= 6 && list.iter().all(|id| p.ids.contains(id))
+                    })
+            })
             && self.watch_history.len() <= 20
-            && self.watch_history.iter().all(WatchPoint::valid)
+            && self.watch_history.iter().all(WatchPoint::well_formed)
             && self.selection.as_ref().is_none_or(|s| {
                 (1..=i32::MAX as u64).contains(&s.media_id)
                     && (1..=10_000).contains(&s.episode)
                     && s.hash.as_deref().is_none_or(valid_hash)
+                    && s.edit.as_ref().is_none_or(|e| {
+                        self.room_plus && s.hash.is_none() && edit_key(s.media_id, e)
+                    })
             })
     }
 
@@ -199,7 +267,8 @@ impl Room {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Event {
-    State(Room),
+    State(Box<Room>),
+    Companion { data: Value },
     History { messages: Vec<Chat> },
     Chat { message: Chat },
     Error { message: String },
@@ -221,11 +290,19 @@ pub struct Connection {
 
 impl Connection {
     pub fn open(ctx: Context, url: String, code: Option<String>) -> Self {
+        let hello = json!({"type": if code.is_some() {"join"} else {"create"},
+            "version":env!("NEN_WIRE_VERSION"),"protocol":1,"roomTools":true,"roomPlus":true,"code":code});
+        Self::start(ctx, url, hello)
+    }
+    pub(in crate::app) fn companion(ctx: &Context, hello: Value) -> Self {
+        let url = super::server_url();
+        let root = url.strip_suffix("/session").unwrap_or(&url);
+        Self::start(ctx.clone(), format!("{root}/companion"), hello)
+    }
+    fn start(ctx: Context, url: String, hello: Value) -> Self {
         let (tx, commands) = mpsc::sync_channel(64);
         let (send, rx) = mpsc::sync_channel(64);
         thread::spawn(move || {
-            let hello = json!({"type": if code.is_some() {"join"} else {"create"},
-                "version":env!("NEN_WIRE_VERSION"),"protocol":1,"roomTools":true,"code":code});
             let post = |event| {
                 send.send(event).map_err(|_| "Session closed.")?;
                 ctx.request_repaint();
@@ -326,18 +403,20 @@ fn run(
         }
         match ws.read() {
             Ok(Message::Text(text)) => {
-                let event: Event = serde_json::from_str(&text).map_err(|_| INVALID)?;
-                if let Event::State(room) = &event {
+                let mut event: Event = serde_json::from_str(&text).map_err(|_| INVALID)?;
+                if let Event::State(room) = &mut event {
                     if !room.valid() {
                         return Err(INVALID.into());
                     }
-                    if ping.is_none() {
-                        ws.send(Message::text(
-                            json!({"type":"ping","sent":millis()}).to_string(),
-                        ))
-                        .map_err(|_| CLOSED)?;
-                        ping = Some(Instant::now());
-                    }
+                    // A peer may have a newer edit catalog. Only offer known history.
+                    room.watch_history.retain(WatchPoint::valid);
+                }
+                if matches!(&event, Event::State(_) | Event::Companion { .. }) && ping.is_none() {
+                    ws.send(Message::text(
+                        json!({"type":"ping","sent":millis()}).to_string(),
+                    ))
+                    .map_err(|_| CLOSED)?;
+                    ping = Some(Instant::now());
                 }
                 last = Instant::now();
                 post(event)?;

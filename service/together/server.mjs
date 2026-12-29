@@ -1,3 +1,4 @@
+import { allowClient, createCompanion, isSession, serveRemote } from "./companion.mjs";
 import { createServer } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
@@ -16,7 +17,7 @@ const checkEpisode = (m) => {
     throw Error("Invalid episode.");
 };
 const sameEpisode = (a, b) =>
-  !!a && a.mediaId === b.mediaId && a.episode === b.episode;
+  !!a && a.mediaId === b.mediaId && a.episode === b.episode && (a.edit || "") === (b.edit || "");
 const displayTitle = (m) => {
   if (m.title === undefined) return `Anime #${m.mediaId}`;
   if (
@@ -30,10 +31,58 @@ const displayTitle = (m) => {
   return m.title.trim();
 };
 const sortQueue = (r) =>
-  r.queue.sort((a, b) => b.votes.length - a.votes.length || a.order - b.order);
+  r.queue.sort((a, b) =>
+    (r.plus ? Number(b.approved) - Number(a.approved) : 0) ||
+    (r.manualOrder && a.approved ? 0 : b.votes.length - a.votes.length) ||
+    a.order - b.order);
+
+// One hundred long messages can exceed the desktop's 100,000-byte frame
+// limit. Keep the newest complete messages, including non-ASCII text.
+function historyForJoin(messages) {
+  let start = messages.length;
+  let bytes = Buffer.byteLength('{"type":"history","messages":[]}');
+  while (start > 0) {
+    bytes += Buffer.byteLength(JSON.stringify(messages[start - 1])) + 1;
+    if (bytes > 100000) break;
+    start--;
+  }
+  return messages.slice(start);
+}
+
+function cutStatus(r) {
+  if (!r.plus || !r.selection) return "";
+  const members = [...r.members.values()];
+  const capable = members.filter((m) => m.plus);
+  const host = members.find((m) => m.host);
+  if ((!r.selection.edit && !r.selection.hash) || !host?.cut ||
+      capable.some((m) => m.cut?.revision !== r.revision)) return "checking";
+  const wrong = capable.some(({ cut }) =>
+    !sameEpisode(r.selection, cut) ||
+    Math.abs(cut.duration - host.cut.duration) > 2 ||
+    (!r.selection.edit && cut.file !== host.cut.file)
+  );
+  if (wrong) return r.acceptCut ? "accepted" : "different";
+  return members.length === capable.length ? "same" : "partial";
+}
+
+function pollState(r, m) {
+  const poll = r.poll;
+  if (!poll) return null;
+  const finished = poll.answers.size === r.members.size;
+  return {
+    id: poll.id, ids: poll.ids, answered: poll.answers.has(m.id),
+    count: poll.answers.size,
+    // Only show which choices are new to everyone after unanimous consent.
+    fresh: finished ? poll.ids.filter((id) =>
+      [...poll.answers.values()].every((seen) => !seen.has(id))) : null,
+  };
+}
 
 function changeQueue(r, member, m) {
   checkEpisode(m);
+  // Queue entries have only a TV episode number. Do not drop an edition
+  // identifier and accidentally queue a different episode.
+  if (m.edit !== undefined) throw Error("Choose edited episodes on the anime page.");
   const item = r.queue.find((q) => sameEpisode(q, m));
   if (m.type === "queueAdd") {
     if (item || sameEpisode(r.selection, m))
@@ -63,17 +112,25 @@ function changeQueue(r, member, m) {
   } else if (m.type === "queueApprove") {
     if (!member.host) throw Error("Only the host can approve suggestions.");
     item.approved = true;
+  } else if (m.type === "queueFirst") {
+    if (!member.host || !member.plus) throw Error("Only the host can choose the next episode.");
+    item.approved = true;
+    item.order = Math.min(...r.queue.map((q) => q.order)) - 1;
+    r.manualOrder = true;
   } else if (m.type === "queueRemove") {
     if (!member.host && (item.approved || item.owner !== member.id))
       throw Error("Only the host can remove this episode.");
     r.queue.splice(r.queue.indexOf(item), 1);
   }
+  if (m.type === "queueRemove" && r.poll?.ids.includes(m.mediaId)) r.poll = null;
   sortQueue(r);
 }
 
 export function createTogetherServer() {
   const rooms = new Map();
+  const companion = createCompanion();
   const http = createServer((req, res) => {
+    if (serveRemote(req, res)) return;
     res.writeHead(req.url === "/health" ? 200 : 404, {
       "Content-Type": "text/plain",
       "Cache-Control": "no-store",
@@ -82,10 +139,9 @@ export function createTogetherServer() {
   });
   const wss = new WebSocketServer({
     server: http,
-    path: "/session",
     maxPayload: 4096,
     perMessageDeflate: false,
-    verifyClient: ({ req }) => !req.headers.origin,
+    verifyClient: allowClient,
   });
   const send = (s, value) => {
     if (s.readyState === WebSocket.OPEN) {
@@ -117,6 +173,7 @@ export function createTogetherServer() {
         mediaId,
         episode,
         title: r.title,
+        ...(r.selection.edit ? { edit: r.selection.edit } : {}),
         position: completed ? 0 : Math.min(position(r), 86400),
         completed,
       },
@@ -152,11 +209,19 @@ export function createTogetherServer() {
       readyCheck: r.readyCheck,
       bufferingProtection: r.bufferingProtection,
     };
+    const plus = r.plus && {
+      roomPlus: true,
+      manualOrder: r.manualOrder,
+      allUpdated: [...r.members.values()].every((v) => v.plus),
+      cutStatus: cutStatus(r),
+    };
     for (const [s, m] of r.members)
       send(s, {
         type: "state",
         ...state,
         ...(m.roomTools ? tools : {}),
+        ...(m.roomTools && !m.plus ? { watchHistory: r.watchHistory.filter((p) => !p.edit) } : {}),
+        ...(m.plus ? { ...plus, poll: pollState(r, m) } : {}),
         self: m.id,
         host: m.host,
       });
@@ -164,7 +229,8 @@ export function createTogetherServer() {
   const gate = (r) => {
     if (
       r.wantPlay &&
-      r.selection?.hash &&
+      (r.selection?.hash || r.selection?.edit) &&
+      !["different", "checking"].includes(cutStatus(r)) &&
       [...r.members.values()].every(
         (m) =>
           (!r.readyCheck || m.confirmed) &&
@@ -188,6 +254,8 @@ export function createTogetherServer() {
     s.room = undefined;
     const member = r.members.get(s);
     r.members.delete(s);
+    r.poll = null;
+    r.acceptCut = false;
     if (member?.host) {
       rooms.delete(r.code);
       for (const peer of r.members.keys()) {
@@ -203,7 +271,7 @@ export function createTogetherServer() {
       broadcast(r);
     }
   };
-  wss.on("connection", (s) => {
+  wss.on("connection", (s, req) => {
     const idle = setTimeout(() => {
       if (!s.room) s.terminate();
     }, 10000);
@@ -216,15 +284,23 @@ export function createTogetherServer() {
     s.on("pong", () => {
       s.alive = true;
     });
+    if (!isSession(req.url)) {
+      clearTimeout(idle);
+      return companion.connect(s, req.url === "/phone");
+    }
     let credits = 30,
       creditAt = Date.now();
-    const join = (r, host, roomTools) => {
+    const join = (r, host, roomTools, plus) => {
+      if (!plus && r.selection?.edit) throw Error("Update Nen to join this edited episode.");
+      r.poll = null;
+      r.acceptCut = false;
       const member = {
         id: randomUUID(),
         host,
         name: host ? "Host" : `Guest ${r.nextGuest++}`,
         ready: false,
         roomTools,
+        plus, cut: null,
         confirmed: !roomTools,
         loaded: false,
         buffering: false,
@@ -234,7 +310,7 @@ export function createTogetherServer() {
       s.room = r;
       freeze(r);
       broadcast(r);
-      send(s, { type: "history", messages: r.chat });
+      send(s, { type: "history", messages: historyForJoin(r.chat) });
     };
     s.on("message", (raw) => {
       try {
@@ -285,6 +361,8 @@ export function createTogetherServer() {
             protocol: m.protocol,
             version: m.version,
             roomTools: m.roomTools === true,
+            plus: m.roomPlus === true && m.roomTools === true,
+            manualOrder: m.roomPlus === true && m.roomTools === true,
             members: new Map(),
             nextGuest: 1,
             selection: null,
@@ -307,7 +385,7 @@ export function createTogetherServer() {
             created: Date.now(),
           };
           rooms.set(code, r);
-          join(r, true, r.roomTools);
+          join(r, true, r.roomTools, r.plus);
           return;
         }
         if (m.type === "join") {
@@ -325,7 +403,7 @@ export function createTogetherServer() {
             );
           if (r.members.size >= 10)
             throw Error("This session is full (10 people).");
-          join(r, false, r.roomTools && m.roomTools === true);
+          join(r, false, r.roomTools && m.roomTools === true, r.plus && m.roomPlus === true && m.roomTools === true);
           return;
         }
         const r = s.room,
@@ -335,6 +413,7 @@ export function createTogetherServer() {
           if (!r.chatEnabled) throw Error("Chat is disabled by the host.");
           if (
             typeof m.text !== "string" ||
+            !m.text.isWellFormed() ||
             !m.text.trim() ||
             m.text.length > 500
           )
@@ -343,16 +422,61 @@ export function createTogetherServer() {
           return;
         }
         if (
-          ["queueAdd", "queueRemove", "queueVote", "queueApprove"].includes(
+          ["queueAdd", "queueRemove", "queueVote", "queueApprove", "queueFirst"].includes(
             m.type,
           )
         ) {
           if (!member.roomTools)
             throw Error("Update Nen to use the room queue.");
           changeQueue(r, member, m);
+        } else if (m.type === "queueOrder") {
+          if (!member.host || !member.plus || typeof m.manual !== "boolean")
+            throw Error("Only the host can set the queue order.");
+          r.manualOrder = m.manual;
+          sortQueue(r);
+        } else if (m.type === "pollStart") {
+          if (!member.host || !member.plus || r.poll || r.members.size < 2 ||
+              ![...r.members.values()].every((v) => v.plus))
+            throw Error("A poll needs two or more updated players.");
+          const ids = [...new Set(r.queue.map((q) => q.mediaId))].slice(0, 6);
+          if (!ids.length) throw Error("Add titles to the queue first.");
+          r.poll = { id: randomUUID(), ids, answers: new Map() };
+        } else if (m.type === "pollAnswer" || m.type === "pollStop") {
+          if (!r.poll || r.poll.id !== m.id || !member.plus) throw Error("This poll has ended.");
+          if (m.type === "pollStop") r.poll = null;
+          else {
+            if (!Array.isArray(m.seen) || m.seen.length > r.poll.ids.length ||
+                m.seen.some((id) => !r.poll.ids.includes(id)) || r.poll.answers.has(member.id))
+              throw Error("Invalid poll reply.");
+            r.poll.answers.set(member.id, new Set(m.seen));
+          }
+        } else if (m.type === "cut") {
+          if (!member.plus || !r.selection || m.revision !== r.revision) return;
+          checkEpisode(m);
+          if (typeof m.edit !== "string" || !/^[a-z0-9.-]{0,80}$/.test(m.edit) ||
+              !Number.isFinite(m.duration) || m.duration < 0.1 || m.duration > 86400 ||
+              !(Number.isSafeInteger(m.file) && m.file >= 0 && m.file <= 1000000))
+            throw Error("Invalid version check.");
+          // A seek needs fresh reports, but the host's decision still
+          // applies when everyone comes back with the same files.
+          const prior = member.cut;
+          if (!sameEpisode(prior, m) || prior.file !== m.file || prior.duration !== m.duration)
+            r.acceptCut = false;
+          member.cut = {
+            revision: r.revision, mediaId: m.mediaId, episode: m.episode,
+            edit: m.edit, duration: m.duration, file: m.file,
+          };
+        } else if (m.type === "acceptCut") {
+          if (!member.host || !member.plus || m.revision !== r.revision || cutStatus(r) !== "different")
+            throw Error("Only the host can accept different versions.");
+          r.acceptCut = true;
         } else if (m.type === "select" || m.type === "queuePlay") {
           if (!member.host) throw Error("Only the host can choose an episode.");
           checkEpisode(m);
+          if (m.edit !== undefined && (typeof m.edit !== "string" ||
+              !/^[a-z0-9.-]{1,80}$/.test(m.edit) || (m.mediaId !== 21 && m.mediaId !== 269) ||
+              ![...r.members.values()].every((v) => v.plus)))
+            throw Error("Everyone needs a compatible version of Nen for edits.");
           const queued = r.queue.find((q) => sameEpisode(q, m));
           if (m.type === "queuePlay" && (!queued || m.revision !== r.revision))
             throw Error("The queue changed. Select the episode again.");
@@ -364,11 +488,14 @@ export function createTogetherServer() {
           freeze(r);
           remember(r, false);
           if (queued) r.queue.splice(r.queue.indexOf(queued), 1);
+          r.poll = null;
+          r.acceptCut = false;
           r.position = start;
           r.title = title;
           r.wantPlay = true;
           r.revision++;
-          r.selection = { mediaId: m.mediaId, episode: m.episode, hash: null };
+          r.selection = { mediaId: m.mediaId, episode: m.episode, hash: null,
+            ...(m.edit ? {edit: m.edit} : {}) };
           chat(
             r,
             "System",
@@ -379,6 +506,7 @@ export function createTogetherServer() {
             v.ready = false;
             v.error = "";
             v.confirmed = !v.roomTools;
+            v.cut = null;
             v.loaded = v.buffering = false;
           }
         } else if (m.type === "completed") {
@@ -392,6 +520,7 @@ export function createTogetherServer() {
             !member.host ||
             !r.selection ||
             m.revision !== r.revision ||
+            r.selection.edit ||
             typeof m.hash !== "string" ||
             !/^[a-f0-9]{40}$/i.test(m.hash)
           )
@@ -403,7 +532,7 @@ export function createTogetherServer() {
             typeof m.ready !== "boolean" ||
             (m.buffering !== undefined && typeof m.buffering !== "boolean") ||
             (m.error !== undefined &&
-              (typeof m.error !== "string" || m.error.length > 200))
+              (typeof m.error !== "string" || !m.error.isWellFormed() || m.error.length > 200))
           )
             throw Error("Invalid readiness.");
           member.error = m.error || "";
@@ -480,6 +609,7 @@ export function createTogetherServer() {
     s.on("error", () => {});
   });
   const timer = setInterval(() => {
+    companion.tick();
     for (const s of wss.clients) {
       if (!s.alive) s.terminate();
       else {
@@ -501,6 +631,7 @@ export function createTogetherServer() {
       for (const s of wss.clients) s.terminate();
       await new Promise((resolve) => wss.close(resolve));
       await new Promise((resolve) => http.close(resolve));
+      await companion.flush();
     },
   };
 }

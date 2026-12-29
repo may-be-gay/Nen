@@ -2,9 +2,12 @@ use super::*;
 use egui::{RichText, vec2};
 use serde_json::{Value, json};
 #[path = "room_tools.rs"]
-mod room_tools;
+pub(super) mod room_tools;
 #[path = "session.rs"]
-mod session;
+pub(super) mod session;
+pub(super) fn server_url() -> String {
+    std::env::var("NEN_TOGETHER_URL").unwrap_or_else(|_| "wss://together.crygup.com/session".into())
+}
 pub(crate) use session::WatchPoint;
 pub(super) use session::valid_code;
 use session::{Chat, Connection, Event, Room, Selection, millis};
@@ -13,8 +16,9 @@ const CHAT_INPUT: &str = "session chat input";
 
 #[derive(Default)]
 pub(super) struct Together {
+    art: room_tools::RoomArt,
     connection: Option<Connection>,
-    room: Option<Room>,
+    pub(super) room: Option<Room>,
     chat: Vec<Chat>,
     error: String,
     input: String,
@@ -30,6 +34,9 @@ pub(super) struct Together {
     ready: Option<(bool, &'static str)>,
     buffering: bool,
     sent_source: bool,
+    cut_sent: Option<(Instant, u64)>,
+    saved_player: Option<Instant>,
+    edit: Option<String>,
     awaiting_hash: bool,
     finished: bool,
     last_sync: Option<Instant>,
@@ -64,9 +71,12 @@ impl Together {
             self.set_ready(true, "");
         }
     }
-    fn needs_load(&self, selection: &Selection, revised: bool) -> bool {
+    fn needs_load(&self, selection: &Selection, revised: bool, stopped: bool) -> bool {
         self.key != Some((selection.media_id, selection.episode))
-            || revised && (self.finished || selection.hash.is_none())
+            || self.edit!=selection.edit
+            // A new selection and a seek both change the revision. Edits
+            // have no source hash. Reopen a stopped edit, but seek a live one.
+            || revised && (self.finished || selection.hash.is_none() && (selection.edit.is_none() || stopped))
             || self.awaiting_hash && selection.hash.is_some()
     }
     fn disconnected(&mut self, error: String) {
@@ -105,11 +115,10 @@ impl Together {
             return;
         }
         self.error.clear();
-        let url = std::env::var("NEN_TOGETHER_URL")
-            .unwrap_or_else(|_| "wss://together.crygup.com/session".into());
+        let url = server_url();
         self.connection = Some(Connection::open(ctx.clone(), url, code));
     }
-    fn send(&mut self, msg: Value) -> bool {
+    pub(super) fn send(&mut self, msg: Value) -> bool {
         let result = self
             .connection
             .as_ref()
@@ -150,11 +159,12 @@ impl Together {
                     }
                     self.code.clear();
                     self.join = false;
-                    self.room = Some(room);
+                    self.room = Some(*room);
                     if self.needs_confirmation() {
                         self.collapsed = false;
                     }
                 }
+                Event::Companion { .. } => return Err(session::CLOSED.into()),
                 Event::History { messages } => self.chat = messages,
                 Event::Chat { message } => self.chat.push(message),
                 Event::Pong { sent, now } => {
@@ -210,17 +220,53 @@ impl App {
         }
         true
     }
+    pub(super) fn room_can_edit(&self) -> bool {
+        self.together
+            .room
+            .as_ref()
+            .is_none_or(|r| r.host && r.room_plus && r.all_updated)
+    }
+    pub(super) fn room_matches_edit(&self, id: u64, edit: &Edit) -> bool {
+        self.together.room.as_ref().is_none_or(|r| {
+            r.selection
+                .as_ref()
+                .is_some_and(|s| s.matches_edit(id, edit))
+        })
+    }
+    pub(super) fn select_room_edit(&mut self, edit: &Edit) -> bool {
+        if !self.together.connected() {
+            return false;
+        }
+        // The host may get another frame before the server sends the new
+        // selection. Do not repeat the completion and autoplay requests.
+        let finished = self.playing.as_ref().is_some_and(|p| p.end);
+        if finished {
+            self.stop();
+            self.cancel_source();
+        }
+        if !self.room_can_edit() {
+            self.notice = "The host can start an edit when everyone has updated Nen.".into();
+        } else if let Some(a) = &self.selected
+            && let Some(index) = edit.index(a.id)
+        {
+            let sent = self.together.send(json!({"type":"select","mediaId":a.id,"episode":index+1,"title":room_tools::title(a),"edit":edit.id}));
+            if sent && finished {
+                self.dialog = Some(Dialog::Finding);
+            }
+        }
+        true
+    }
     pub(super) fn session_action(&mut self, action: &str) -> bool {
+        if action == "focus-video" {
+            self.together.focus_video = true;
+            return true;
+        }
         if action == "next" && self.play_from_room_queue() {
             return true;
         }
         let Some(room) = &self.together.room else {
             return false;
         };
-        if action == "focus-video" {
-            self.together.focus_video = true;
-            return true;
-        }
         if action == "back" && !room.host {
             // Show Retry loading video and Leave session immediately. Otherwise
             // a guest can accidentally leave the whole room waiting in Details.
@@ -246,13 +292,24 @@ impl App {
         let Some(r) = &self.together.room else {
             return self.together.connection.is_none();
         };
-        matches!((item,r.selection.as_ref()),(Item::Series(a,n),Some(s)) if a.id==s.media_id && *n==s.episode && self.torrent.is_some())
+        match (item, r.selection.as_ref()) {
+            (Item::Series(a, n), Some(s)) => {
+                s.edit.is_none()
+                    && a.id == s.media_id
+                    && *n == s.episode
+                    && self.torrent.as_ref().is_some_and(|t| {
+                        s.hash
+                            .as_ref()
+                            .is_none_or(|hash| hash.eq_ignore_ascii_case(&t.hash))
+                    })
+            }
+            (Item::Edit(a, e, _), Some(s)) => s.matches_edit(a.id, e),
+            _ => false,
+        }
     }
     fn session_leave(&mut self, error: String) {
-        let connected = self.together.connected();
-        self.record_together_history();
-        self.together.disconnected(error);
-        if connected {
+        if self.together.connected() {
+            // stop() saves both histories while the room is still active.
             self.stop();
             self.cancel_source();
             self.dismiss_search();
@@ -262,6 +319,7 @@ impl App {
             self.page = "Watch together".into();
             self.notice.clear();
         }
+        self.together.disconnected(error);
     }
     fn session_load(&mut self, ctx: &Context, s: &Selection) {
         self.recovery = Default::default();
@@ -271,8 +329,11 @@ impl App {
         self.together.error.clear();
         self.together.key = Some((s.media_id, s.episode));
         self.together.sent_source = false;
+        self.together.cut_sent = None;
+        self.together.edit = s.edit.clone();
         self.together.finished = false;
-        self.together.awaiting_hash = s.hash.is_none() && !self.together.can_advance();
+        self.together.awaiting_hash =
+            s.edit.is_none() && s.hash.is_none() && !self.together.can_advance();
         self.together.last_seek = None;
         self.together.ready = None;
         if self.together.awaiting_hash {
@@ -323,12 +384,35 @@ impl App {
             return;
         };
         let a = match anime {
-            Ok(a) if a.id == s.media_id && (a.episodes == 0 || s.episode <= a.episodes) => a,
+            Ok(a)
+                if a.id == s.media_id
+                    && (s.edit.is_some() || a.episodes == 0 || s.episode <= a.episodes) =>
+            {
+                a
+            }
             _ => {
                 self.source_error("This episode is unavailable.".into());
                 return;
             }
         };
+        if let Some(key) = s.edit.as_deref() {
+            let Some(edit) = edits::lookup(a.id, key).filter(|edit| s.matches_edit(a.id, edit))
+            else {
+                self.source_error(
+                    "This version is missing from the local catalog. Update Nen.".into(),
+                );
+                return;
+            };
+            self.together.title = format!(
+                "{} · {}",
+                edits::name(a.id).unwrap_or("Edit"),
+                edit.label(false)
+            );
+            self.select(a);
+            self.ep = s.episode;
+            self.open_edit(ctx, edit);
+            return;
+        }
         self.together.title = format!("{} · Episode {}", a.title, s.episode);
         self.select(a);
         self.ep = s.episode;
@@ -342,18 +426,23 @@ impl App {
         if let Some(hash) = s.hash {
             self.dialog = Some(Dialog::Finding);
             self.prepare(&hash, None, None);
+        } else if self.lib.manual_source {
+            self.sources(ctx);
         } else {
             self.search_sources(ctx, Dialog::Finding);
         }
     }
     pub(super) fn session_tick(&mut self, ctx: &Context) {
+        if std::mem::take(&mut self.together.focus_video)
+            && self.playing.is_some()
+            && (self.group.panel || self.together.connected())
+        {
+            // mpv receives video clicks directly. Release any sidebar field,
+            // including solo group notes, without discarding its draft.
+            ctx.memory_mut(|m| m.stop_text_input());
+        }
         if self.together.connection.is_none() {
             return;
-        }
-        if std::mem::take(&mut self.together.focus_video) {
-            // Win32 sends video clicks directly to mpv. Let keyboard shortcuts
-            // work again without clearing the user's unfinished chat message.
-            ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(CHAT_INPUT)));
         }
         if let Err(error) = self.together.receive() {
             self.session_leave(error);
@@ -363,7 +452,22 @@ impl App {
         let Some(s) = &r.selection else { return };
         let revision = r.revision;
         let revised = self.together.revision != revision;
-        if self.together.needs_load(s, revised) {
+        let loading = matches!(
+            self.dialog,
+            Some(
+                Dialog::Finding
+                    | Dialog::Resuming
+                    | Dialog::Sources
+                    | Dialog::Panel(Panel::Advisory)
+            )
+        );
+        let stopped = self.playing.is_none() && !loading;
+        let source_changed = s
+            .hash
+            .as_ref()
+            .zip(self.torrent.as_ref())
+            .is_some_and(|(hash, t)| !hash.eq_ignore_ascii_case(&t.hash));
+        if self.together.needs_load(s, revised, stopped) || source_changed {
             self.together.revision = revision;
             self.session_load(ctx, &s.clone());
             return;
@@ -395,7 +499,7 @@ impl App {
         let Some(p) = &self.playing else {
             // Never send local paths, curl messages or player diagnostics to other members.
             let error = match self.dialog {
-                Some(Dialog::Finding | Dialog::Resuming | Dialog::Sources) => "",
+                _ if loading => "",
                 Some(Dialog::SourceError) => "Could not load video. Retry loading.",
                 _ => "Playback stopped.",
             };
@@ -404,7 +508,7 @@ impl App {
         };
         let ready = p.video_ready && p.window_ready && p.duration > 0. && !p.buffering;
         let host = r.host;
-        let next = self.room_queue_available() || next_item(&p.item).is_some();
+        let next = self.room_queue_available() || p.item.has_next();
         let permissions = (p.started, host, r.allow_pause, next);
         if p.video_ready
             && self.together.permissions != Some(permissions)
@@ -420,9 +524,14 @@ impl App {
         {
             self.together.permissions = Some(permissions);
         }
-        let need_source = host && s.hash.is_none() && !self.together.sent_source;
+        let need_source =
+            host && s.edit.is_none() && s.hash.is_none() && !self.together.sent_source;
         let (paused, position) = r.target(millis() + self.together.offset);
         let rate = r.playback_rate;
+        let check_cut = r.room_plus
+            && ready
+            && (s.edit.is_some() || self.file_choice.is_some())
+            && self.together.cut_sent != Some((p.started, revision));
         let target = position.min((p.duration - 0.1).max(0.));
         let resync = ready && r.needs_resync(p.position - target, p.paused);
         if ready
@@ -432,6 +541,16 @@ impl App {
             self.together.sent_source = self
                 .together
                 .send(json!({"type":"source","revision":revision,"hash":t.hash}));
+        }
+        if check_cut {
+            let (id, ep, edit) = match &p.item {
+                Item::Series(a, n) => (a.id, *n, ""),
+                Item::Edit(a, e, _) => (a.id, e.index(a.id).unwrap_or(0) as u32 + 1, e.id.as_str()),
+                Item::Local(_) => return,
+            };
+            if self.together.send(json!({"type":"cut","revision":revision,"mediaId":id,"episode":ep,"edit":edit,"duration":p.duration,"file":self.file_choice.unwrap_or_default()})){
+                self.together.cut_sent=Some((p.started,revision));
+            }
         }
         if p.video_ready
             && p.duration > 0.
@@ -544,9 +663,9 @@ fn permission(ui: &mut Ui, caption: &str, enabled: bool) -> bool {
 }
 
 fn members(ui: &mut Ui, r: &Room) {
-    heading(ui, "Members", 14.9);
+    panels::heading(ui, "Members");
     ui.spacing_mut().interact_size.y = 27.;
-    ui.add_space(17.);
+    ui.add_space(5.);
     for m in &r.members {
         let status = if !m.error.is_empty() {
             m.error.as_str()
@@ -590,10 +709,9 @@ impl Together {
         let ctx = ui.ctx().clone();
         let busy = self.connection.is_some();
         let height = ctx.content_rect().height();
-        ui.add_space((height / 2. - 146.).max(0.));
+        ui.add_space((height / 2. - 152.).max(0.));
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 18.;
-            heading(ui, "Watch together", 25.5);
             let mut actions = |ui: &mut Ui| {
                 let mut button = |text: &str| {
                     let action = egui::Button::new(text.to_owned())
@@ -816,19 +934,23 @@ impl Together {
         let Some(r) = &self.room else { return false };
         let mut leave = false;
         let mut command = None;
-        ui.spacing_mut().item_spacing.y = 14.;
+        ui.spacing_mut().item_spacing.y = 10.;
         ui.spacing_mut().item_spacing.x = 9.;
         ui.spacing_mut().button_padding = vec2(12., 9.);
         if !player {
-            heading(ui, "Controls and settings", 14.8);
-            ui.add_space(16.);
+            panels::heading(ui, "Room settings");
         }
         self.show_error(ui);
         ui.horizontal_wrapped(|ui| {
             ui.set_row_height(36.5);
             ui.spacing_mut().item_spacing.y = 9.;
             ui.label(RichText::new("Session code").size(12.8));
-            let display = if self.reveal {
+            let display = if self
+                .copied
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+            {
+                "Copied"
+            } else if self.reveal {
                 &r.code
             } else {
                 "••••••••••••"
@@ -878,17 +1000,13 @@ impl Together {
                     .line_segment([c - vec2(7., 7.), c + vec2(7., 7.)], stroke);
             }
             if eye.clicked() {
+                self.copied = None;
                 self.reveal = !self.reveal;
             }
-            if self
-                .copied
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-            {
-                ui.label("Copied");
-            }
+            eye.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
         });
         let me = r.members.iter().find(|m| m.id == r.me);
-        if self.needs_confirmation() {
+        if self.waiting_on_me() {
             let loaded = me.is_some_and(|m| m.ready);
             if ui
                 .add_enabled(loaded, egui::Button::new("I'm ready"))
@@ -901,9 +1019,8 @@ impl Together {
             ui.weak(format!("{confirmed} of {} ready", r.members.len()));
         }
         if !player {
-            ui.add_space(if r.host { 20. } else { 3. });
             if !self.title.is_empty() {
-                ui.label(&self.title);
+                heading(ui, &self.title, 13.);
             }
             let loading = r.selection.is_some()
                 && !self.awaiting_hash
@@ -916,11 +1033,11 @@ impl Together {
                     "Waiting for the host to choose an episode."
                 }
             } else if self.awaiting_hash {
-                "Waiting for the host to find a source…"
+                "Waiting for the host to find a source"
             } else if self.finished {
                 "Waiting for the host to choose an episode."
             } else if loading {
-                "Loading episode…"
+                "Loading episode"
             } else if r.waiting && r.ready_check {
                 "Waiting for everyone to confirm."
             } else if r.waiting {
@@ -930,33 +1047,28 @@ impl Together {
             } else {
                 "Watching together"
             };
-            if loading {
-                ui.add_space(22.);
-                ui.weak(status);
-                ui.add_space(22.);
-            } else if !status.is_empty() {
-                ui.label(status);
+            if !status.is_empty() {
+                panels::caption(ui, status);
             }
         }
         if r.host {
-            ui.spacing_mut().item_spacing.y = 12.;
-            if permission(ui, "Allow anyone to pause or resume", r.allow_pause) {
+            ui.spacing_mut().item_spacing.y = 10.;
+            if permission(ui, "Anyone can pause or resume", r.allow_pause) {
                 command = Some(json!({"type":"allowPause","value":!r.allow_pause}));
             }
-            ui.spacing_mut().item_spacing.y = 11.;
             if permission(ui, "Enable chat", r.chat_enabled) {
                 command = Some(json!({"type":"chatEnabled","value":!r.chat_enabled}));
             }
             if r.queue.is_some() {
-                if permission(ui, "Ask everyone to confirm before playing", r.ready_check) {
+                if permission(ui, "Check everyone is ready", r.ready_check) {
                     command = Some(json!({"type":"readyCheck","value":!r.ready_check}));
                 }
-                if permission(ui, "Pause for buffering", r.buffering_protection) {
+                if permission(ui, "Pause when someone buffers", r.buffering_protection) {
                     command =
                         Some(json!({"type":"bufferingProtection","value":!r.buffering_protection}));
                 }
             }
-            ui.add_space(15.5);
+            ui.add_space(3.);
         }
         ui.horizontal_wrapped(|ui| {
             if r.selection.is_some()
@@ -994,7 +1106,52 @@ impl App {
         if !t.connected() {
             t.entry(ui);
             if !t.join && !t.connecting() {
-                room_tools::recent(ui, &mut self.lib, &mut self.dirty, None);
+                if !self.lib.private {
+                    ui.add_space(14.);
+                    let group = "Saved group";
+                    let remote = if self.phone.paired() {
+                        "Remote connected"
+                    } else {
+                        "Phone remote"
+                    };
+                    let gap = 13.;
+                    // Match the two quiet links, including their chevrons.
+                    let width = [group, remote]
+                        .into_iter()
+                        .map(|label| {
+                            ui.painter()
+                                .layout_no_wrap(
+                                    label.into(),
+                                    egui::FontId::proportional(13.),
+                                    ui.visuals().text_color(),
+                                )
+                                .size()
+                                .x
+                                + 20.
+                        })
+                        .sum::<f32>()
+                        + gap;
+                    let mut links = |ui: &mut Ui| {
+                        if chrome::quiet_button(ui, group, true) {
+                            self.open_dialog(Dialog::Panel(Panel::Group));
+                        }
+                        if chrome::quiet_button(ui, remote, true) {
+                            self.pair_remote(ui.ctx());
+                            self.open_dialog(Dialog::Panel(Panel::Phone));
+                        }
+                    };
+                    if ui.available_width() >= width {
+                        ui.horizontal(|ui| {
+                            ui.add_space((ui.available_width() - width) * 0.5);
+                            ui.spacing_mut().item_spacing.x = gap;
+                            links(ui);
+                        });
+                    } else {
+                        ui.vertical_centered(links);
+                    }
+                    ui.add_space(14.);
+                }
+                self.session_tools(ui, false);
             }
             return;
         }
@@ -1022,7 +1179,7 @@ impl App {
                 ui.scope(|ui| members(ui, r));
             }
         }
-        t.room_tools(ui, &mut self.lib, &mut self.dirty, None);
+        self.session_tools(ui, false);
         if chat && inline {
             ui.add_space(20.);
             egui::Frame::NONE
@@ -1030,10 +1187,11 @@ impl App {
                 .inner_margin(8)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width().max(1.));
-                    ui.set_height(if t.collapsed { 31. } else { 275. });
-                    t.chat(ui, false);
+                    ui.set_height(if self.together.collapsed { 31. } else { 275. });
+                    self.together.chat(ui, false);
                 });
         }
+        self.group_preferences(ui);
         if leave {
             self.session_leave(String::new());
         }
@@ -1094,16 +1252,12 @@ impl App {
                         .show(ui, |ui| {
                             heading(ui, "Watch together", 20.);
                             ui.add_space(15.);
-                            leave = ui.scope(|ui| t.controls(ui, true)).inner;
+                            leave = ui.scope(|ui| self.together.controls(ui, true)).inner;
                             ui.add_space(14.);
-                            if let Some(r) = &t.room {
+                            if let Some(r) = &self.together.room {
                                 members(ui, r);
                             }
-                            let current = self.playing.as_ref().and_then(|p| match &p.item {
-                                Item::Series(a, _) => Some(a),
-                                Item::Local(_) | Item::Edit(..) => None,
-                            });
-                            t.room_tools(ui, &mut self.lib, &mut self.dirty, current);
+                            self.session_tools(ui, true);
                             if chat {
                                 ui.add_space(12.);
                                 ui.separator();
@@ -1112,12 +1266,12 @@ impl App {
                                 // Reserve the chat's minimum as in the desktop app.
                                 ui.scope(|ui| {
                                     ui.set_height(ui.available_height().max(200.));
-                                    t.chat(ui, false);
+                                    self.together.chat(ui, false);
                                 });
                             }
                         });
                 } else if chat {
-                    t.chat(ui, !player);
+                    self.together.chat(ui, !player);
                 }
             });
         if leave {

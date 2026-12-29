@@ -702,12 +702,14 @@ fn default_updates() -> bool {
     true
 }
 impl Profiles {
-    pub fn files(root: &Path, id: u32) -> [PathBuf; 4] {
+    pub fn files(root: &Path, id: u32) -> [PathBuf; 6] {
         [
             Self::path(root, id),
             root.join(format!("AniList-{id}.bin")),
             root.join(format!("MyAnimeList-{id}.bin")),
             root.join(format!("smart-{id}.json")),
+            root.join(format!("group-{id}.bin")),
+            root.join(format!("pin-{id}.bin")),
         ]
     }
     pub fn delete(&mut self, root: &Path, id: u32) -> io::Result<()> {

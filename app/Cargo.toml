@@ -9,6 +9,7 @@ license = "MIT"
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 url = "2"
 regex-lite = "0.1"
+qrcodegen = "1.8"
 eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "wgpu"] }
 # Limit the fallback renderer to Direct3D 12, including Windows software rendering.
 wgpu = { version = "27.0.1", default-features = false, features = ["dx12"] }

@@ -5,6 +5,10 @@ services:
     ports:
       - "127.0.0.1:8090:8090"
     read_only: true
+    environment:
+      NEN_GROUP_DIR: /app/groups
+    volumes:
+      - group-data:/app/groups
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -17,3 +21,6 @@ services:
       options:
         max-size: "5m"
         max-file: "2"
+
+volumes:
+  group-data:

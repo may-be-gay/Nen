@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Nen · Remote</title>
+<style nonce="%%nonce%%">
+:root{color-scheme:dark;--bg:#202530;--line:#454052;--panel:#302d3f;--muted:#bbb1c8;--fg:#eeebf2;--accent:#b5a2c8;--on-accent:#24202e;--hover:#3b354c}
+@media (prefers-color-scheme:light){
+  :root{color-scheme:light;--bg:#faf9fc;--line:#d7d1de;--panel:white;--muted:#6b6478;--fg:#302d3f;--accent:#4c386b;--on-accent:white;--hover:#e5dfed}
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 "Segoe UI",system-ui,sans-serif}
+main{display:flex;flex-direction:column;min-height:100vh;min-height:100dvh;max-width:27rem;margin:auto;
+  padding:calc(20px + env(safe-area-inset-top)) clamp(16px,6vw,24px) calc(14px + env(safe-area-inset-bottom))}
+header,.row,h1,button{display:flex;align-items:center;gap:10px}
+header{justify-content:space-between;min-height:56px;padding-bottom:12px;border-bottom:1px solid var(--line)}
+h1,h2,p{margin:0}h1{font-size:18px}h2{font-size:23px;letter-spacing:-.4px}
+section{margin:26px 0}p{font-size:15px;color:var(--muted);margin:6px 0 20px}
+svg{display:block;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;width:21px;height:21px}
+h1 svg{color:var(--accent)}
+button,input{border:1px solid var(--line);border-radius:6px;background:var(--panel);color:inherit;font:inherit;min-height:48px;touch-action:manipulation}
+input{width:100%;min-width:0;padding:10px 12px;outline:none}
+input::placeholder{color:var(--muted)}
+button{justify-content:center;font-weight:600;padding:8px 14px;cursor:pointer;-webkit-tap-highlight-color:transparent}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+button:disabled,input:disabled{opacity:.48;cursor:default}
+#disconnect{font-size:14px;min-height:44px;border:0;background:none;color:var(--muted);padding:6px}
+#code,output{display:block;font-size:clamp(24px,8vw,32px);letter-spacing:.18em;text-align:center;font-variant-numeric:tabular-nums}
+output{font-weight:600;color:var(--accent);margin-top:24px}
+.primary{background:var(--accent);color:var(--on-accent);border-color:transparent;width:100%}
+#submit{margin-top:12px}
+#controls{margin:auto 0 clamp(24px,10dvh,104px);padding-top:24px}
+#status{justify-content:space-between;min-height:48px;margin-bottom:12px}
+#skip{font-size:15px;min-height:46px;gap:6px}
+#skip svg{height:18px;width:18px}
+.pad{display:grid;grid-template-columns:1fr 1.2fr 1fr;gap:10px}
+.pad button{height:clamp(74px,11dvh,94px);padding:0}
+.pad svg{width:35px;height:35px;stroke-width:1.25}
+.pad text{fill:currentColor;stroke:none;font-size:8px;font-weight:600}
+#toggle svg{width:29px;height:29px;fill:currentColor;stroke:none}
+#toggle[aria-label=Play] .pause,#toggle[aria-label=Pause] .play{display:none}
+#next{width:100%;margin-top:12px;min-height:54px}
+#controls[data-mode=media] #next:disabled{visibility:hidden}
+#controls[data-mode=idle]{margin:0;padding-top:26px}
+#search{margin-top:14px}
+#go{min-width:48px;padding:8px}
+#search label{font-size:15px;font-weight:600;display:block;margin-bottom:10px}
+#message:empty{display:none}
+@media (prefers-reduced-motion:no-preference){
+  button{transition:background-color .13s,color .13s}
+}
+@media (hover:hover){
+  button:enabled:hover{background:var(--hover)}
+  .primary:enabled:hover{background:color-mix(in srgb,var(--accent),var(--fg) 18%)}
+  #disconnect:hover{color:var(--fg)}
+}
+button:enabled:active{background:var(--hover)}
+.primary:enabled:active{background:color-mix(in srgb,var(--accent),var(--fg) 26%)}
+@media (max-height:500px) and (min-width:520px){
+  main{max-width:46rem;padding:8px max(20px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left))}
+  header{min-height:52px;padding-bottom:8px}
+  h2{font-size:22px}
+  section{margin:12px 0}
+  p{margin:4px 0 12px}
+  #connect{display:grid;grid-template-columns:1fr 10rem;gap:12px;align-items:stretch}
+  #submit{margin:0}
+  #controls{margin:auto 0 12px;padding-top:12px}
+  #controls[data-mode=idle]{padding-top:10px}
+  #status{margin-bottom:8px}
+  #transport{display:flex;gap:12px}
+  .pad{flex:3 1 0;gap:8px}
+  .pad button{height:72px}
+  #next{flex:2 1 0;min-width:172px;margin:0}
+  #next:disabled{display:none}
+  #search{margin-top:4px}
+  #search label{margin-bottom:8px}
+}
+[hidden]{display:none!important}
+</style>
+<main>
+  <header>
+    <h1><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2.5"/><path d="M10 18.5h4"/></svg>Nen Remote</h1>
+    <button id="disconnect" hidden>Disconnect</button>
+  </header>
+  <section id="pair">
+    <h2><label for="code">Pairing code</label></h2>
+    <p id="pair-help">Enter the code shown in Nen on your PC.</p>
+    <form id="connect" autocomplete="off">
+      <input id="code" type="text" aria-describedby="pair-help" inputmode="numeric" pattern="[0-9]{8}" maxlength="12" enterkeyhint="go" required>
+      <button id="submit" class="primary">Connect</button>
+    </form>
+  </section>
+  <section id="verify" hidden>
+    <h2>Check the code</h2>
+    <p>Allow the connection on your PC if the codes match.</p>
+    <output id="check"></output>
+  </section>
+  <section id="controls" hidden>
+    <div id="status" class="row">
+      <h2 id="state" aria-live="polite">Connected</h2>
+      <button id="skip" hidden disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 6 6-6 6M11 6l6 6-6 6M21 5v14"/></svg><span id="segment" aria-live="polite"></span></button>
+    </div>
+    <div id="transport" hidden>
+      <div class="pad">
+        <button id="backward" aria-label="Back 10 seconds" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v5h5M3 8A9.4 9.4 0 1 1 3 16"/><text x="12" y="15.8" text-anchor="middle">10</text></svg></button>
+        <button id="toggle" class="primary" aria-label="Play" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path class="play" d="M6 3v18l15-9Z"/><path class="pause" d="M5 4h5v16H5zm9 0h5v16h-5z"/></svg>
+        </button>
+        <button id="forward" aria-label="Forward 10 seconds" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3v5h-5M21 8A9.4 9.4 0 1 0 21 16"/><text x="12" y="15.8" text-anchor="middle">10</text></svg></button>
+      </div>
+      <button id="next" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14l11-7ZM19 5v14"/></svg>Next episode</button>
+    </div>
+    <form id="search" autocomplete="off" hidden>
+      <label for="query">Search on your PC</label>
+      <div class="row"><input id="query" type="search" maxlength="120" placeholder="Anime title" required disabled>
+        <button id="go" aria-label="Search" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15.5 15.5 5 5"/></svg></button></div>
+    </form>
+  </section>
+  <p id="message" role="status"></p>
+</main>
+<script nonce="%%nonce%%">
+"use strict";
+const el = (id) => document.getElementById(id);
+let socket, timeout, offer, playing = false;
+function disconnect(message) {
+  clearTimeout(timeout);
+  const old = socket;
+  socket = null;
+  offer = null;
+  playing = false;
+  delete el("controls").dataset.mode;
+  el("segment").textContent = "";
+  old?.close();
+  el("message").textContent = message;
+  el("code").value = el("check").textContent = el("query").value = "";
+  el("code").disabled = el("submit").disabled = el("pair").hidden = false;
+  el("disconnect").hidden = el("verify").hidden = el("controls").hidden = true;
+  el("search").hidden = el("transport").hidden = el("skip").hidden = true;
+  el("state").textContent = "Connected";
+  for (const item of el("controls").querySelectorAll("button,input")) item.disabled = true;
+}
+function send(m) {
+  if (socket?.readyState !== WebSocket.OPEN) return false;
+  socket.send(JSON.stringify(m));
+  return true;
+}
+el("disconnect").onclick = () => disconnect("Disconnected.");
+window.addEventListener("pagehide", () => disconnect(""));
+el("code").oninput = (e) => {
+  el("message").textContent = "";
+  e.target.value = e.target.value.replace(/[\s-]/g, "").slice(0, 8);
+};
+el("connect").onsubmit = (e) => {
+  e.preventDefault();
+  const code = el("code").value.trim();
+  if (socket || !/^[0-9]{8}$/.test(code)) return;
+  el("code").disabled = el("submit").disabled = true;
+  el("disconnect").textContent = "Cancel";
+  el("disconnect").hidden = false;
+  el("message").textContent = "Connecting";
+  const ws = socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/phone");
+  timeout = setTimeout(() => {
+    if (socket === ws) disconnect("Could not connect. Try again.");
+  }, 15000);
+  ws.onopen = () => { if (socket === ws) send({ type:"pair", code }); };
+  ws.onclose = () => { if (socket === ws) disconnect("Disconnected. Pair again to reconnect."); };
+  ws.onmessage = (e) => {
+    if (socket !== ws) return;
+    clearTimeout(timeout);
+    const d = JSON.parse(e.data).data;
+    if (d.event === "failed") return disconnect("Check the code or get a new one in Nen.");
+    el("message").textContent = "";
+    el("disconnect").hidden = false;
+    el("pair").hidden = true;
+    if (d.event === "request") {
+      el("verify").hidden = false;
+      el("check").textContent = d.check;
+    } else if (d.event === "paired") {
+      el("disconnect").textContent = "Disconnect";
+      el("verify").hidden = true;
+      el("controls").hidden = false;
+    } else if (d.event === "state") {
+      playing = d.state === "playing";
+      el("state").textContent = ({ playing:"Playing", paused:"Paused", idle:"Connected", busy:"Controls unavailable" })[d.state];
+      const media = playing || d.state === "paused";
+      const idle = d.state === "idle";
+      el("controls").dataset.mode = media ? "media" : d.state;
+      el("transport").hidden = !media;
+      el("toggle").setAttribute("aria-label", playing ? "Pause" : "Play");
+      el("toggle").disabled = !media;
+      el("backward").disabled = el("forward").disabled = !media || !d.seek;
+      el("next").disabled = !media || !d.next;
+      const skip = media && d.seek && ["intro","outro","recap"].includes(d.skip) && Number.isSafeInteger(d.offer) && d.offer > 0;
+      offer = skip ? d.offer : null;
+      el("segment").textContent = skip ? "Skip " + d.skip : "";
+      el("skip").hidden = el("skip").disabled = !skip;
+      el("search").hidden = el("query").disabled = el("go").disabled = !idle;
+    }
+  };
+};
+for (const action of ["backward","forward","next"]) el(action).onclick = () => send({ type:"command", action });
+el("skip").onclick = () => {
+  if (offer && send({ type:"command", action:"skip", offer })) {
+    offer = null;
+    el("skip").disabled = true;
+  }
+};
+el("toggle").onclick = () => send({ type:"command", action:playing ? "pause" : "play" });
+el("query").oninput = () => { el("message").textContent = ""; };
+el("search").onsubmit = (e) => {
+  e.preventDefault();
+  const text = el("query").value.trim();
+  if (text.includes("://")) {
+    el("message").textContent = "Enter an anime title.";
+  } else if (text && send({ type:"command", action:"search", text })) {
+    el("message").textContent = "Search sent.";
+  }
+};
+</script>
+</html>

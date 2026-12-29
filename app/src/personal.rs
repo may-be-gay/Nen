@@ -5,6 +5,8 @@ use egui::{Align2, FontId, RichText, Sense, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+#[path = "recommend.rs"]
+pub(super) mod recommend;
 #[path = "personal_view.rs"]
 mod view;
 

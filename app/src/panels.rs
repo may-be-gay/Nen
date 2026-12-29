@@ -3,6 +3,9 @@ use egui::{RichText, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Panel {
+    Group,
+    Phone,
+    Recommend,
     Series,
     Story,
     Picks,
@@ -15,6 +18,9 @@ pub(super) enum Panel {
 impl Panel {
     pub(super) fn title(self) -> &'static str {
         match self {
+            Self::Group => "Saved group",
+            Self::Phone => "Phone remote",
+            Self::Recommend => "Recommendation",
             Self::Series => "Series",
             Self::Year => "My year in anime",
             Self::Range => "Edit episodes",
@@ -27,7 +33,10 @@ impl Panel {
     }
     pub(super) fn size(self) -> Vec2 {
         match self {
+            Self::Phone => vec2(448., 280.),
+            Self::Group => vec2(520., 344.),
             Self::Cuts => vec2(646., 460.),
+            Self::Recommend => vec2(488., 346.),
             Self::Story | Self::Advisory => vec2(510., 355.),
             _ => vec2(680., 555.),
         }
@@ -423,6 +432,15 @@ impl App {
     }
     pub(super) fn panel_contents(&mut self, ui: &mut Ui, panel: Panel) -> bool {
         match panel {
+            Panel::Group => {
+                self.group_preferences(ui);
+                false
+            }
+            Panel::Phone => {
+                self.phone_preferences(ui);
+                false
+            }
+            Panel::Recommend => self.share_panel(ui),
             Panel::Series => self.series_panel(ui),
             Panel::Year => self.year_panel(ui),
             Panel::Range => self.range_panel(ui),
