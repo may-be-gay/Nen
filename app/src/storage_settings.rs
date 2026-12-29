@@ -29,13 +29,13 @@ pub(super) fn caption(ui: &mut Ui, text: &str) {
 }
 
 pub(super) fn section(ui: &mut Ui, title: &str) {
-    ui.label(RichText::new(title).font(chrome::bold(16.)));
+    panels::heading(ui, title);
 }
 
 pub(super) fn divider(ui: &mut Ui) {
-    ui.add_space(10.);
+    ui.add_space(7.);
     ui.separator();
-    ui.add_space(8.);
+    ui.add_space(6.);
 }
 
 pub(super) fn hint(ui: &mut Ui, text: impl Into<String>) {
@@ -74,7 +74,7 @@ impl Storage {
         }
 
         ui.horizontal(|ui| {
-            ui.set_row_height(33.);
+            ui.set_height(33.);
             section(ui, "Device storage");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if chrome::square(ui, "Refresh", "Refresh", self.reading.is_none()).clicked() {
@@ -114,7 +114,7 @@ impl Storage {
                     egui::Frame::new()
                         .fill(ui.visuals().panel_fill)
                         .corner_radius(4.)
-                        .inner_margin(egui::Margin::symmetric(14, 12))
+                        .inner_margin(egui::Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing = vec2(26., 4.);
@@ -151,14 +151,15 @@ enum Action {
     Cancel,
 }
 
-const PAGE: usize = 6;
+pub(super) const PAGE: usize = 6;
 
-fn page(ui: &mut Ui, current: &mut usize, count: usize, id: &str) -> usize {
+pub(super) fn page(ui: &mut Ui, current: &mut usize, count: usize, id: &str) -> usize {
     let pages = count.div_ceil(PAGE);
     *current = (*current).min(pages.saturating_sub(1));
     if pages > 1 {
         ui.push_id(id, |ui| {
             ui.horizontal(|ui| {
+                ui.set_height(33.);
                 let first = *current * PAGE;
                 hint(
                     ui,
@@ -267,9 +268,12 @@ fn transfer_row(ui: &mut Ui, task: &Transfer, private: bool) -> Option<Action> {
 }
 
 impl App {
+    pub(in crate::app) fn offline_check_available(&self) -> bool {
+        !self.lib.private && (!self.lib.saved_downloads.is_empty() || self.has_smart_plans())
+    }
+
     pub(in crate::app) fn storage_settings(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = vec2(10., 7.);
-        ui.add_space(2.);
         section(ui, "Downloads");
         ui.add_space(4.);
         self.download_folder_setting(ui);
@@ -290,9 +294,15 @@ impl App {
             self.closing.quit_pending = false;
         }
 
+        self.batch_status(ui);
         if self.unfinished_downloads() {
             divider(ui);
             self.download_rows(ui);
+        }
+
+        if self.offline_check_available() {
+            divider(ui);
+            self.check_status(ui);
         }
 
         if self.has_smart_plans() && self.smart_settings(ui) {
@@ -301,7 +311,7 @@ impl App {
 
         divider(ui);
         self.downloads.storage.summary(ui, &self.root);
-        ui.add_space(6.);
+        ui.add_space(3.);
         caption(ui, "Temporary stream limit");
         let limit = self.lib.cache_limit_gb;
         let current = LIMITS
@@ -400,7 +410,9 @@ impl App {
                 });
             }
             if let Some(path) = forget {
+                self.downloads.check.invalidate();
                 self.lib.saved_downloads.remove(&path);
+                self.lib.availability.downloads.remove(&path);
                 self.dirty = true;
             }
             if let Some((path, len)) = play {
@@ -476,7 +488,7 @@ impl App {
                     if chrome::quiet_button(ui, "Cancel all", false) {
                         self.downloads.storage.confirm_cancel = true;
                     }
-                    if failed && ui.button("Retry failed").clicked() {
+                    if failed && ui.button("Retry all failed").clicked() {
                         for job in &mut self.downloads.queue {
                             if matches!(job.phase, Phase::Failed(_)) {
                                 job.phase = Phase::Queued;

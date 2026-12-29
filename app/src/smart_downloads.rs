@@ -35,6 +35,12 @@ enum Episode {
 }
 
 impl Episode {
+    fn key(&self, id: u64) -> (u64, u32, String) {
+        match self {
+            Self::Tv(n) => (id, *n, String::new()),
+            Self::Edit(key) => (id, 0, key.clone()),
+        }
+    }
     fn from_item(item: &Item) -> Option<(Id, Self)> {
         match item {
             Item::Series(a, n) => Some((Id(a.id, false), Self::Tv(*n))),
@@ -253,6 +259,7 @@ impl App {
         }
         let freed = data.used() < state.manifest.used() || data.limit_gb > state.manifest.limit_gb;
         state.manifest = data;
+        self.downloads.check.invalidate();
         if freed {
             for t in &mut self.downloads.queue {
                 if t.smart.is_some() && matches!(&t.phase, Phase::Failed(e) if e == LIMIT) {
@@ -500,6 +507,7 @@ impl App {
         let Some(target) = transfer.smart.take() else {
             return;
         };
+        let key = target.episode.key(target.id.0);
         let mut data = self.downloads.smart.manifest.clone();
         if let Some(plan) = data.get_mut(target.id)
             && let Some(stamp) = target.stamp
@@ -524,6 +532,11 @@ impl App {
         }
         // Identity or manifest publication failed. Keep the user's complete
         // copy visible, and suspend automatic saves until the next launch.
+        self.downloads.check.invalidate();
+        self.lib
+            .availability
+            .downloads
+            .insert(transfer.destination.clone(), key);
         self.lib
             .saved_downloads
             .insert(transfer.destination, transfer.expected);
@@ -723,7 +736,7 @@ impl App {
             .filter_map(|s| {
                 let path = p.video(s, &self.root)?;
                 s.stamp.check(&path, false).ok()?;
-                Some((path, s.stamp.size))
+                Some((path, s.stamp.size, s.episode.key(id.0)))
             })
             .collect();
         if let Some(key) = episode {
@@ -741,7 +754,10 @@ impl App {
                 self.transfer = None;
             }
         }
-        self.lib.saved_downloads.extend(keep);
+        for (path, size, key) in keep {
+            self.lib.availability.downloads.insert(path.clone(), key);
+            self.lib.saved_downloads.insert(path, size);
+        }
         self.dirty = true;
     }
 
@@ -848,6 +864,59 @@ impl App {
             if self.save_smart(data) {
                 self.fill_smart(id);
             }
+        }
+    }
+}
+
+impl State {
+    pub(super) fn check_titles(&self) -> impl Iterator<Item = (&Anime, usize)> {
+        self.manifest
+            .plans
+            .iter()
+            .map(|p| (&p.anime, p.saved.len()))
+    }
+    // Resolving folders and checking the identity of a managed video can block
+    // on a disconnected drive. Do both on the offline check worker.
+    pub(super) fn check_files(
+        &self,
+        root: PathBuf,
+    ) -> impl FnOnce(&mut Vec<super::check::Saved>) -> Vec<(String, String)> + use<> {
+        let plans = self.manifest.plans.clone();
+        move |files| {
+            let mut issues = Vec::new();
+            for plan in plans {
+                if !plan.saved.is_empty() && !plan.valid_dir(&root) {
+                    issues.push((
+                        plan.anime.title.clone(),
+                        "Folder or drive unavailable".into(),
+                    ));
+                    continue;
+                }
+                for saved in &plan.saved {
+                    let Some(path) = plan.video(saved, &root) else {
+                        issues.push((
+                            plan.anime.title.clone(),
+                            "Folder or drive unavailable".into(),
+                        ));
+                        continue;
+                    };
+                    if let Err(e) = saved.stamp.check(&path, false) {
+                        let reason = match e.kind() {
+                            io::ErrorKind::NotFound => "File missing",
+                            io::ErrorKind::Other => "File changed",
+                            _ => "Cannot access file",
+                        };
+                        issues.push((saved.name.clone(), reason.into()));
+                        continue;
+                    }
+                    files.push((
+                        path,
+                        saved.stamp.size,
+                        Some(saved.episode.key(plan.anime.id)),
+                    ));
+                }
+            }
+            issues
         }
     }
 }

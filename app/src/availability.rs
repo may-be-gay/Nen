@@ -193,6 +193,9 @@ struct AudioCoverage {
 }
 
 impl Availability {
+    pub(super) fn note_edit(&mut self, id: u64, edit: String, t: Tracks) {
+        self.edits.entry(id).or_default().insert(edit, t);
+    }
     pub(super) fn note(&mut self, id: u64, n: u32, key: String, tracks: Tracks) -> bool {
         if n == 0 || id == 0 {
             return false;

@@ -23,6 +23,7 @@ pub(super) struct Batch {
     options: tracks::Selection,
     smart: bool,
     ahead: u8,
+    minutes: u32,
     limit_gb: u32,
     folder: Option<PathBuf>,
     remember: bool,
@@ -34,6 +35,16 @@ pub(super) struct Batch {
 enum Episode {
     Regular(u32),
     Edit(EditFile),
+}
+
+impl Episode {
+    fn number(&self) -> u32 {
+        match self {
+            Self::Regular(n) => *n,
+            // EditFile::new verifies that this exact cut has a catalog row.
+            Self::Edit(file) => file.edit.index(file.series).map_or(0, |i| i as u32 + 1),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -49,6 +60,32 @@ struct Preview {
     saved: usize,
     missing: usize,
     filler: usize,
+    watched: usize,
+    seconds: u64,
+    source_seconds: u64,
+    past_size: Option<u64>,
+    skipped: Vec<u32>,
+    estimate: bool,
+    unknown: usize,
+}
+
+impl Preview {
+    fn duration(&mut self, seconds: f64, position: f64, settings: &Library, id: u64, timed: bool) {
+        self.source_seconds = self.source_seconds.saturating_add(seconds.ceil() as u64);
+        let start = if timed && position.is_finite() && position > 0. && position < seconds {
+            settings.player.resume(position)
+        } else {
+            0.
+        };
+        let rate = if timed {
+            settings.playback_speed(Some(id))
+        } else {
+            1.
+        };
+        self.seconds = self
+            .seconds
+            .saturating_add(((seconds - start) / rate).ceil() as u64);
+    }
 }
 
 pub(super) fn aired_count(a: &Anime) -> u32 {
@@ -94,6 +131,24 @@ fn existing_videos(dir: &Path, root: &Path) -> Result<FolderInfo> {
     })
 }
 
+fn pending_episodes(app: &App, id: u64) -> (HashSet<u32>, HashSet<(&'static str, usize)>) {
+    let mut pending = HashSet::new();
+    let mut edits = HashSet::new();
+    for t in app.transfer.iter().chain(&app.downloads.queue) {
+        if let Some((series, n)) = &t.episode
+            && series.id == id
+        {
+            pending.insert(*n);
+        }
+        if let Some(file) = t.edit
+            && file.series == id
+        {
+            edits.insert((file.edit.id.as_str(), file.source));
+        }
+    }
+    (pending, edits)
+}
+
 impl Batch {
     fn start(&mut self, ctx: &Context, dir: PathBuf, root: &Path) {
         self.folder = Some(dir.clone());
@@ -119,20 +174,7 @@ impl Batch {
     fn plan(&self, app: &App) -> Result<Preview> {
         let existing = &self.existing.as_ref().map_err(Clone::clone)?.videos;
         let a = &self.anime;
-        let mut pending = HashSet::new();
-        let mut edits = HashSet::new();
-        for t in app.transfer.iter().chain(&app.downloads.queue) {
-            if let Some((series, n)) = &t.episode
-                && series.id == a.id
-            {
-                pending.insert(*n);
-            }
-            if let Some(file) = t.edit
-                && file.series == a.id
-            {
-                edits.insert((&file.edit.id, file.source));
-            }
-        }
+        let (pending, edits) = pending_episodes(app, a.id);
         let mut preview = Preview::default();
         match &self.selection {
             Selection::Season {
@@ -151,33 +193,92 @@ impl Batch {
                     return Err(format!("Choose an episode range between 1 and {aired}."));
                 }
                 let offset = app.lib.episode_offsets.get(&a.id).copied();
+                let entry = app.lib.entries.get(&a.id);
                 for n in first..=last {
+                    if self.minutes > 0 {
+                        if preview.seconds >= self.minutes as u64 * 60 {
+                            break;
+                        }
+                        if entry.is_some_and(|e| e.is_watched(n)) {
+                            preview.watched += 1;
+                            preview.skipped.push(n);
+                            continue;
+                        }
+                    }
                     if *skip_filler && app.episode_data.badge(n, offset, a.original) == "Filler" {
+                        preview.skipped.push(n);
                         preview.filler += 1;
                         continue;
                     }
                     let name = clean_name(&a.title, n);
                     if pending.contains(&n) {
+                        preview.skipped.push(n);
                         preview.queued += 1;
                     } else if existing.contains(&name.to_lowercase()) {
+                        preview.skipped.push(n);
                         preview.saved += 1;
                     } else if !automatic && !app.has_download_source(a.id, n) {
+                        preview.skipped.push(n);
                         preview.missing += 1;
                     } else {
+                        let duration = entry
+                            .and_then(|e| e.durations.get(&n))
+                            .copied()
+                            .filter(|t| t.is_finite() && *t > 0.);
+                        let seconds = duration.unwrap_or(a.minutes as f64 * 60.);
+                        if seconds <= 0. {
+                            if self.minutes > 0 && preview.files.is_empty() {
+                                return Err(
+                                    "No runtimes available. Choose an episode range.".into()
+                                );
+                            }
+                            preview.unknown += 1;
+                            if self.minutes > 0 {
+                                break;
+                            }
+                        }
+                        let start = entry
+                            .and_then(|e| e.positions.get(&n))
+                            .copied()
+                            .unwrap_or_default();
+                        preview.duration(seconds, start, &app.lib, a.id, self.minutes > 0);
+                        preview.estimate |= duration.is_none();
                         preview.files.push((name, Episode::Regular(n)));
                     }
                 }
             }
             Selection::Arc { arc, source } => {
                 let Some(arc) = *arc else { return Ok(preview) };
-                for edit in edits::arc_rows(a.id, Some(arc)) {
+                let (offset, rows) = edits::arc_with_offset(a.id, Some(arc));
+                for (index, edit) in rows.iter().enumerate() {
+                    let n = (offset + index + 1) as u32;
                     let edit = app.pace_cuts().pick(edit);
+                    if self.minutes > 0 {
+                        if preview.seconds >= self.minutes as u64 * 60 {
+                            break;
+                        }
+                        if app
+                            .lib
+                            .entries
+                            .get(&a.id)
+                            .is_some_and(|e| e.edits.finished(edit))
+                        {
+                            preview.watched += 1;
+                            preview.skipped.push(n);
+                            continue;
+                        }
+                        if edit.seconds == 0 {
+                            return Err("Unknown runtime. Choose the full arc.".into());
+                        }
+                    }
                     let Some(file) = EditFile::new(a.id, edit, *source) else {
+                        preview.skipped.push(n);
                         preview.missing += 1;
                         continue;
                     };
                     let name = file.name();
-                    if edits.contains(&(&edit.id, *source)) {
+                    if edits.contains(&(edit.id.as_str(), *source)) {
+                        preview.skipped.push(n);
                         preview.queued += 1;
                     } else if existing.contains(
                         &Path::new(&name)
@@ -186,12 +287,45 @@ impl Batch {
                             .to_string_lossy()
                             .to_lowercase(),
                     ) {
+                        preview.skipped.push(n);
                         preview.saved += 1;
                     } else {
+                        let progress = app
+                            .lib
+                            .entries
+                            .get(&a.id)
+                            .and_then(|e| e.edits.records.get(&edit.id));
+                        let seconds = progress
+                            .map(|e| e.duration)
+                            .filter(|t| edit.matches_duration(*t))
+                            .unwrap_or(f64::from(edit.seconds));
+                        preview.duration(
+                            seconds,
+                            progress.map_or(0., |e| e.position),
+                            &app.lib,
+                            a.id,
+                            self.minutes > 0,
+                        );
                         preview.files.push((name, Episode::Edit(file)));
                     }
                 }
             }
+        }
+        if !preview.files.is_empty() && !app.lib.private {
+            let edited = matches!(self.selection, Selection::Arc { .. });
+            let (sum, count) = app
+                .lib
+                .availability
+                .downloads
+                .iter()
+                .filter(|(_, key)| key.0 == a.id && key.2.is_empty() != edited)
+                .filter_map(|(path, _)| app.lib.saved_downloads.get(path))
+                .fold((0u64, 0u64), |(sum, count), size| {
+                    (sum.saturating_add(*size), count + 1)
+                });
+            preview.past_size = sum
+                .checked_div(count)
+                .map(|avg| avg.saturating_mul(preview.files.len() as u64));
         }
         Ok(preview)
     }
@@ -232,7 +366,45 @@ impl Batch {
                 ..
             }
         );
+        // The queue can change while the confirmation dialog is open.
+        // Keep the approved items only and never append new matches here.
+        let mut preview = preview;
+        let (pending, edits) = pending_episodes(app, self.anime.id);
+        preview.files.retain(|(_, item)| {
+            let duplicate = match item {
+                Episode::Regular(n) => pending.contains(n),
+                Episode::Edit(file) => edits.contains(&(file.edit.id.as_str(), file.source)),
+            };
+            if duplicate {
+                preview.skipped.push(item.number());
+            }
+            !duplicate
+        });
+        let batch = if private {
+            None
+        } else {
+            let name = match self.selection {
+                Selection::Arc { arc: Some(arc), .. } => format!(
+                    "{} · {arc}",
+                    edits::name(self.anime.id).unwrap_or(&self.anime.title)
+                ),
+                _ => self.anime.title.clone(),
+            };
+            Some(
+                app.begin_batch(
+                    self.anime.clone(),
+                    name,
+                    preview
+                        .files
+                        .iter()
+                        .map(|(_, item)| item.number())
+                        .collect(),
+                    preview.skipped,
+                ),
+            )
+        };
         let jobs = preview.files.into_iter().map(|(name, item)| {
+            let key = batch.map(|id| (id, item.number()));
             let path = dir.join(name);
             let mut job = match item {
                 Episode::Regular(n) => {
@@ -243,6 +415,7 @@ impl Batch {
                 Episode::Edit(file) => Transfer::edited(file, path, private, None),
             };
             job.options = self.options;
+            job.batch = key;
             job
         });
         app.queue_downloads(jobs);
@@ -309,6 +482,7 @@ impl App {
             options: tracks::Selection::default(),
             smart: false,
             ahead: 2,
+            minutes: 0,
             limit_gb: self.smart_options(anime.id, self.edition.shown).1,
             folder: None,
             remember: false,
@@ -328,16 +502,32 @@ impl App {
     }
 }
 
-fn number(ui: &mut Ui, label: &str, value: &mut String) -> bool {
-    ui.label(RichText::new(label).font(chrome::bold(11.5)));
-    ui.add(chrome::input(
-        egui::TextEdit::singleline(value)
-            .id_salt(label)
-            .char_limit(6)
-            .desired_width(f32::INFINITY)
-            .margin(egui::Margin::symmetric(11, 9)),
-    ))
-    .changed()
+fn time_limit(ui: &mut Ui, minutes: &mut u32) -> bool {
+    settings::caption(ui, "Watch time");
+    const TIMES: [(u32, &str); 6] = [
+        (30, "30 minutes"),
+        (60, "1 hour"),
+        (120, "2 hours"),
+        (180, "3 hours"),
+        (240, "4 hours"),
+        (360, "6 hours"),
+    ];
+    let Some((_, current)) = TIMES.iter().find(|(n, _)| *n == *minutes) else {
+        return false;
+    };
+    if let Some(value) = chrome::select_value(
+        ui,
+        "Watch time",
+        current,
+        chrome::bold(12.),
+        37.,
+        TIMES,
+        *minutes,
+    ) {
+        *minutes = value;
+        return true;
+    }
+    false
 }
 
 fn source_options(id: u64, arc: &'static str, cuts: &edits::Cuts) -> Vec<(usize, String)> {
@@ -380,9 +570,17 @@ impl Batch {
                 automatic,
                 ..
             } => {
-                ui.columns(2, |cols| {
-                    changed |= number(&mut cols[0], "From episode", first);
-                    changed |= number(&mut cols[1], "To episode", last);
+                let timed = self.minutes > 0;
+                let inline = timed && ui.available_width() >= 365.;
+                if timed && !inline {
+                    changed |= time_limit(ui, &mut self.minutes);
+                }
+                ui.columns(if inline { 3 } else { 2 }, |cols| {
+                    changed |= preferences::episode_field(&mut cols[0], "From episode", first);
+                    changed |= preferences::episode_field(&mut cols[1], "To episode", last);
+                    if inline {
+                        changed |= time_limit(&mut cols[2], &mut self.minutes);
+                    }
                 });
                 if !self.anime.original
                     && (app.episode_data.labels.has_filler()
@@ -391,36 +589,34 @@ impl Batch {
                     changed |= dialogs::switch(ui, "Skip filler", skip_filler);
                 }
                 if app.lib.manual_source {
-                    changed |= dialogs::switch(
-                        ui,
-                        "Find missing sources automatically for this batch",
-                        automatic,
-                    );
+                    changed |= dialogs::switch(ui, "Find missing sources automatically", automatic);
                 }
             }
             Selection::Arc { arc, source } => {
-                ui.label(RichText::new("Arc").font(chrome::bold(11.5)));
-                if let Some(new) = chrome::select_value(
-                    ui,
-                    "Download arc",
-                    arc.unwrap_or("Choose an arc"),
-                    chrome::bold(12.),
-                    37.,
-                    edits::arcs(id).map(|name| (Some(name), name)),
-                    *arc,
-                ) {
-                    *arc = new;
-                    changed = true;
-                }
-                if let Some(arc) = *arc {
-                    let choices = source_options(id, arc, app.pace_cuts());
-                    if let Some(&(first, _)) = choices.first() {
-                        if !choices.iter().any(|(i, _)| *i == *source) {
-                            *source = first;
-                            changed = true;
-                        }
-                        let text = &choices.iter().find(|(i, _)| *i == *source).unwrap().1;
-                        ui.label(RichText::new("Source").font(chrome::bold(11.5)));
+                ui.columns(2, |cols| {
+                    settings::caption(&mut cols[0], "Arc");
+                    if let Some(new) = chrome::select_value(
+                        &mut cols[0],
+                        "Download arc",
+                        arc.unwrap_or("Choose an arc"),
+                        chrome::bold(12.),
+                        37.,
+                        edits::arcs(id).map(|name| (Some(name), name)),
+                        *arc,
+                    ) {
+                        *arc = new;
+                        changed = true;
+                    }
+                    // Keep the requested version if the new arc offers different tracks.
+                    let choices = arc
+                        .map(|arc| source_options(id, arc, app.pace_cuts()))
+                        .unwrap_or_default();
+                    let text = choices
+                        .iter()
+                        .find(|(i, _)| *i == *source)
+                        .map_or("Choose a source", |(_, label)| label.as_str());
+                    settings::caption(&mut cols[1], "Source");
+                    cols[1].add_enabled_ui(!choices.is_empty(), |ui| {
                         if let Some(new) = chrome::select_value(
                             ui,
                             "Download source",
@@ -433,7 +629,10 @@ impl Batch {
                             *source = new;
                             changed = true;
                         }
-                    }
+                    });
+                });
+                if self.minutes > 0 {
+                    changed |= time_limit(ui, &mut self.minutes);
                 }
             }
         }
@@ -444,24 +643,35 @@ impl Batch {
         ui.spacing_mut().item_spacing = vec2(12., 7.);
         ui.add(egui::Label::new(RichText::new(&self.anime.title).weak().size(13.)).truncate())
             .on_hover_text(&self.anime.title);
-        ui.add_space(9.);
         let edited = matches!(self.selection, Selection::Arc { .. });
-        if !app.lib.private {
-            if app.smart_options(self.anime.id, edited).0.is_some() {
-                ui.label(
-                    RichText::new("Smart downloads are on. Manage them in Settings > Storage.")
-                        .weak()
-                        .size(12.),
-                );
-                self.smart = false;
-            } else {
-                dialogs::switch(ui, "Use smart downloads for this series", &mut self.smart);
-            }
-            ui.add_space(4.);
+        let managed = !app.lib.private && app.smart_options(self.anime.id, edited).0.is_some();
+        let smart_available = !app.lib.private && !managed;
+        self.smart &= smart_available;
+        let mut mode = if self.smart {
+            2
+        } else {
+            usize::from(self.minutes > 0)
+        };
+        let modes = [
+            if edited { "Full arc" } else { "Episode range" },
+            "By watch time",
+            "Smart downloads",
+        ];
+        if panels::tabs(ui, &mut mode, &modes[..if smart_available { 3 } else { 2 }]) {
+            self.smart = mode == 2;
+            self.minutes = match mode {
+                0 => 0,
+                1 if self.minutes == 0 => 60,
+                _ => self.minutes,
+            };
+            self.preview = None;
         }
         if self.smart {
             smart::options(ui, &mut self.ahead, &mut self.limit_gb);
         } else {
+            if managed {
+                settings::hint(ui, "Smart downloads are on for this series.");
+            }
             if self.controls(app, ui) {
                 self.preview = None;
             }
@@ -513,14 +723,7 @@ impl Batch {
                 message.clone()
             } else {
                 count = 1;
-                let which = if edited {
-                    edits::name(self.anime.id).unwrap_or("this edit")
-                } else {
-                    "this series"
-                };
-                format!(
-                    "Nen saves the next unwatched episodes of {which} in Nen Smart Downloads. Choose Keep in Storage to keep a video after you watch it."
-                )
+                "Watched episodes are removed unless you select Keep in Storage.".to_owned()
             }
         } else {
             match &self.preview {
@@ -529,7 +732,38 @@ impl Batch {
                 Some(Ok(p)) => {
                     count = p.files.len();
                     let mut parts = Vec::new();
+                    if p.seconds > 0 {
+                        let approx = if p.estimate { "About " } else { "" };
+                        let minutes = p.seconds.div_ceil(60);
+                        let duration = match (minutes / 60, minutes % 60) {
+                            (0, m) => format!("{m} min"),
+                            (h, 0) => format!("{h} h"),
+                            (h, m) => format!("{h} h {m} min"),
+                        };
+                        parts.push(format!("{approx}{duration} of video"));
+                        let rate = app.lib.playback_speed(Some(self.anime.id));
+                        if rate != 1. && self.minutes > 0 {
+                            parts.push(format!("{rate}× speed"))
+                        }
+                        if let Some(quality) = self.options.quality {
+                            let bitrate = match quality {
+                                0..=480 => 1,
+                                481..=720 => 3,
+                                721..=1080 => 5,
+                                1081..=1440 => 9,
+                                _ => 16,
+                            };
+                            parts.push(format!(
+                                "Est. {}",
+                                settings::bytes(p.source_seconds.saturating_mul(bitrate * 125000))
+                            ));
+                        } else if let Some(size) = p.past_size {
+                            parts.push(format!("Est. {}", settings::bytes(size)));
+                        }
+                    }
                     for (n, label) in [
+                        (p.watched, "already watched"),
+                        (p.unknown, "without a runtime"),
                         (p.saved, "already saved"),
                         (p.queued, "already queued"),
                         (p.filler, "filler skipped"),
@@ -550,10 +784,27 @@ impl Batch {
             }
         };
         if !hint.is_empty() {
-            ui.label(RichText::new(hint).weak().size(12.));
+            let summary = ui.label(RichText::new(hint).weak().size(12.));
+            if !self.smart
+                && let Some(Ok(plan)) = &self.preview
+                && !plan.files.is_empty()
+            {
+                let mut details = vec![];
+                if self.minutes > 0 {
+                    details.push("Includes whole unwatched episodes at your playback speed.");
+                }
+                if self.options.quality.is_some() {
+                    details.push("Size estimate uses a typical bitrate for the selected quality.");
+                } else if plan.past_size.is_some() {
+                    details.push("Size estimate uses previous downloads for this series.");
+                }
+                if !details.is_empty() {
+                    summary.on_hover_text(details.join("\n"));
+                }
+            }
         }
         let label = match count {
-            _ if self.smart => "Turn on smart downloads".into(),
+            _ if self.smart => "Enable smart downloads".into(),
             0 => "Download".into(),
             1 => "Download 1 episode".into(),
             n => format!("Download {n} episodes"),
@@ -648,5 +899,240 @@ impl App {
             }
         }
         true
+    }
+}
+
+// A batch ID keeps later, unrelated retries in the same folder separate.
+// Queue entries retain the source, cut, target and selected tracks.
+pub(super) struct Progress {
+    pub id: u64,
+    anime: Arc<Anime>,
+    name: String,
+    pending: HashSet<u32>,
+    saved: Vec<u32>,
+    skipped: Vec<u32>,
+}
+
+impl Progress {
+    pub(super) fn finished(&mut self, n: u32) {
+        if self.pending.remove(&n) {
+            self.saved.push(n);
+        }
+    }
+}
+
+impl App {
+    fn begin_batch(
+        &mut self,
+        anime: Arc<Anime>,
+        name: String,
+        pending: HashSet<u32>,
+        skipped: Vec<u32>,
+    ) -> u64 {
+        let data = &mut self.downloads;
+        // Keep active batches and a short history in this profile session.
+        let active = self
+            .transfer
+            .iter()
+            .chain(&data.queue)
+            .filter_map(|t| t.batch.map(|(id, _)| id))
+            .collect::<HashSet<_>>();
+        let mut recent = 0;
+        data.batches.retain(|row| {
+            if active.contains(&row.id) {
+                return true;
+            }
+            recent += 1;
+            recent <= 2
+        });
+        data.batch_id = data.batch_id.wrapping_add(1);
+        let id = data.batch_id;
+        data.batches.push_front(Progress {
+            id,
+            anime,
+            name,
+            pending,
+            saved: vec![],
+            skipped,
+        });
+        data.batch_page = 0;
+        id
+    }
+
+    fn retry_batch(&mut self, id: u64) {
+        // The normal queue preflight checks the folder and all supported
+        // extensions again, before any network request or write.
+        for t in &mut self.downloads.queue {
+            if matches!(t.phase, Phase::Failed(_))
+                && t.batch.is_some_and(|(key, _)| key == id)
+                && !t.private
+            {
+                t.phase = Phase::Queued;
+            }
+        }
+    }
+
+    pub(super) fn batch_status(&mut self, ui: &mut Ui) {
+        if self.lib.private || self.downloads.batches.is_empty() {
+            return;
+        }
+        let data = &mut self.downloads;
+        settings::divider(ui);
+        ui.horizontal_wrapped(|ui| {
+            ui.set_row_height(32.);
+            settings::section(ui, "Download batches");
+            if data.batches.len() > 1 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if chrome::square(
+                        ui,
+                        "Next",
+                        "Older batch",
+                        data.batch_page + 1 < data.batches.len(),
+                    )
+                    .clicked()
+                    {
+                        data.batch_page += 1;
+                    }
+                    if chrome::square(ui, "Previous", "Newer batch", data.batch_page > 0).clicked()
+                    {
+                        data.batch_page -= 1;
+                    }
+                    settings::hint(
+                        ui,
+                        format!("{} of {}", data.batch_page + 1, data.batches.len()),
+                    );
+                });
+            }
+        });
+        let Some(p) = data.batches.get(data.batch_page) else {
+            return;
+        };
+        let id = p.id;
+        let mut failed = Vec::new();
+        let mut pending = Vec::new();
+        for t in self.transfer.iter().chain(&data.queue) {
+            if let Some((key, n)) = t.batch
+                && key == id
+                && !t.private
+            {
+                if matches!(t.phase, Phase::Failed(_)) {
+                    failed.push(n)
+                } else {
+                    pending.push(n)
+                }
+            }
+        }
+        let skipped =
+            p.skipped.len() + p.pending.len().saturating_sub(failed.len() + pending.len());
+        let counts = [
+            (p.saved.len(), "saved"),
+            (pending.len(), "pending"),
+            (failed.len(), "failed"),
+            (skipped, "skipped"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let mut retry = false;
+        let wide = ui.available_width() >= 380.;
+        let (mut numbers, remaining) =
+            availability::range_preview(&mut failed, if wide { 8 } else { 4 });
+        let failed_count = failed.len();
+        let mut cover = None;
+        let mut retry_action = |ui: &mut Ui| {
+            let label = format!("Retry {failed_count} failed");
+            retry = panels::action(ui, "Refresh", &label, false).clicked();
+        };
+        ui.horizontal(|ui| {
+            if wide && !p.anime.cover.is_empty() {
+                cover = Some((
+                    ui.allocate_exact_size(vec2(32., 48.), egui::Sense::hover())
+                        .0,
+                    p.anime.clone(),
+                ));
+            }
+            let button = wide && !failed.is_empty();
+            let width = (ui.available_width() - if button { 155. } else { 0. }).max(100.);
+            ui.allocate_ui_with_layout(
+                vec2(width, 40.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 3.;
+                    ui.add(
+                        egui::Label::new(RichText::new(&p.name).font(chrome::bold(12.5)))
+                            .truncate(),
+                    )
+                    .on_hover_text(&p.name);
+                    settings::hint(ui, counts);
+                },
+            );
+            if button {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    retry_action(ui)
+                });
+            }
+        });
+        if !wide && !failed.is_empty() {
+            retry_action(ui);
+        }
+        let details = !pending.is_empty() || !p.saved.is_empty() || skipped > 0;
+        let compact = wide && p.pending.len() + p.saved.len() + p.skipped.len() <= 16;
+        let show = ui.id().with(("batch episodes", id));
+        let mut open = ui.data(|d| d.get_temp::<bool>(show)).unwrap_or(false);
+        if (remaining > 0 || (details && !compact))
+            && chrome::disclosure(ui, "Episode details", "Episode details", open)
+        {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(show, open));
+        }
+        if failed_count > 0 || (details && (compact || open)) {
+            ui.horizontal_wrapped(|ui| {
+                if failed_count > 0 {
+                    if remaining > 0 {
+                        if open {
+                            numbers = availability::ranges(failed.clone());
+                        } else {
+                            numbers.push_str(&format!("  +{remaining} more"));
+                        }
+                    }
+                    ui.label(RichText::new("Failed").font(chrome::bold(12.5)));
+                    let unit = if failed_count == 1 {
+                        "Episode"
+                    } else {
+                        "Episodes"
+                    };
+                    settings::hint(ui, format!("{unit} {numbers}"));
+                }
+                if details && (compact || open) {
+                    let live = pending
+                        .iter()
+                        .chain(&failed)
+                        .copied()
+                        .collect::<HashSet<_>>();
+                    let mut skipped = p.skipped.clone();
+                    skipped.extend(p.pending.difference(&live));
+                    ui.spacing_mut().item_spacing.x = 18.;
+                    for (label, rows) in [
+                        ("Pending", pending),
+                        ("Saved", p.saved.clone()),
+                        ("Skipped", skipped),
+                    ] {
+                        if !rows.is_empty() {
+                            settings::hint(ui, format!("{label} · {}", availability::ranges(rows)));
+                        }
+                    }
+                }
+            });
+        }
+        if let Some((rect, anime)) = cover {
+            self.poster(ui, &anime, rect, 1.);
+        }
+        if retry {
+            self.retry_batch(id);
+            ui.ctx().request_repaint();
+        }
     }
 }

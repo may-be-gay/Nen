@@ -40,7 +40,7 @@ pub(super) fn language(code: &str, name: &str) -> Option<(&'static str, &'static
     languages
         .iter()
         .copied()
-        .find(|(key, _)| *key == code)
+        .find(|(key, label)| *key == code || label.eq_ignore_ascii_case(code))
         .or_else(|| {
             if !matches!(code, "" | "und") {
                 return None;
@@ -54,10 +54,44 @@ pub(super) fn language(code: &str, name: &str) -> Option<(&'static str, &'static
         })
 }
 
-fn inspect(path: &Path) -> Result<Vec<Value>> {
-    let probe = catalog::command(crate::playback::tool("ffprobe.exe")?)
-        .args(["-v", "error", "-protocol_whitelist", "file", "-show_entries",
-            "stream=index,codec_type,width,height:stream_tags=language,title:stream_disposition=attached_pic,default,forced",
+pub(super) struct Probe {
+    pub streams: Vec<Value>,
+    pub duration: Option<f64>,
+}
+
+pub(super) fn inspect(path: &Path) -> Result<Probe> {
+    probe(path, None)
+}
+
+// Smart downloads keep a Windows delete-pending handle until publication.
+// Read the same handle through stdin so a crash cannot leave a partial file.
+pub(super) fn verify_managed_edit(input: &NamedTempFile, cut: &Edit) -> Result<()> {
+    let mut file = input.as_file().try_clone().map_err(|e| e.to_string())?;
+    file.rewind().map_err(|e| e.to_string())?;
+    probe(Path::new("pipe:0"), Some(file))?.verify_cut(cut)
+}
+
+impl Probe {
+    fn verify_cut(&self, cut: &Edit) -> Result<()> {
+        if self.duration.is_some_and(|time| cut.matches_duration(time)) {
+            Ok(())
+        } else {
+            Err("The video length does not match the selected cut. Choose another source.".into())
+        }
+    }
+}
+
+fn probe(path: &Path, input: Option<fs::File>) -> Result<Probe> {
+    let mut command = catalog::command(crate::playback::tool("ffprobe.exe")?);
+    let protocol = if let Some(file) = input {
+        command.stdin(Stdio::from(file));
+        "pipe"
+    } else {
+        "file"
+    };
+    let probe = command
+        .args(["-v", "error", "-protocol_whitelist", protocol, "-show_entries",
+            "format=duration:stream=index,codec_type,width,height:stream_tags=language,title:stream_disposition=attached_pic,default,forced,visual_impaired,hearing_impaired,comment",
             "-of", "json", "-i"])
         .arg(path)
         .output()
@@ -67,10 +101,46 @@ fn inspect(path: &Path) -> Result<Vec<Value>> {
     if !probe.status.success() {
         return Err("Could not read this video's tracks.".into());
     }
-    data["streams"]
+    let duration = data["format"]["duration"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.);
+    let streams = data["streams"]
         .as_array_mut()
         .map(std::mem::take)
-        .ok_or_else(|| "This source has no video.".into())
+        .ok_or("This source has no video.")?;
+    Ok(Probe { streams, duration })
+}
+
+// Use the same purpose labels for track selection and the offline report.
+// A commentary or a signs-only stream cannot satisfy a dialogue request.
+pub(super) fn purpose(stream: &Value) -> &'static str {
+    let d = &stream["disposition"];
+    let title = stream["tags"]["title"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
+    let sub = stream["codec_type"] == "subtitle";
+    if d["comment"] == 1 || title.contains("commentary") {
+        "commentary"
+    } else if !sub
+        && (d["visual_impaired"] == 1
+            || title.contains("audio description")
+            || title.contains("descriptive audio"))
+    {
+        "description"
+    } else if sub && (d["forced"] == 1 || title.contains("signs") || title.contains("forced")) {
+        "forced"
+    } else if sub
+        && (d["hearing_impaired"] == 1
+            || title.contains("sdh")
+            || title.contains("closed captions")
+            || title == "cc")
+    {
+        "sdh"
+    } else {
+        "full"
+    }
 }
 
 fn select(streams: &[Value], kind: &str, keep: Keep) -> Result<Vec<u64>> {
@@ -89,13 +159,12 @@ fn select(streams: &[Value], kind: &str, keep: Keep) -> Result<Vec<u64>> {
                 )
                 .is_some_and(|(lang, _)| lang == code)
             })
+            .filter(|s| !matches!(purpose(s), "forced" | "commentary"))
             .min_by_key(|s| {
-                let title = s["tags"]["title"].as_str().unwrap_or("").to_lowercase();
-                let partial = s["disposition"]["forced"] == 1
-                    || title.contains("signs")
-                    || title.contains("forced")
-                    || title.contains("commentary");
-                (partial, s["disposition"]["default"] != 1)
+                (
+                    purpose(s) == "description",
+                    s["disposition"]["default"] != 1,
+                )
             }),
     };
     chosen
@@ -165,17 +234,23 @@ impl Selection {
         input: NamedTempFile,
         path: &Path,
         length: u64,
+        edit: Option<&Edit>,
     ) -> Result<(NamedTempFile, u64)> {
         if input.as_file().metadata().map_err(|e| e.to_string())?.len() != length || length == 0 {
             return Err("The download is incomplete.".into());
         }
-        if self == Self::default() {
-            return Ok((input, length));
+        let probe = inspect(input.path())?;
+        if let Some(cut) = edit {
+            probe.verify_cut(cut)?;
         }
-        let streams = inspect(input.path())?;
+        let streams = probe.streams;
         let video = streams
             .iter()
-            .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
+            .find(|s| {
+                s["codec_type"] == "video"
+                    && s["disposition"]["attached_pic"] != 1
+                    && s["width"].as_u64().is_some_and(|n| n > 0)
+            })
             .ok_or("This source has no video.")?;
         if let Some(q) = self.quality {
             let height = video["height"].as_u64().unwrap_or_default();
@@ -189,6 +264,9 @@ impl Selection {
             }
         }
         let audio = select(&streams, "audio", self.audio)?;
+        if audio.is_empty() {
+            return Err("This source has no audio track.".into());
+        }
         let subtitles = select(&streams, "subtitle", self.subtitles)?;
         let tracks = streams
             .iter()
@@ -236,10 +314,10 @@ impl Selection {
             cmd.args(["-map", "0:t?"]); // Keep the fonts used by styled subtitles.
         }
         if self.audio != Keep::All {
-            cmd.args(["-disposition:a:0", "default"]);
+            cmd.args(["-disposition:a:0", "+default"]);
         }
         if !subtitles.is_empty() && self.subtitles != Keep::All {
-            cmd.args(["-disposition:s:0", "default"]);
+            cmd.args(["-disposition:s:0", "+default"]);
         }
         let mut child = Process(
             cmd.args(["-c", "copy", "-f", format, "-y"])

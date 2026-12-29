@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(default)]
 pub struct Options {
     pub resume_seconds: u16,
+    pub audio_description: bool,
+    pub descriptive_captions: bool,
+    pub pair_subtitles: bool,
     pub story_prompt: bool,
     pub per_anime: Option<bool>,
     pub global: Choices,
@@ -30,6 +33,8 @@ pub struct Choices {
     pub custom: bool,
     pub speed: Option<f64>,
     pub subtitle: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub audio_pairs: BTreeMap<String, String>,
     pub audio: Option<String>,
     pub subtitle_language: Option<String>,
     pub delay: Option<f64>,

@@ -17,6 +17,8 @@ const EXISTS: &str = "A video with this name is already in the download folder."
 
 #[path = "batch_save.rs"]
 mod batch;
+#[path = "offline_check.rs"]
+mod check;
 #[path = "direct_save.rs"]
 mod direct;
 #[path = "edited_save.rs"]
@@ -40,6 +42,10 @@ pub(super) use window::Closing;
 pub(super) struct Downloads {
     queue: VecDeque<Transfer>,
     storage: settings::Storage,
+    check: check::Check,
+    batches: VecDeque<batch::Progress>,
+    batch_id: u64,
+    batch_page: usize,
     batch: Option<batch::Batch>,
     picker: Option<picker::Picker>,
     smart: smart::State,
@@ -127,6 +133,7 @@ pub(super) struct Transfer {
     // A batch can explicitly opt into automatic matching for this series only.
     allow_search: Option<bool>,
     options: tracks::Selection,
+    batch: Option<(u64, u32)>,
     release: Option<Box<Release>>,
     edit: Option<EditFile>,
     smart: Option<smart::Target>,
@@ -245,6 +252,7 @@ impl Transfer {
             episode,
             allow_search: None,
             options: Default::default(),
+            batch: None,
             release: None,
             edit: None,
             smart: None,
@@ -275,10 +283,14 @@ impl Transfer {
     }
 
     fn already_saved(&self) -> bool {
-        if self.episode.is_some() && self.selected.is_none() {
-            crate::library::VIDEO_EXTENSIONS
-                .iter()
-                .any(|ext| self.destination.with_added_extension(ext).exists())
+        if self.episode.is_some() && (self.selected.is_none() || self.batch.is_some()) {
+            crate::library::VIDEO_EXTENSIONS.iter().any(|ext| {
+                if self.selected.is_some() {
+                    self.destination.with_extension(ext).exists()
+                } else {
+                    self.destination.with_added_extension(ext).exists()
+                }
+            })
         } else {
             self.destination.exists()
         }
@@ -567,8 +579,16 @@ impl Transfer {
         let expected = self.expected;
         let managed = self.smart.is_some();
         let options = self.options;
+        let edit = self.edit.map(|file| file.edit);
         self.phase = Phase::Saving(request(ctx, move || {
-            let (output, expected) = options.prepare(output, &destination, expected)?;
+            let (output, expected) = if managed {
+                if let Some(cut) = edit {
+                    tracks::verify_managed_edit(&output, cut)?;
+                }
+                (output, expected)
+            } else {
+                options.prepare(output, &destination, expected, edit)?
+            };
             let file =
                 publish(output, &destination, expected, managed).map_err(|e| e.to_string())?;
             let stamp = if managed {
@@ -703,6 +723,24 @@ impl App {
                 if automatic {
                     self.smart_saved(done);
                 } else if !done.private {
+                    self.downloads.check.invalidate();
+                    if let Some((a, n)) = &done.episode {
+                        self.lib
+                            .availability
+                            .downloads
+                            .insert(done.destination.clone(), (a.id, *n, String::new()));
+                    } else if let Some(file) = done.edit {
+                        self.lib.availability.downloads.insert(
+                            done.destination.clone(),
+                            (file.series, 0, file.edit.id.clone()),
+                        );
+                    }
+                    if let Some((id, n)) = done.batch
+                        && let Some(summary) =
+                            self.downloads.batches.iter_mut().find(|p| p.id == id)
+                    {
+                        summary.finished(n);
+                    }
                     self.lib
                         .saved_downloads
                         .insert(done.destination, done.expected);
@@ -713,6 +751,11 @@ impl App {
                 if !automatic {
                     self.player_notice("Episode saved.");
                 }
+            }
+            Err(e) if e == EXISTS && t.batch.is_some() => {
+                self.transfer = None;
+                self.closing.finished = !self.downloads.busy();
+                self.closing.quit_pending = self.closing.finished && self.lib.exit_after_downloads;
             }
             Err(e) => {
                 crate::network::check_disconnect();

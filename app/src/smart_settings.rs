@@ -63,6 +63,9 @@ impl App {
         let data = &state.manifest;
         ui.horizontal_wrapped(|ui| {
             settings::section(ui, "Smart downloads");
+            if data.plans.is_empty() && !state.failed {
+                settings::hint(ui, "Enable from Download season or Download arc.");
+            }
             if !data.plans.is_empty() {
                 settings::hint(
                     ui,
@@ -77,14 +80,23 @@ impl App {
             return false;
         }
         if data.plans.is_empty() {
-            settings::hint(
-                ui,
-                "Open Download season or Download arc on a series to save its next episodes automatically.",
-            );
             return false;
         }
-        settings::caption(ui, "Limit for all series");
-        let limit = limit_picker(ui, data.limit_gb);
+        let limit = ui
+            .horizontal_wrapped(|ui| {
+                ui.set_row_height(37.);
+                settings::caption(ui, "Limit for all series");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(126., 37.),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| limit_picker(ui, data.limit_gb),
+                    )
+                    .inner
+                })
+                .inner
+            })
+            .inner;
         let mut action = None;
         for plan in data
             .plans
@@ -112,17 +124,22 @@ impl App {
                         },
                     );
                     settings::hint(ui, format!("{} of {} ready", plan.saved.len(), plan.count));
-                    if chrome::quiet_button(ui, "Update", false) {
-                        action = Some(Action::Update(id, None));
+                    if ui.available_size_before_wrap().x < 154. {
+                        ui.end_row();
                     }
-                    if ui
-                        .add(egui::Button::new("Turn off").frame(false))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Stop automatic downloads and keep the saved videos.")
-                        .clicked()
-                    {
-                        action = Some(Action::Off(id));
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new("Turn off").frame(false))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Stop automatic downloads and keep the saved videos.")
+                            .clicked()
+                        {
+                            action = Some(Action::Off(id));
+                        }
+                        if chrome::quiet_button(ui, "Update", false) {
+                            action = Some(Action::Update(id, None));
+                        }
+                    });
                 });
                 for s in &plan.saved {
                     ui.push_id(&s.name, |ui| {
