@@ -117,11 +117,12 @@ impl App {
             return;
         };
         if !p.download_complete
+            || self.personal.replaying(p)
             || !p.video_ready
             || !self.lib.prepare_next
             || self.lib.manual_source
             || self.source_switch.is_some()
-            || self.sleep == play_plan::Sleep::End
+            || !self.before_break(&p.item)
             || crate::network::status().is_err()
             || self.together.connected()
             || self.preparation.episode.is_some()

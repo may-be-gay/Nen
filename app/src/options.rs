@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(default)]
 pub struct Options {
     pub resume_seconds: u16,
+    pub night_mode: bool,
+    pub captions_mute: bool,
+    pub captions_replay: bool,
     pub audio_description: bool,
     pub descriptive_captions: bool,
     pub pair_subtitles: bool,
@@ -43,6 +46,8 @@ pub struct Choices {
     pub colour: Option<[u8; 3]>,
     pub outline: Option<[u8; 3]>,
     pub shadow: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_style: Option<bool>,
     pub skip_themes: Option<bool>,
     pub skip_recaps: Option<bool>,
     pub groups: String,

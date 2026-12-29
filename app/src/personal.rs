@@ -64,9 +64,11 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn replaying(&self, p: &Playing) -> bool {
-        self.replay
-            .as_ref()
-            .is_some_and(|key| key.matches(&p.item, p.local_stamp))
+        p.temporary_replay
+            || self
+                .replay
+                .as_ref()
+                .is_some_and(|key| key.matches(&p.item, p.local_stamp))
     }
     pub(super) fn replaying_episode(&self, id: u64, n: u32) -> bool {
         self.replay == Some(Key::Episode(id, n))
@@ -559,7 +561,21 @@ impl App {
             self.lib.solo_queue.retain(|v| v.key != key);
             self.queue_changed();
         }
-        self.personal.moment = None;
+        if let Some(m) = self.personal.moment.take()
+            && let Some(end) = m.end_ms
+            && let Some(p) = &self.playing
+            && self.personal.replaying(p)
+            && m.video.key.matches(&p.item, p.local_stamp)
+            && end > m.millis
+            && end as f64 <= p.duration * 1000. + 10.
+        {
+            let _ = p.player.control(json!([
+                "script-message",
+                "nen-loop",
+                m.millis.to_string(),
+                end.to_string()
+            ]));
+        }
     }
 
     pub(super) fn moment_start(&self, item: &Item, stamp: Option<FileStamp>) -> Option<f64> {
@@ -568,7 +584,29 @@ impl App {
             .then_some(moment.millis as f64 / 1000.)
     }
 
+    pub(super) fn save_loop(&mut self, data: &str) {
+        let Some((a, b)) = data.split_once(':') else {
+            return;
+        };
+        let (Ok(start), Ok(end)) = (a.parse::<f64>(), b.parse::<f64>()) else {
+            return;
+        };
+        if start >= 0.
+            && end - start >= 1.
+            && self
+                .playing
+                .as_ref()
+                .is_some_and(|p| end <= p.duration + 0.01)
+            && !self.together.connected()
+        {
+            self.store_moment(Some((start, end)));
+        }
+    }
+
     pub(super) fn save_moment(&mut self) {
+        self.store_moment(None)
+    }
+    fn store_moment(&mut self, range: Option<(f64, f64)>) {
         let Some(p) = self.playing.as_ref() else {
             return;
         };
@@ -579,20 +617,18 @@ impl App {
             self.player_notice("Video unavailable");
             return;
         };
-        let millis = (p.position.max(0.) * 1000.).round() as u64;
-        if self
-            .lib
-            .moments
-            .iter()
-            .any(|m| m.video.key == video.key && m.millis.abs_diff(millis) < 500)
-        {
+        let millis = (range.map_or(p.position, |r| r.0).max(0.) * 1000.).round() as u64;
+        let end_ms = range.map(|r| (r.1 * 1000.).round() as u64);
+        if self.lib.moments.iter().any(|m| {
+            m.video.key == video.key && m.millis.abs_diff(millis) < 500 && m.end_ms == end_ms
+        }) {
             self.player_notice("Moment already saved");
             return;
         }
         self.lib.moments.push(Moment {
             video,
             millis,
-            end_ms: None,
+            end_ms,
             text: String::new(),
         });
         self.dirty = true;

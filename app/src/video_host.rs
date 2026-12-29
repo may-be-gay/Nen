@@ -15,12 +15,25 @@ struct VideoInput {
     ready: Cell<bool>,
     bounds: Cell<RECT>,
     keyboard: Cell<bool>,
+    typing: Cell<bool>,
+    high_surrogate: Cell<Option<u16>>,
     episode_menu: Cell<bool>,
     boosting: Cell<bool>,
     commands: Sender<Value>,
     keys: std::collections::BTreeMap<u16, &'static str>,
 }
 impl VideoInput {
+    fn character(&self, unit: u16) -> Option<char> {
+        let lead = self.high_surrogate.take();
+        match unit {
+            0xd800..=0xdbff => {
+                self.high_surrogate.set(Some(unit));
+                None
+            }
+            0xdc00..=0xdfff => char::decode_utf16([lead?, unit]).next()?.ok(),
+            _ => char::from_u32(u32::from(unit)),
+        }
+    }
     fn release_boost(&self) {
         if self.boosting.replace(false) {
             let _ = self
@@ -44,6 +57,9 @@ unsafe extern "system" fn video_input(
     data: usize,
 ) -> isize {
     let input = unsafe { &*(data as *const VideoInput) };
+    if msg == WM_KILLFOCUS {
+        input.high_surrogate.set(None);
+    }
     if input.boosting.get()
         && (matches!(msg, WM_KILLFOCUS | WM_CANCELMODE | WM_NCDESTROY)
             || (msg == WM_ACTIVATEAPP && wp == 0)
@@ -94,11 +110,29 @@ unsafe extern "system" fn video_input(
                     y.to_string()
                 ]))
             }
+            // TranslateMessage supplies layout-aware UTF-16, including committed
+            // IME characters. Virtual keys still drive navigation and deletion.
+            WM_CHAR | WM_UNICHAR if input.keyboard.get() && input.typing.get() => {
+                if msg == WM_UNICHAR && wp == 0xffff {
+                    return 1;
+                }
+                let ch = if msg == WM_CHAR {
+                    input.character(wp as u16)
+                } else {
+                    char::from_u32(wp as u32)
+                };
+                let Some(ch) = ch.filter(|ch| !ch.is_control()) else {
+                    return 0;
+                };
+                Some(json!(["script-message", "nen-type", ch.to_string()]))
+            }
             WM_KEYDOWN if input.keyboard.get() => {
                 // Leave app shortcuts and Windows key combinations with the parent.
-                if [0x10, 0x11, 0x12, 0x5b, 0x5c]
-                    .into_iter()
-                    .any(|key| unsafe {
+                let shift = unsafe {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0
+                };
+                if (shift && !matches!(wp, 0x09 | 0x79))
+                    || [0x11, 0x12, 0x5b, 0x5c].into_iter().any(|key| unsafe {
                         windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(key) < 0
                     })
                 {
@@ -106,9 +140,15 @@ unsafe extern "system" fn video_input(
                 }
                 let raw = match wp {
                     0x08 => "backspace",
+                    0x09 if shift => "backtab",
                     0x09 => "tab",
+                    0x79 if shift => "context",
+                    0x5d => "context",
+                    0x21 => "pageup",
+                    0x22 => "pagedown",
                     0x0d => "enter",
                     0x20 => "pause",
+                    0x41..=0x5a => &"abcdefghijklmnopqrstuvwxyz"[(wp - 65)..=(wp - 65)],
                     0x23 => "end",
                     0x24 => "home",
                     0x25 => "left",
@@ -121,10 +161,14 @@ unsafe extern "system" fn video_input(
                     0x6e | 0xbc | 0xbe => ".",
                     _ => "",
                 };
-                let key = input.keys.get(&(wp as u16)).copied().unwrap_or(match wp {
-                    0x20 | 0x25..=0x28 => "unbound",
-                    _ => raw,
-                });
+                let key = if shift {
+                    raw
+                } else {
+                    input.keys.get(&(wp as u16)).copied().unwrap_or(match wp {
+                        0x20 | 0x25..=0x28 => "unbound",
+                        _ => raw,
+                    })
+                };
                 if key.is_empty() {
                     return unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
                 }
@@ -172,6 +216,10 @@ unsafe extern "system" fn video_input(
     unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }
 impl VideoHost {
+    pub fn text_mode(&self, enabled: bool) {
+        self.input.typing.set(enabled);
+        self.input.high_surrogate.set(None);
+    }
     pub fn new(
         parent: isize,
         commands: Sender<Value>,
@@ -201,6 +249,8 @@ impl VideoHost {
             ready: Cell::new(false),
             bounds: Cell::new(RECT::default()),
             keyboard: Cell::new(false),
+            typing: Cell::new(false),
+            high_surrogate: Cell::new(None),
             episode_menu: Cell::new(false),
             boosting: Cell::new(false),
             commands,

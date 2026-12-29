@@ -9,7 +9,7 @@ local buttons, menu, drag = {}, nil, nil
 local can_control,can_pause=options.together~="true",options.together~="true"
 local preview_speed
 local solo=options.together~="true"
-local session={clock=0,sleep="off",lines={}}
+local session={positions={},index=1,nav={},clock=0,sleep="off",lines={}}
 local speed_presets={.5,1,1.25,1.5,2,3,4}
 local message,until_time,context_x,context_y="",0,0,0
 local context_index,context_focus=1,false
@@ -60,6 +60,7 @@ local personal=solo and options.private~="true"
 local can_report=torrent and options.together~="true" and options.private~="true"
 local mini,pinned=false,false
 local preview_dir, mpv = os.getenv("NEN_PREVIEWS"), os.getenv("NEN_PLAYER_PATH")
+local tools=dofile(preview_dir.."/panels.lua")
 local episodes,jump_digits,visible_rows=nil,"",1
 local stills={}
 local function episode_still(i,key,x,y)
@@ -84,13 +85,45 @@ end
 mp.register_script_message("nen-episodes",function(data)
     if menu~="episodes" then return end
     local page=require("mp.utils").parse_json(data)
-    if page and (page.queue==true)==(session.queue==true) then episodes=page end
+    if not page or (page.queue==true)~=(session.queue==true) then return end
+    local previous=episodes
+    local old_row=session.row
+    episodes=page
+    local start=page.start
+    local last=start+math.min(visible_rows,#page.rows)-1
+    local desired=session.wanted
+    if desired and desired>=start and desired<=last then session.wanted=nil else desired=nil end
+    session.row=math.max(start,math.min(last,desired or session.row or page.current or start))
+    -- Labels and thumbnails arrive after the first draw. Keep the action
+    -- selected while its row is unchanged, even when the user tabs to Add.
+    local item=page.rows[session.row-start+1]
+    if session.row~=old_row or not item or not previous or previous.revision~=page.revision
+        or session.col=="add" and (not page.add or item[4] or item[3]=="Playing" or item[3]=="Upcoming") then
+        session.col=0
+    end
 end)
 local numeric
 local function change_menu(next_menu)
     if menu=="episodes" and next_menu~="episodes" then
         clear_stills(0)
         action("episodes-closed")
+    end
+    if menu=="tools" and next_menu~="tools" then tools.leave() end
+    if (menu==nil)~=(next_menu==nil) then action(next_menu and "panel:open" or "panel:closed") end
+    if menu~=next_menu then
+        if menu=="more" or menu=="sub" then session.parent=menu end
+        if not menu and next_menu then session.toolbar=session.focus end
+        if menu and not next_menu then
+            session.parent=nil
+            session.focus=session.focus and session.toolbar or false
+            if not session.focus then session.announce(nil) end
+        end
+        if session.focus then
+            session.positions[menu or "bar"]=session.index
+            session.index=session.positions[next_menu or "bar"] or 1
+        else
+            session.index=1
+        end
     end
     numeric=nil
     if menu=="details" and next_menu~="details" then
@@ -103,6 +136,7 @@ local function change_menu(next_menu)
 end
 function session.select_tab(queue)
     session.queue=queue and personal
+    session.row,session.col,session.wanted=nil,0,nil
     episodes,jump_digits=nil,""
     clear_stills(0)
     visible_rows=0
@@ -188,33 +222,21 @@ local function seek_key(direction)
     if not pos then return end
     local delta=direction*options.seek_seconds
     local target=math.max(0,math.min(pos+delta,mp.get_property_number("duration",pos+delta)))
+    if direction<0 then tools.replay(pos) end
     jump(target)
     key_target,key_time=target,now
     message=string.format("%+d s   %s",delta,time_text(target))
     until_time=now+.8
 end
 
--- Only keep text already on screen. A room member can read recent dialogue
--- without seeking for the other viewers or requesting an entire transcript.
-if not solo then
-    mp.observe_property("sid","string",function() session.lines={} end)
-    mp.observe_property("sub-text","string",function(_,s)
-        if not s or s=="" or not mp.get_property_native("sub-visibility",true) then return end
-        local lines=session.lines
-        s=shorten(s:gsub("%s+"," "),256)
-        if not lines[1] or lines[1].text~=s then
-            table.insert(lines,1,{text=s,pos=mp.get_property_number("time-pos",0)})
-            lines[5]=nil
-        end
-    end)
-end
 mp.register_event("seek",function() session.replay_request=nil end)
 function session.replay()
-    if not solo then change_menu(menu~="lines" and "lines" or nil);return end
+    if not solo then tools.open("lines");return end
     change_menu(nil)
     local pos=mp.get_property_number("time-pos")
     if not pos then return end
     key_target=nil
+    tools.replay(pos)
     if mp.get_property_number("sid") and mp.get_property_native("sub-visibility",true) then
         -- mpv reports success even if no earlier cue exists. A seek event
         -- confirms it moved, including while the decoder has no time-pos.
@@ -365,14 +387,59 @@ local function show_preview(bucket, x, y)
 end
 
 local markers,skipped,ignored,undo = {},{},{},nil
+local kinds = {"op","ed","mixed-op","mixed-ed","recap"}
+local segments_for_playback = {}
+-- Network markers and chapters can arrive in either order. A broad mixed
+-- ending must not offer a second skip over a scene in this cut.
+local function protect_scene()
+    local start=session.scene_start
+    if not start then return end
+    for _,kind in ipairs({"ed","mixed-ed"}) do
+        local m=markers[kind]
+        if m and not m.manual then
+            if m.start>=start or (kind=="mixed-ed" and markers.ed) then
+                markers[kind]=nil
+            else
+                m.stop=math.min(m.stop,start)
+            end
+        end
+    end
+end
+-- A chapter and a mixed cut can describe the same intro or outro. Prefer
+-- manual timings, then the plain cut. Keep both entries in the timing editor.
+local function update_markers()
+    protect_scene()
+    segments_for_playback.recap=markers.recap
+    for _,kind in ipairs({"op","ed"}) do
+        local alt="mixed-"..kind
+        local plain,mixed=markers[kind],markers[alt]
+        if plain and mixed and plain.start<mixed.stop and mixed.start<plain.stop then
+            if mixed.manual and not plain.manual then plain=nil else mixed=nil end
+        end
+        segments_for_playback[kind],segments_for_playback[alt]=plain,mixed
+    end
+end
 local function chapter_markers()
     local chapters=mp.get_property_native("chapter-list",{})
+    session.scene_start,session.after_credits=nil,nil
     for i,c in ipairs(chapters) do
-        local head=(c.title or ""):lower():match("^%s*([%a]+)") or ""
+        local title=(c.title or ""):lower():gsub("^%s+","")
+        local head=title:match("^([%a]+)") or ""
         local kind=({op="op",opening="op",intro="op",ed="ed",ending="ed",outro="ed",recap="recap"})[head]
         local stop=chapters[i+1] and chapters[i+1].time or mp.get_property_number("duration",0)
+        if kind=="ed" and chapters[i+1] then
+            session.scene_start,session.after_credits=stop,stop
+        elseif title:match("^post[%s_%-]*credit") or title:match("^after[%s_%-]*credit") then
+            session.scene_start=session.scene_start or c.time
+            session.after_credits=stop
+        elseif session.scene_start and head~="preview" and head~="trailer" and head~="endcard"
+            and not title:match("^next%s+episode%s+preview") then
+            -- Unknown chapters can contain more than one scene.
+            session.after_credits=math.max(session.after_credits,stop)
+        end
         if kind and stop>c.time and not (markers[kind] and markers[kind].manual) then markers[kind]={kind=kind,start=c.time,stop=stop} end
     end
+    update_markers()
 end
 mp.observe_property("chapter-list","native",chapter_markers)
 mp.observe_property("duration","number",chapter_markers)
@@ -380,6 +447,7 @@ mp.register_script_message("nen-markers",function(value)
     for _,m in ipairs(require("mp.utils").parse_json(value) or {}) do
         if m.manual or not markers[m.kind] then markers[m.kind]=m end
     end
+    update_markers()
 end)
 local function skip(m)
     skipped[m.kind]=true
@@ -388,10 +456,14 @@ local function skip(m)
 end
 local function active_marker(time)
     if not can_control then return end
-    for kind,m in pairs(markers) do
-        if m.start and m.stop and time>=m.start and time<m.stop and not ignored[kind] then
+    for _,kind in ipairs(kinds) do
+        local m=segments_for_playback[kind]
+        if m and m.start and m.stop and time>=m.start and time<m.stop and not ignored[kind] then
             local enabled=(kind=="recap" and options.skip_recaps=="true") or
                 (kind~="recap" and options.skip_themes=="true")
+            if kind=="mixed-ed" or kind=="ed" and not m.manual and m.stop>=mp.get_property_number("duration",0)-.25 then
+                enabled=false
+            end
             if options.together~="true" and not skipped[kind] and enabled and not mp.get_property_native("pause") then
                 skip(m)
                 return
@@ -400,6 +472,33 @@ local function active_marker(time)
         end
     end
 end
+-- Only announce the same, currently actionable segment used by the overlay.
+-- In particular, never accept a target time from a paired device.
+local function skip_name(m)
+    if not m then return nil end
+    if m.kind=="recap" then return "recap" end
+    if m.kind=="op" or m.kind=="mixed-op" then return "intro" end
+    if m.kind=="ed" or m.kind=="mixed-ed" then return "outro" end
+end
+local function phone_marker(m)
+    if not tools.phone then m=nil end
+    if session.phone_marker~=m then
+        session.phone_marker=m
+        action("phone-skip:"..(skip_name(m) or ""))
+    end
+end
+mp.register_script_message("nen-phone-skip",function(name)
+    local m=session.phone_marker
+    if not m or not tools.phone or not can_control or skip_name(m)~=name
+        or menu or drag or tools.loop or tools.catch_up or segments_for_playback[m.kind]~=m or ignored[m.kind]
+        or not mp.get_property_native("video-params") or mp.get_property_native("seeking")
+        or mp.get_property_native("paused-for-cache") then return end
+    local pos=mp.get_property_number("time-pos",-1)
+    if pos>=m.start and pos<m.stop then
+        phone_marker(nil)
+        skip(m)
+    end
+end)
 local opacity,last=1,activity
 local toast,slider={until_time=0},{until_time=0}
 local previous_volume=100
@@ -534,6 +633,7 @@ local function track_name(track,subtitles)
     local language=languages[code] or languages[title:lower()]
     if not subtitles then
         language=language or language_from_title(title:lower())
+        if track["visual-impaired"] or title:lower():find("audio description") then return (language or "Audio").." · Description" end
         if language=="Japanese" then return "Japanese/Native" end
         return language or "Track "..track.id
     end
@@ -553,18 +653,32 @@ local function subtitle_info(t)
     if code=="und" then code=nil end
     local lang=languages[code] or code or languages[title] or language_from_title(title) or ""
     local kind=t.forced or title:find("signs") or title:find("forced")
+    if t.type=="audio" then
+        local ad=t["visual-impaired"] or title:find("audio description",1,true) or title:find("descriptive audio",1,true)
+        return {lang=lang,title=title,kind=title:find("commentary",1,true) and "commentary" or ad and "description" or "full"}
+    end
     local access=t["hearing-impaired"] or title:find("sdh") or title:find("closed captions") or title=="cc"
     return {lang=lang,title=title,kind=kind and "forced" or access and "sdh" or "full"}
 end
 
+local function set_primary(id)
+    if mp.get_property_number("secondary-sid")==id then
+        mp.set_property("secondary-sid","no")
+        mp.set_property_native("sub-visibility",true)
+    end
+    return mp.set_property("sid",tostring(id))
+end
+
 local function select_track(track,index,subtitles)
-    if not mp.set_property(subtitles and "sid" or "aid",tostring(track.id)) then return end
-    if track.id=="no" then action("sub-choice:off");return end
+    if subtitles then
+        if not set_primary(track.id) then return end
+    elseif not mp.set_property("aid",tostring(track.id)) then return end
+    if track.id=="no" then tools.manual(true,"off");action("sub-choice:off");return end
     local info=subtitle_info(track)
     -- The position only breaks ties, including tracks without any labels.
     info.index=index
     local choice=require("mp.utils").format_json(info)
-    if choice then action((subtitles and "sub-choice:" or "audio-choice:")..choice) end
+    if choice then tools.manual(subtitles,choice);action((subtitles and "sub-choice:" or "audio-choice:")..choice) end
 end
 
 local function restore_track(kind,property,preference)
@@ -586,24 +700,38 @@ local function restore_track(kind,property,preference)
                 elseif same_lang and info.title=="" and wanted.title=="" and info.kind==wanted.kind and index==wanted.index then
                     rank=1
                 end
+                if wanted.kind and info.kind~=wanted.kind then rank=0 end
                 if rank>score or (rank>0 and rank==score and index==wanted.index) then
                     best,score=track.id,rank
                 end
             end
         end
-        if best then mp.set_property_number(property,best) end
+        if best and kind=="sub" then return set_primary(best) end
+        if best then return mp.set_property_number(property,best) end
+        if kind=="audio" and wanted.kind=="description" then
+            message,until_time="Saved audio description unavailable for this language",mp.get_time()+3
+        end
     end
     if kind=="audio" then mp.register_script_message("nen-source-audio",apply) end
     if preference and preference~="" and preference~="off" then
         mp.register_event("file-loaded",function() apply(preference) end)
     end
+    return apply
 end
-restore_track("sub","sid",os.getenv("NEN_SUBTITLE_CHOICE"))
+local restore_sub=restore_track("sub","sid",os.getenv("NEN_SUBTITLE_CHOICE"))
 restore_track("audio","aid",os.getenv("NEN_AUDIO_CHOICE"))
+tools.install({solo=solo,private=options.private=="true",series=options.series=="true",
+    language=function(lang) return languages[(lang or ""):lower()] end,info=subtitle_info,
+    name=track_name,action=action,time=time_text,menu=change_menu,jump=jump,replay=session.replay,
+    announce=function(label) session.announce(label) end,
+    focus=function() return session.focus end,
+    mini=function() return mini end,
+    parent=function() return tools.panel=="stop" and "sleep" or session.parent end,
+    fit=fit_row,wrap=episode_title,shorten=shorten,restore=restore_sub,
+    notice=function(s) message=s;until_time=mp.get_time()+2.6 end})
 
 -- The video child covers the main window, so keep the dialog and its input
 -- on the same surface as the transport controls.
-local kinds = {"op","ed","mixed-op","mixed-ed","recap"}
 local segments = {"Opening","Ending","Mixed opening","Mixed ending","Recap"}
 local edit
 local function open_editor(pos,total)
@@ -623,6 +751,7 @@ local function confirm_times()
     end
     local kind=kinds[edit.index]
     markers[kind]={kind=kind,start=first,stop=last,manual=true}
+    update_markers()
     ignored[kind],skipped[kind]=nil,nil
     action("marker:"..kind..":"..first..":"..last)
     change_menu(nil)
@@ -630,8 +759,8 @@ end
 local function edit_key(key)
     if key=="escape" then
         if edit.open then edit.open=false else change_menu(nil) end
-    elseif key=="tab" then
-        edit.open,edit.field,edit.replace=false,edit.field%4+1,true
+    elseif key=="tab" or key=="backtab" then
+        edit.open,edit.field,edit.replace=false,(edit.field+(key=="tab" and 0 or 2))%4+1,true
     elseif edit.field==1 then
         if key=="enter" or key=="pause" then edit.open=not edit.open
         elseif key=="up" or key=="down" then
@@ -655,24 +784,44 @@ local function edit_key(key)
 end
 
 
+function session.announce(label)
+    if label~=session.spoken then
+        session.spoken=label
+        action("focus:"..(label or ""))
+    end
+end
+
 local highlights={}
 render=function()
     local w, h = mp.get_osd_size()
     if not w or w < 2 or h < 2 then return end
-    local mx, my = w*pointer_x, h*pointer_y
+    local mx,my=w*pointer_x,h*pointer_y
+    if session.focus or tools.keyboard or context_focus and menu=="context" then mx,my=-100,-100 end
+    session.nav,session.gather={},false
     buttons = {}
     local now=mp.get_time()
     local loading=not mp.get_property_native("video-params") or mp.get_property_native("paused-for-cache") or mp.get_property_native("seeking")
     local pos=preview_time or mp.get_property_number("time-pos",0)
     local total=mp.get_property_number("duration",0)
-    local current=menu~="markers" and not loading and not drag and active_marker(pos)
+    tools.tick(now,mp.get_property_number("time-pos",0))
+    local current=not menu and not tools.loop and not tools.catch_up and not loading and not drag and active_marker(pos)
+    phone_marker(current or nil)
     -- Dismissing the outro must not offer Next over the same credits.
     -- Without an ending marker, keep the usual last-15-seconds fallback.
-    local near_end=can_control and options.next=="true" and session.sleep~="end" and total>0 and total-pos<=15
+    local near_end=not tools.loop and not tools.catch_up and can_control and options.next=="true" and session.sleep~="end" and total>0 and total-pos<=15
         and not loading and not drag and not current
-        and (not markers.ed or pos>=(markers.ed.stop or 0))
-        and (not markers["mixed-ed"] or pos>=(markers["mixed-ed"].stop or 0))
-    local visible=menu or drag or loading or mp.get_property_native("pause") or now-activity < 3
+        and (not session.after_credits or pos>=session.after_credits)
+        and (not segments_for_playback.ed or pos>=segments_for_playback.ed.stop)
+        and (not segments_for_playback["mixed-ed"] or pos>=segments_for_playback["mixed-ed"].stop)
+    local returning=tools.return_to and now<tools.return_until
+    if returning then
+        -- The opening replay offer belongs to the saved position.
+        tools.prompt=nil
+    elseif tools.prompt and not loading and pos>0 then
+        if tools.prompt==true then tools.prompt=now+7
+        elseif tools.prompt<=now then tools.prompt=nil end
+    end
+    local visible=menu or session.focus or tools.prompt or drag or returning or loading or mp.get_property_native("pause") or now-activity < 3
     last=now
     local prior=opacity
     local target=visible and 1 or 0
@@ -684,6 +833,7 @@ render=function()
     if reduced_motion or elapsed>=1 then opacity=target
     else opacity=fade_start+(target-fade_start)*ease(elapsed) end
     if timer then timer.timeout = opacity~=target and 1/60 or (opacity==0 and .25 or .1) end
+    tools.safe_margin(h,opacity>0)
     if opacity==0 and not current and not near_end then
         if prior>0 or overlay.data~="" then overlay:remove();overlay.data="";show_preview(nil) end
         return
@@ -709,7 +859,11 @@ render=function()
     end
     local function text(x,y,value,size,align,font,colour,clip)
         a:new_event()
-        a:append(string.format("{\\an%d\\pos(%.1f,%.1f)\\fn%s\\fs%d\\bord0\\shad0\\1c&H%s&\\alpha&H%02X&}",align or 4,x,y,font or "Segoe UI",(font=="Segoe MDL2 Assets" and size or math.floor(size*1.24)),colour or "F4F8F7",fade()))
+        -- Request the weight on the family. Registering a bold face as
+        -- regular first can make libass reuse it for all other labels.
+        local weight=font=="Segoe UI Bold" and 700 or font=="Segoe UI Semibold" and 600 or 400
+        if weight==700 then font="Segoe UI" end
+        a:append(string.format("{\\an%d\\pos(%.1f,%.1f)\\fn%s\\b%d\\fs%d\\bord0\\shad0\\1c&H%s&\\alpha&H%02X&}",align or 4,x,y,font or "Segoe UI",weight,(font=="Segoe MDL2 Assets" and size or math.floor(size*1.24)),colour or "F4F8F7",fade()))
         if clip then a:append(string.format("{\\clip(0,0,%d,%d)}",clip,h)) end
         a:append(safe_text(value))
     end
@@ -719,8 +873,10 @@ render=function()
         round(cx-half,y-16,cx+half,y+16,5,"2B1F21")
         text(cx,y,label,13,5,"Segoe UI Semibold","F2EBEE")
     end
-    local function hit(x,y,x2,y2,callback,dragging)
-        table.insert(buttons,{x=x,y=y,x2=x2,y2=y2,run=callback,drag=dragging})
+    local function hit(x,y,x2,y2,callback,dragging,label)
+        local b={x=x,y=y,x2=x2,y2=y2,run=callback,drag=dragging,label=label}
+        buttons[#buttons+1]=b
+        if not dragging and (not menu or session.gather) then session.nav[#session.nav+1]=b end
     end
     -- Same 24-pixel paths as the desktop player. Do not rely on an icon font.
     local timeline_y=h-((mini or w<640) and 71 or (w<950 and 77 or 81))
@@ -793,7 +949,7 @@ render=function()
             else path("m 15 9 l 16 8 19 11 22 8 23 9 20 12 23 15 22 16 19 13 16 16 15 15 18 12",true) end
         end
         opacity=normal_opacity
-        if not disabled then hit(x-20,y-20,x+20,y+20,callback) end
+        if not disabled then hit(x-20,y-20,x+20,y+20,callback,false,label) end
         if hover and not menu and now-hl.start>=.28 then
             local tip=label
             if label=="Play / Pause" then tip=mp.get_property_native("pause") and "Play" or "Pause"
@@ -801,25 +957,26 @@ render=function()
             tooltip(x,y>h/2 and timeline_y-35 or y+44,math.max(32.5,#tip*3.25+12),tip)
         end
     end
-    local preview_x
+    local preview_x,preview_covers_center
     local function prompts()
         if menu or (not current and not near_end) then return end
         local inset=w<420 and 12 or 34
-        local py=math.max(26,h-184)
+        local py=math.max(78,h-184)
+        if returning and py+24>=timeline_y-58 then return end
         local function clear_of_preview(left,right)
             return not preview_x or preview_x+100<=left or preview_x-100>=right
         end
         if current then
             local kind=current.kind
             local ending=kind:match("ed$")
-            local label=kind=="recap" and "Skip recap" or ending and "Skip outro" or "Skip intro"
+            local label="Skip "..(skip_name(current) or "intro")
             local left=ending and w-inset-popup_width[label] or inset
             local right=left+popup_width[label]
             if clear_of_preview(left,right) then
                 a:new_event()
                 a:append(popup(label,left,py,true))
-                hit(left,py-24,right-42,py+24,function() skip(current) end)
-                hit(right-42,py-24,right,py+24,function() ignored[kind]=true end)
+                hit(left,py-24,right-42,py+24,function() skip(current) end,false,label)
+                hit(right-42,py-24,right,py+24,function() ignored[kind]=true end,false,"Dismiss")
             end
         elseif near_end then
             local label="Play next episode"
@@ -828,15 +985,33 @@ render=function()
             a:new_event()
             a:append(popup(label,left,py,solo))
             local stop=w-inset-(solo and 42 or 0)
-            hit(left,py-24,stop,py+24,function() action("next") end)
+            hit(left,py-24,stop,py+24,function() action(solo and "story-next" or "next") end,false,label)
             if solo then
                 hit(stop,py-24,w-inset,py+24,function()
                     session.sleep="end";action("sleep:end")
-                end)
+                end,false,"Stop after this episode")
             end
         end
     end
     local function publish()
+        if session.focus and #session.nav>0 then
+            -- Reading order also keeps the duplicated fullscreen button at the far right.
+            table.sort(session.nav,function(a,b)
+                local ya,yb=math.floor((a.y+a.y2)/8),math.floor((b.y+b.y2)/8)
+                if ya~=yb then return ya<yb end
+                return a.x<b.x
+            end)
+            session.index=math.min(session.index,#session.nav)
+            local focus=session.nav[session.index]
+            if not numeric then
+                round(focus.x,focus.y,focus.x2,focus.y2,5,"E4C9CC",204)
+                if not menu and focus.label then
+                    local mid=(focus.x+focus.x2)/2
+                    tooltip(mid,focus.y>h/2 and focus.y-21 or focus.y2+21,math.max(38,#focus.label*4+10),focus.label)
+                end
+            end
+            session.announce(focus.label)
+        end
         if overlay.res_x~=w or overlay.res_y~=h or overlay.data~=a.text then
             overlay.res_x=w;overlay.res_y=h;overlay.data=a.text;overlay:update()
         end
@@ -933,7 +1108,7 @@ render=function()
     local gap=small and math.min(44,math.max(40,(w-140)/8)) or (w<950 and 43 or 50)
     local edge=small and w-31 or (w<950 and w-39 or w-59)
     -- A panel can cover part of the title and window controls in the mini player.
-    if not (small and menu) then
+    if not (menu and (small or h<490)) then
         local title = mp.get_property("options/title","")
         local name, episode = title:match("^(.*) · (Episode %d+)$")
         local tx=small and 59 or (w<950 and 72 or 84)
@@ -969,7 +1144,13 @@ render=function()
         round(x,y-6,x+12,y+6,6,colour)
     end
     local fraction = math.max(0,math.min(1,pos/math.max(total,1)))
-    text(pad,y,time_text(pos),13,4,"Segoe UI Semibold")
+    local has_chapters=mp.get_property_number("chapters",0)>0
+    local over_time=has_chapters and not menu and mx>=pad-6 and mx<x1-4 and math.abs(my-y)<14
+    text(pad,y,time_text(pos),13,4,"Segoe UI Semibold",over_time and "E1C0D8" or "F2EBEE")
+    if has_chapters then
+        if over_time then tooltip(pad+36,y-35,47,"Chapters") end
+        hit(pad-6,y-14,x1-4,y+14,function() tools.open("chapters") end,false,"Chapters")
+    end
     if total>0 then
         local label,tip=time_text(total),"Duration"
         if session.clock~=0 then
@@ -993,7 +1174,7 @@ render=function()
         if over then tooltip(w-pad-23,y-35,52,tip) end
         hit(x2+9,y-15,w-pad+5,y+15,function()
             session.clock=(session.clock+1)%3;action("clock:"..session.clock)
-        end)
+        end,false,tip)
     end
     rect(x1,y-2,x2,y+2,"FFFFFF",175)
     if total>0 then
@@ -1003,23 +1184,28 @@ render=function()
             local finish=math.min(1,range["end"]/total)
             if finish>start then rect(x1+(x2-x1)*start,y-2,x1+(x2-x1)*finish,y+2,"FFFFFF",133) end
         end
-        for kind,m in pairs(markers) do
+        for kind,m in pairs(segments_for_playback) do
             local colour=kind=="recap" and "5EB6E8" or kind:match("ed$") and "E89AC6" or "EFB870"
             if m.start and m.stop and m.stop>m.start then rect(x1+(x2-x1)*m.start/total,y-2,x1+(x2-x1)*m.stop/total,y+2,colour) end
         end
-        if can_control and opacity>0 and mx>=x1 and mx<=x2 and math.abs(my-y)<11 and not menu then
+        -- A stationary pointer after a seek must not cover Undo with a preview.
+        if session.release_x and (not returning or drag or math.abs(mx-session.release_x)>4 or math.abs(my-y)>=11) then
+            session.release_x=nil
+        end
+        if can_control and opacity>0 and mx>=x1 and mx<=x2 and math.abs(my-y)<11 and not menu and not session.release_x then
             local sec=math.min(math.max(0,total-.1),slider_fraction(mx,x1,x2-x1)*total)
             local px=math.floor(math.max(106,math.min(w-106,mx)))
             local bucket=math.floor(sec/5)
             local ready=cache[bucket]
             if ready then preview_x=px end
             local half=ready and 100 or 32.5
+            preview_covers_center=math.abs(px-w/2)<half+84
             local top=y-(ready and 160 or 52)
             shadow(px-half,top,px+half,y-19,5,2,6)
             round(px-half,top,px+half,y-19,5,"2B1F21")
             show_preview(bucket,px-96,math.floor(y-156))
             text(px,y-35,time_text(sec),13,5,"Segoe UI Semibold")
-        else show_preview(nil) end
+        elseif tools.panel~="chapters" then show_preview(nil) end
     else show_preview(nil) end
     rect(x1,y-2,x1+(x2-x1)*fraction,y+2,"B0D0C1")
     local function seek(x,phase)
@@ -1027,7 +1213,8 @@ render=function()
         local target=slider_fraction(x,x1,x2-x1)*total
         if phase=="up" then
             preview_time=nil
-            jump(target)
+            tools.seek(target)
+            if solo and tools.return_to then session.release_x=x end
         else
             preview_time=target
         end
@@ -1086,13 +1273,26 @@ render=function()
     icon(edge-3*gap,row,"Audio tracks",function() toggle("audio") end)
     icon(edge-2*gap,row,"Subtitles",function() toggle("sub") end)
     icon(edge-1*gap,row,"More",function() toggle("more") end)
+    if tools.prompt and tools.prompt~=true and not menu and not current and not near_end and not drag and not preview_covers_center and not loading then
+        local x,y=math.floor(w/2),timeline_y-40
+        local over=math.abs(mx-x)<66 and math.abs(my-y)<17
+        round(x-66,y-17,x+66,y+17,6,over and "594553" or "3F2D30")
+        text(x,y,"Catch me up",13,5,"Segoe UI Semibold")
+        hit(x-66,y-17,x+66,y+17,tools.catchup,false,"Catch me up")
+    elseif returning and not menu and not drag and not preview_covers_center then
+        local x,y=math.floor(w/2),timeline_y-40
+        local over=math.abs(mx-x)<79 and math.abs(my-y)<17
+        round(x-79,y-17,x+79,y+17,6,over and "594553" or "3F2D30")
+        text(x,y,"Undo seek  ·  "..time_text(tools.return_to),13,5,"Segoe UI Semibold")
+        hit(x-79,y-17,x+79,y+17,tools.back,false,"Undo seek")
+    end
     if session.normal and not menu then
         tooltip(w/2,60,41,"2× speed")
     end
     if now<until_time then
         local label=shorten(message,math.max(8,math.floor((w-100)/8)))
         local half=math.min(w/2-10,20+#label*4)
-        tooltip(w/2,103,half,label)
+        tooltip(w/2,mp.get_property_number("secondary-sid") and h*.46 or 103,half,label)
     end
     local function glyph(x,y,path)
         a:new_event()
@@ -1100,34 +1300,44 @@ render=function()
         a:append(path.."{\\p0}")
     end
     if menu=="context" then
-        local height=11+#context_actions*34
-        local l=math.max(4,math.min(w-175,context_x))
+        local width,step=162,31
+        local height=10+#context_actions*step+(can_download and 6 or 0)
+        local l=math.max(4,math.min(w-width-4,context_x))
         local t=math.max(4,math.min(h-height-4,context_y))
-        shadow(l,t,l+171,t+height,6,20,45)
-        round(l,t,l+171,t+height,6,"524045")
-        round(l+1,t+1,l+170,t+height-1,5,"3F2D30")
+        local edge=l+width
+        shadow(l,t,edge,t+height,6,6,16)
+        round(l,t,edge,t+height,6,"524045")
+        round(l+1,t+1,edge-1,t+height-1,5,"3F2D30")
         -- Outside clicks dismiss the menu without activating controls below it.
         hit(0,0,w,h,function() change_menu(nil) end)
+        hit(l,t,edge,t+height,function() end)
+        local top=t+5
         for i,item in ipairs(context_actions) do
-            local top=t+5.5+(i-1)*34
-            local hovered=mx>=l+5 and mx<=l+166 and my>=top and my<top+34
+            if item[2]=="download" then
+                rect(l+11,top+2,edge-11,top+3,"524045")
+                top=top+6
+            end
+            local hovered=mx>=l+5 and mx<=edge-5 and my>=top and my<top+step
             if (context_focus and i==context_index) or (not context_focus and hovered) then
-                round(l+5.5,top,l+165.5,top+34,5,"4C353B")
+                round(l+5,top,edge-5,top+step,5,"4C353B")
             end
             for _,path in ipairs(action_icons[item[2]]) do
-                glyph(l+23,top+17,path)
+                glyph(l+21,top+16,path)
             end
-            text(l+42,top+17,item[1],13,4,"Segoe UI","F2EBEE",l+164)
-            hit(l+5,top,l+166,top+34,function() choose_action(i) end)
+            text(l+39,top+16,item[1],13,4,nil,"F2EBEE",edge-8)
+            hit(l+5,top,edge-5,top+step,function() choose_action(i) end,false,item[1])
+            top=top+step
         end
     elseif menu then
         local right=w-(small and 12 or 38)
-        local bottom=h-(small and 91 or 120)
-        local function panel(l,t)
-            shadow(l,t,right,bottom,7,6,16)
-            round(l,t,right,bottom,7,"524045")
-            round(l+1,t+1,right-1,bottom-1,6,"3F2D30")
-            hit(l,t,right,bottom,function() end)
+        local bottom=h-((small or h<450) and 91 or 120)
+        local function panel(l,t,edge)
+            local b=edge or bottom
+            shadow(l,t,right,b,7,6,16)
+            round(l,t,right,b,7,"524045")
+            round(l+1,t+1,right-1,b-1,6,"3F2D30")
+            hit(l,t,right,b,function() end)
+            session.gather=menu~="episodes" and menu~="tools"
         end
         local function heading(x,y,label,align)
             text(x,y,label,15,align or 4,"Segoe UI Semibold","F2EBEE")
@@ -1138,7 +1348,28 @@ render=function()
                 round(l,t,r,b,5,active and "594553" or "4C353B")
             end
             text(center and (l+r)/2 or l+11,(t+b)/2,label,13,center and 5 or 4,"Segoe UI Semibold","F2EBEE",r-4)
-            hit(l,t,r,b,run)
+            hit(l,t,r,b,run,false,label)
+        end
+        -- Match the 31 × 18 switches in Settings, including reduced motion.
+        local function switch(label,x,y,on)
+            session.switches=session.switches or {}
+            local target=on and 1 or 0
+            local s=session.switches[label]
+            if not s or reduced_motion or now-s.last>.24 then
+                s={start=now-.16,target=target,from=target,value=target}
+                session.switches[label]=s
+            elseif target~=s.target then
+                s.start,s.target,s.from=now,target,s.value
+            end
+            s.last=now
+            local t=math.min(1,(now-s.start)/.16)
+            s.value=s.from+(s.target-s.from)*ease(t)
+            if t<1 and timer then timer.timeout=1/60 end
+            round(x-31,y-9,x,y+9,9,"524045")
+            round(x-30,y-8,x-1,y+8,8,"2A201C")
+            round(x-31,y-9,x,y+9,9,"C8A2B5",255*(1-s.value))
+            local cx=x-22+13*s.value
+            round(cx-6,y-6,cx+6,y+6,6,s.value>.5 and "2E2024" or "D0BDC9")
         end
         local function number_field(key,l,y,r,half,value,label,min,max,decimals,apply)
             local over=mx>=l and mx<r and math.abs(my-y)<half
@@ -1167,9 +1398,12 @@ render=function()
                 local raw=string.format("%g",value)
                 numeric={key=key,original=value,min=min,max=max,decimals=decimals,
                     apply=apply,raw=raw,cursor=#raw,replace=true}
-            end)
+            end,false,key.." "..label)
         end
-        if menu=="episodes" then
+        if menu=="tools" then
+            tools.draw({w=w,h=h,mx=mx,my=my,right=right,bottom=bottom,pos=pos,total=total,switch=switch,
+                rect=rect,round=round,text=text,heading=heading,hit=hit,button=button,panel=panel,preview=show_preview,glyph=glyph})
+        elseif menu=="episodes" then
             local l=math.max(12,right-456)
             local top=small and 8 or 76
             local row_h=session.queue and 51 or 60
@@ -1179,6 +1413,9 @@ render=function()
                 if not session.queue then request_episodes(episodes and episodes.start or 0) end
             end
             local count=episodes and math.min(visible_rows,#episodes.rows) or 1
+            if episodes and session.row and count>0 then
+                session.row=math.min(episodes.start+count-1,math.max(episodes.start,session.row))
+            end
             clear_stills((not session.queue and episodes) and count or 0)
             local compact_queue=session.queue and episodes and episodes.total<=count
             bottom=top+(compact_queue and (count==0 and 126 or 59+count*row_h) or 98+math.max(1,count)*row_h)
@@ -1206,6 +1443,7 @@ render=function()
                 text(l+20,top+66,"Loading",13)
             else
                 if count==0 then
+                    if session.focus then session.announce("Your queue is empty") end
                     text(l+18,top+74,"Your queue is empty.",14,4,"Segoe UI Semibold")
                     local hint=episodes.add and "Use + beside an episode to add it." or "Right-click an episode or film to add it."
                     text(l+18,top+99,hint,13,4,nil,"D0BDC9",right-11)
@@ -1214,11 +1452,15 @@ render=function()
                 local queue_tip
                 for i=1,count do
                     local item=episodes.rows[i]
+                    local focus=session.focus and session.row==episodes.start+i-1
+                    if focus and session.col==0 then
+                        session.announce(session.queue and (item[1].." "..item[2]) or ("Episode "..item[1].." "..(item[2] or "").." "..(item[3] or "")))
+                    end
                     if session.queue then
                         local index=episodes.start+i-2
                         local y=top+49+(i-1)*row_h
                         local over=mx>=l+7 and mx<right-106 and my>=y and my<y+row_h-2
-                        if over then round(l+7,y,right-106,y+row_h-2,4,"4C353B") end
+                        if over or focus and session.col==0 then round(l+7,y,right-106,y+row_h-2,4,"4C353B") end
                         text(l+17,y+24,string.format("%02d",index+1),12,4,"Segoe UI Semibold","D0BDC9")
                         local edge=right-112
                         if item.width~=edge-l-51 then
@@ -1232,7 +1474,9 @@ render=function()
                         local function edit(offset,name,label,shape,enabled)
                             local x=right-offset
                             if enabled then
-                                if mx>=x-14 and mx<x+14 and my>=y+9 and my<y+39 then
+                                local focused=focus and session.col==name
+                                if focused then session.announce(label) end
+                                if focused or mx>=x-14 and mx<x+14 and my>=y+9 and my<y+39 then
                                     round(x-14,y+9,x+14,y+39,5,"4C353B")
                                     queue_tip={x,y-13,label}
                                 end
@@ -1254,8 +1498,8 @@ render=function()
                         local r=right-(add and 36 or 0)
                         local over=mx>=l+7 and mx<r-7 and my>=y and my<y+row_h-2
                         local ink=status=="Upcoming" and "998892" or "F2EBEE"
-                        if status=="Playing" or over then
-                            round(l+7,y,r-7,y+row_h-2,4,status=="Playing" and "594553" or "4C353B")
+                        if status=="Playing" or over or focus and session.col==0 then
+                            round(l+7,y,r-7,y+row_h-2,4,focus and session.col==0 and "684F5B" or status=="Playing" and "594553" or "4C353B")
                         end
                         local x=l+17
                         local image=not episodes["local"] and r-l>=254
@@ -1287,7 +1531,9 @@ render=function()
                             if item[4] then
                                 text(right-22,cy,"✓",15,5,"Segoe UI Symbol","B0D0C1")
                             else
-                                button(right-38,cy-15,right-7,cy+15,"+",function() action("queue:add:"..n) end,false,true)
+                                local active=focus and session.col=="add"
+                                if active then session.announce("Add to queue") end
+                                button(right-38,cy-15,right-7,cy+15,"+",function() action("queue:add:"..n) end,active,true)
                             end
                         end
                     end
@@ -1305,7 +1551,7 @@ render=function()
             heading(l+18,top+25,"Wrong episode?")
             text(l+18,top+54,"Exclude this source for this episode and look",13,4,nil,"D0BDC9")
             text(l+18,top+73,"for another. This stays in your profile.",13,4,nil,"D0BDC9")
-            button(l+8,bottom-49,l+98,bottom-9,"Cancel",function() change_menu(nil) end,false,true)
+            button(l+8,bottom-49,l+98,bottom-9,"Cancel",function() change_menu("source-options") end,false,true)
             button(right-198,bottom-49,right-9,bottom-9,"Exclude and change",function() change_menu(nil); action("wrong") end,true,true)
         elseif menu=="speed" then
             local slider=options.speed_slider=="true"
@@ -1342,11 +1588,20 @@ render=function()
             end
         elseif menu=="sleep" then
             local l=math.max(12,right-284)
-            local top=math.max(8,bottom-225)
-            local scale=math.min(1,(bottom-top)/225)
+            local breaks=solo and options.series=="true"
+            local height=breaks and 262 or 225
+            local top=math.max(8,bottom-height)
+            local scale=(bottom-top)/height
             local function y(v) return top+v*scale end
             panel(l,top)
-            heading(l+18,y(27),"Sleep timer")
+            if session.parent=="more" then
+                if mx>=l+6 and mx<l+42 and my>=y(5) and my<y(45) then
+                    round(l+6,y(5),l+42,y(45),5,"4C353B")
+                end
+                tools.draw_icon({glyph=glyph},"previous",l+23,y(26))
+                hit(l+5,y(4),right-5,y(46),function() change_menu("more") end,false,"Back")
+            end
+            heading(l+(session.parent=="more" and 44 or 18),y(27),"Sleep timer")
             if session.sleep=="minutes" then
                 text(right-18,y(27),time_text(math.ceil(session.deadline-now)),13,6,"Segoe UI Semibold","DACFD4")
             end
@@ -1365,133 +1620,122 @@ render=function()
             else
                 text(l+18,y(148),"After the next episode",13,4,nil,"A5989F")
             end
-            rect(l+17,y(174),right-17,y(174)+1,"524045")
-            button(l+7,y(182),right-7,y(217),"Off",choose("off"),session.sleep=="off")
-        elseif menu=="lines" then
-            local l=math.max(12,right-440)
-            local top=math.max(8,bottom-224)
-            panel(l,top)
-            heading(l+18,top+26,"Recent lines")
-            local y=bottom-29
-            for _,line in ipairs(session.lines) do
-                if line.pos<=pos+.1 and y>top+49 then
-                    local width=math.max(24,right-l-38)
-                    local part=fit_row(line.text,width,13)
-                    local rest=part~=line.text and fit_row(line.text:sub(#part+1-#"…"),width,13) or ""
-                    if rest~="" and y>top+76 then
-                        text(l+18,y,rest,13,4,nil,"F2EBEE",right-12)
-                        y=y-20
-                        part=part:sub(1,-1-#"…")
-                    end
-                    text(l+18,y,part,13,4,nil,"F2EBEE",right-12)
-                    y=y-37
-                end
+            if breaks then
+                button(l+7,y(168),right-7,y(203),"Stop at a break",function() tools.open("stop") end,session.sleep=="break")
+                tools.draw_icon({glyph=glyph},"next",right-21,y(185))
             end
-            if y==bottom-29 then text(l+18,top+62,"No recent lines.",13,4,nil,"C8B1BB") end
-        elseif menu=="more" or menu=="details" then
-            local streaming=torrent
-            local details=menu=="details"
-            local can_undo=undo~=nil and can_control
-            local can_save=options.private~="true"
-            local extra=(solo and 38 or 0)+(can_save and 38 or 0)
-            local l=math.max(12,right-(details and 356 or 236))
-            local height=details and 216 or (extra+(streaming and 216 or can_download and 130 or 92)+(can_undo and 38 or 0)+(can_report and 38 or 0))
-            local top=math.max(8,bottom-height)
-            local scale=(bottom-top)/height
-            panel(l,top)
-            local function item(offset,label,path,run,inner)
-                local c=top+offset*scale
-                local t,b=c-18*scale,c+18*scale
-                if mx>=l+6 and mx<right-6 and my>=t and my<b then
-                    round(l+6,t,right-6,b,4,"4C353B")
-                end
-                glyph(l+25,c,path)
-                -- Draw inner strokes separately so libass preserves them.
-                if inner then glyph(l+25,c,inner) end
-                text(l+48,c,label,14,4,details and "Segoe UI Semibold" or "Segoe UI","F2EBEE",right-10)
-                hit(l+6,t,right-6,b,run)
+            rect(l+17,y(height-51),right-17,y(height-51)+1,"524045")
+            button(l+7,y(height-43),right-7,y(height-8),"Off",choose("off"),session.sleep=="off")
+        elseif menu=="more" or menu=="source-options" then
+            local sources=menu=="source-options"
+            local choices={}
+            local function item(label,icon,run,group,arrow,value)
+                local fn=run
+                if type(run)=="string" then fn=function() change_menu(nil);action(run) end end
+                choices[#choices+1]={label=label,icon=icon,run=fn,group=group,arrow=arrow,value=value}
             end
-            local function command(name)
-                return function() change_menu(nil);action(name) end
-            end
-            local function divider(offset)
-                local y=top+offset*scale
-                rect(l+15,y,right-15,y+1,"524045")
-            end
-            if details then
-                item(27,"Stream details","m 11 4 l 6 9 11 14 6 9 11 4",function() change_menu("more") end)
-                divider(51)
-                if not stats or not next(stats) then
-                    text((l+right)/2,top+131*scale,"Waiting for stream data",13,5,nil,"C8B1BB")
-                else
-                    local offset=74
-                    local function stat(label,value)
-                        if value==nil or value=="" then return end
-                        local y=top+offset*scale
-                        text(l+18,y,label,13,4,nil,"C8B1BB")
-                        text(right-18,y,tostring(value),13,6,nil,"F2EBEE")
-                        offset=offset+30
-                    end
-                    stat("Peers",stats.peers)
-                    stat("Download speed",stats.speed)
-                    if stats.bytes and stats.total and stats.total>0 then
-                        stat("Downloaded",string.format("%.2f%%",math.min(1,stats.bytes/stats.total)*100))
-                    end
-                    if stats.name and stats.name~="" then
-                        text(l+18,top+offset*scale,"Source",13,4,nil,"C8B1BB")
-                        local limit=math.max(8,math.floor((right-l-36)/7))
-                        local name=stats.name
-                        for i=1,2 do
-                            local line=shorten(name,limit)
-                            local more=line~=name and i==1
-                            if more then
-                                line=line:sub(1,-1-#"…")
-                                local words=line:match("^(.*)%s")
-                                if words and #words>#line/2 then line=words end
-                            end
-                            text(l+18,top+(offset+i*19)*scale,line,13,4,nil,"F2EBEE",right-15)
-                            if not more then break end
-                            name=name:sub(#line+1):gsub("^%s+","")
-                        end
-                    end
-                end
+            if sources then
+                item("Edit skip times","timing",function() open_editor(pos,total) end,1,true)
+                if can_report then item("Report wrong episode","flag",function() change_menu("wrong") end,1,true) end
+                item("Copy magnet link","link","magnet",2)
+                item("Stream details","stats",function() change_menu("details") end,2,true)
             else
-                local first=extra+(can_undo and 65 or 27)
+                item("Playback tools","controls",function() tools.open("tools") end,1,true)
+                if can_download then item("Cast and themes","cast",function() tools.open("cast") end,1,true) end
                 if solo then
-                    item(27,"Sleep timer","m 9 2 b 19 2 19 16 9 16 0 16 0 2 9 2",function() change_menu("sleep") end,
-                        "m 9 5 l 9 9 12 11 9 9 9 5")
                     local status=session.sleep=="minutes" and time_text(math.ceil(session.deadline-now))
-                        or session.sleep=="end" and "This episode" or session.sleep=="next" and "Next episode" or "Off"
-                    text(right-18,top+27*scale,status,12,6,nil,"DACFD4")
+                        or session.sleep=="end" and "This episode" or session.sleep=="next" and "Next episode" or session.sleep=="break" and "At a break" or nil
+                    item("Sleep timer","stop",function() change_menu("sleep") end,1,true,status)
                 end
-                if can_save then
-                    item(extra-11,"Save this moment","m 4 2 l 14 2 14 16 9 12 4 16 4 2",command("bookmark"))
-                end
-                if can_report then
-                    item(extra+27,"Report wrong episode","m 3 16 l 3 2 14 2 11 6 14 10 3 10 3 16",function() change_menu("wrong") end)
-                    first=first+38
-                end
-                if can_undo then
-                    item(first-38,"Undo skip","m 7 2 l 2 7 7 12 2 7 11 7 b 18 7 18 16 11 16 l 8 16 11 16 b 18 16 18 7 11 7 l 2 7 7 2",
-                        function() change_menu(nil);jump(undo);undo=nil end)
-                end
-                if streaming then
-                    item(first,"Edit skip times","m 9 2 b 18 2 18 16 9 16 0 16 0 2 9 2",
-                        function() open_editor(pos,total) end,"m 9 5 l 9 9 12 11 9 9 9 5")
+                if options.private~="true" then item("Save this moment","save","bookmark",2) end
+                item("Copy screenshot","screenshot","copy-screenshot",2)
+                if can_download then item("Download video","download","download",2) end
+                if undo and can_control then item("Undo skip","back",function() change_menu(nil);jump(undo);undo=nil end,3) end
+                if torrent then
+                    item("Source options","stats",function() change_menu("source-options") end,3,true)
                 else
-                    item(first,"Load subtitle file","m 1 3 l 17 3 17 15 1 15 1 3",
-                        command("subtitle"),"m 4 8 l 7 8 4 8 m 10 8 l 14 8 10 8 m 4 11 l 14 11 4 11")
+                    item("Load subtitle file","file","subtitle",3)
                 end
-                item(first+38,"Copy screenshot",action_icons.screenshot[1],
-                    command("copy-screenshot"),action_icons.screenshot[2])
-                if can_download then
-                    item(first+76,"Download video",action_icons.download[1],command("download"))
+            end
+            -- Keep every command accessible in the mini player without
+            -- shrinking the hit targets to the height of the text.
+            local header=sources and 40 or 0
+            local available=bottom-header-((not small and h>=490) and 90 or 22)
+            local columns=not sources and available<#choices*30 and 2 or 1
+            session.more_columns=columns
+            local rows=math.ceil(#choices/columns)
+            local step=math.min(37,math.floor(available/rows))
+            local l=math.max(10,right-246*columns)
+            local top=bottom-14-rows*step-header
+            local width=(right-l)/columns
+            local v={glyph=glyph}
+            panel(l,top)
+            if sources then
+                if mx>=l+6 and mx<l+42 and my>=top+4 and my<top+40 then
+                    round(l+6,top+4,l+42,top+40,5,"4C353B")
                 end
-                if streaming then
-                    item(first+114,"Copy magnet link","m 10 6 l 12 4 b 16 0 20 6 15 10 l 12 12 15 10 b 20 6 16 0 12 4 l 10 6 m 8 12 l 6 14 b 2 18 -2 12 3 8 l 6 6 3 8 b -2 12 2 18 6 14 l 8 12 m 6 11 l 12 7 6 11",command("magnet"))
-                    divider(first+138)
-                    item(first+162,"Stream details","m 3 10 l 3 15 3 10 m 8 6 l 8 15 8 6 m 13 2 l 13 15 13 2",function() change_menu("details") end)
-                    glyph(right-25,bottom-27*scale,"m 7 4 l 12 9 7 14 12 9 7 4")
+                tools.draw_icon(v,"previous",l+23,top+22)
+                heading(l+44,top+22,"Source options")
+                hit(l+5,top+4,right-5,top+41,function() change_menu("more") end,false,"Back")
+                rect(l+15,top+43,right-15,top+44,"524045")
+            end
+            if columns==2 then rect(l+width,top+11,l+width+1,bottom-11,"524045") end
+            for i,c in ipairs(choices) do
+                local col=math.floor((i-1)/rows)
+                local left=l+col*width
+                local edge=left+width
+                local y=top+header+7+(i-1)%rows*step
+                local cy=y+step/2
+                if columns==1 and i>1 and choices[i-1].group~=c.group then
+                    rect(left+15,y,edge-15,y+1,"524045")
+                end
+                if mx>=left+6 and mx<edge-6 and my>=y and my<y+step then
+                    round(left+6,y+1,edge-6,y+step-1,5,"4C353B")
+                end
+                hit(left+6,y,edge-6,y+step,c.run,false,c.label..(c.value and " "..c.value or ""))
+                if action_icons[c.icon] then
+                    for _,p in ipairs(action_icons[c.icon]) do glyph(left+24,cy,p) end
+                else tools.draw_icon(v,c.icon,left+24,cy) end
+                if c.arrow then
+                    tools.draw_icon(v,"next",edge-20,cy)
+                    edge=edge-20
+                end
+                if c.value then text(edge-17,cy,c.value,13,6,nil,"D0BDC9") end
+                text(left+46,cy,c.label,13,4,nil,"F2EBEE",edge-12)
+            end
+        elseif menu=="details" then
+            local l=math.max(12,right-356)
+            local top=math.max(8,bottom-216)
+            local scale=(bottom-top)/216
+            panel(l,top)
+            if mx>=l+6 and mx<l+42 and my>=top+5 and my<top+41 then
+                round(l+6,top+5,l+42,top+41,5,"4C353B")
+            end
+            tools.draw_icon({glyph=glyph},"previous",l+23,top+23)
+            heading(l+44,top+23,"Stream details")
+            hit(l+5,top+4,right-5,top+42,function() change_menu("source-options") end,false,"Back")
+            rect(l+15,top+45,right-15,top+46,"524045")
+            if not stats or not next(stats) then
+                text((l+right)/2,top+131*scale,"Waiting for stream data",13,5,nil,"C8B1BB")
+            else
+                local offset=74
+                local function stat(label,value)
+                    if value==nil or value=="" then return end
+                    local y=top+offset*scale
+                    text(l+18,y,label,13,4,nil,"C8B1BB")
+                    text(right-18,y,tostring(value),13,6,nil,"F2EBEE")
+                    offset=offset+30
+                end
+                stat("Peers",stats.peers)
+                stat("Download speed",stats.speed)
+                if stats.bytes and stats.total and stats.total>0 then
+                    stat("Downloaded",string.format("%.2f%%",math.min(1,stats.bytes/stats.total)*100))
+                end
+                if stats.name and stats.name~="" then
+                    text(l+18,top+offset*scale,"Source",13,4,nil,"C8B1BB")
+                    local line,rest=episode_title(stats.name,right-l-36)
+                    text(l+18,top+(offset+19)*scale,line,13,4,nil,"F2EBEE",right-15)
+                    if rest then text(l+18,top+(offset+38)*scale,rest,13,4,nil,"F2EBEE",right-15) end
                 end
             end
         elseif menu=="audio" or menu=="sub" then
@@ -1532,7 +1776,7 @@ render=function()
             if subtitles then
                 local mid=l+math.min(187,math.floor((right-l)*.46))
                 rect(mid,top+18,mid+1,bottom-18,"524045")
-                local scale=math.min(1,height/236)
+                local scale=math.min(1,(height-37)/236)
                 local function stepper(i,label,key,property,value,minimum,maximum,increment)
                     local y=top+(27+70*i)*scale
                     local r=mid-16
@@ -1559,13 +1803,14 @@ render=function()
                             hit(x-radius,cy-radius,x+radius,cy+radius,function()
                                 local n=math.max(minimum,math.min(maximum,math.floor((value+dir*increment)*10+.5)/10))
                                 apply(n)
-                            end)
+                            end,false,(dir<0 and "Decrease " or "Increase ")..label)
                         end
                     end
                 end
                 stepper(0,"Delay","delay","sub-delay",mp.get_property_number("sub-delay",0),-3600,3600,.1)
                 stepper(1,"Size","size","sub-scale",mp.get_property_number("sub-scale",1)*100,50,250,5)
                 stepper(2,"Vertical position","position","sub-pos",100-mp.get_property_number("sub-pos",95),0,100,1)
+                button(l+8,bottom-43,mid-8,bottom-8,"Subtitle tools  ›",function() tools.open("subtools") end,false,true)
                 left=mid+17
             end
             if not subtitles or right-left>=198 then
@@ -1573,6 +1818,13 @@ render=function()
             end
             if subtitles then
                 button(math.max(left,right-132),top+12,right-13,top+47,solo and "Replay last line" or "Recent lines",session.replay,false,true)
+            elseif right-left>238 then
+                if mx>=right-141 and mx<right-8 and my>=top+10 and my<top+46 then
+                    round(right-141,top+10,right-8,top+46,5,"4C353B")
+                end
+                text(right-132,top+28,"Night mode",13,4,nil,"F2EBEE")
+                switch("Night mode",right-18,top+28,tools.night)
+                hit(right-141,top+10,right-8,top+46,tools.toggle_night,false,tools.night and "Night mode on" or "Night mode off")
             end
             for i=1,count do
                 local t=items[scroll+i]
@@ -1600,8 +1852,12 @@ mp.register_script_message("nen-pointer",function(phase,nx,ny)
     activity=mp.get_time()
     -- Coalesce high-frequency pointer movement into one draw per frame.
     -- Button transitions and drag endpoints must always run immediately.
+    if phase=="move" or phase=="down" or phase=="context" then
+        session.focus,tools.keyboard,context_focus=false,false,false
+        session.announce(nil)
+    end
     if phase=="move" and not drag and opacity==1 and activity-last<1/60 then return end
-    if phase=="move" then context_focus=false end
+    if phase=="down" or phase=="context" or phase=="double" then action("focus-video") end
     if phase=="double" then
         if not menu and y>80 and y<h-100 then action("fullscreen") end
         return
@@ -1611,7 +1867,6 @@ mp.register_script_message("nen-pointer",function(phase,nx,ny)
         context_index,context_focus=1,false
         change_menu("context")
     elseif phase=="down" then
-        if options.together=="true" then action("focus-video") end
         render()
         if numeric and not numeric.hover then
             finish_number(true)
@@ -1632,29 +1887,133 @@ mp.register_script_message("nen-pointer",function(phase,nx,ny)
     render()
 end)
 local function close_panel()
-    if numeric then numeric=nil
-    elseif menu=="details" then change_menu("more")
+    if menu=="tools" then tools.key("escape")
+    elseif numeric then numeric=nil
+    elseif menu=="details" or menu=="wrong" then change_menu("source-options")
+    elseif menu=="source-options" or menu=="sleep" and session.parent=="more" then change_menu("more")
     else change_menu(nil) end
 end
-mp.add_forced_key_binding("ESC","nen-back",function() if menu then close_panel() else action("back") end end)
+local function cancel_scrub()
+    if not drag or not preview_time then return false end
+    preview_time,drag=nil,nil
+    render()
+    return true
+end
+mp.add_forced_key_binding("ESC","nen-back",function()
+    if cancel_scrub() then return end
+    if menu then close_panel() else action("back") end
+end)
 mp.add_forced_key_binding("f","nen-full",function() action("fullscreen") end)
 mp.add_forced_key_binding("F11","nen-full-alt",function() action("fullscreen") end)
+function session.episode_key(key)
+    activity=mp.get_time()
+    if key=="escape" or key=="episodes" then change_menu(nil);return end
+    if (key=="tab" or key=="backtab") and personal then
+        session.focus=true
+        session.select_tab(not session.queue)
+        return
+    end
+    if key=="wheel-up" or key=="wheel-down" then
+        session.focus=false;page_episodes(key=="wheel-up" and -3 or 3);return
+    end
+    if key=="backspace" then jump_digits=jump_digits:sub(1,-2);return end
+    if not session.queue and key:match("^%d$") and #jump_digits<6 then jump_digits=jump_digits..key;return end
+    if not episodes or episodes.total==0 then return end
+    local pos=session.row or episodes.start
+    local item=episodes.rows[pos-episodes.start+1]
+    local action_key=key=="enter" or key=="pause"
+    if key=="enter" and tonumber(jump_digits) then select_episode(tonumber(jump_digits));return end
+    if not item then return end
+    local column={0}
+    if session.queue then
+        if pos>1 then table.insert(column,"up") end
+        if pos<episodes.total then table.insert(column,"down") end
+        table.insert(column,"remove")
+    elseif episodes.add and not item[4] and item[3]~="Playing" and item[3]~="Upcoming" then
+        table.insert(column,"add")
+    end
+    if key=="left" or key=="right" then
+        for i,v in ipairs(column) do
+            if session.col==v then session.col=column[(i-1+(key=="left" and -1 or 1))%#column+1];break end
+        end
+    elseif action_key then
+        if session.col=="add" then action("queue:add:"..item[1]);session.col=0
+        elseif session.queue and session.col~=0 then
+            action("queue:"..session.col..":"..episodes.revision..":"..(pos-1))
+            session.row=pos+(session.col=="up" and -1 or session.col=="down" and 1 or 0)
+            session.col=0
+        elseif session.queue or item[3]~="Upcoming" then select_episode(pos) end
+        return
+    else
+        session.col=0
+        if key=="up" then pos=pos-1
+        elseif key=="down" then pos=pos+1
+        elseif key=="home" then pos=1
+        elseif key=="end" then pos=episodes.total
+        elseif key=="pageup" then pos=pos-visible_rows
+        elseif key=="pagedown" then pos=pos+visible_rows
+        else return end
+        local desired=math.max(1,math.min(episodes.total,pos))
+        if desired<episodes.start or desired>=episodes.start+visible_rows then
+            session.wanted=desired
+            local start=desired<episodes.start and desired or desired-visible_rows+1
+            page_episodes(start-episodes.start)
+        else session.row=desired end
+    end
+    session.focus,jump_digits=true,""
+end
+
+function session.navigate(key)
+    if not menu and key~="tab" and key~="backtab" and not session.focus then return false end
+    if not menu and key=="escape" then session.focus=false;session.announce(nil);return true end
+    local n=#session.nav
+    if key=="enter" or key=="pause" then
+        if not session.focus and not menu then return false end
+        local b=session.nav[session.focus and session.index or 1]
+        if b then b.run((b.x+b.x2)/2,"down") end
+        return true
+    end
+    local forward=key=="tab" or key=="down" or key=="right"
+    local back=key=="backtab" or key=="up" or key=="left"
+    if not forward and not back and key~="home" and key~="end" and key~="pageup" and key~="pagedown" then return false end
+    if not session.focus or key=="home" or key=="end" then session.index=(back or key=="end") and math.max(1,n) or 1
+    elseif menu=="more" and session.more_columns==2 and n>1 and (key=="down" or key=="up") then
+        local col=(session.index-1)%2
+        local row=math.floor((session.index-1)/2)
+        local count=math.ceil((n-col)/2)
+        session.index=(row+(forward and 1 or -1))%count*2+col+1
+    elseif n>0 then
+        if key=="pageup" or key=="pagedown" then
+            local name=key=="pageup" and "Previous" or "Next"
+            for _,b in ipairs(session.nav) do if b.label==name then b.run();break end end
+        else session.index=(session.index-1+(forward and 1 or -1))%n+1 end
+    end
+    session.focus=true
+    return true
+end
+
 local function player_key(key,raw)
-    if key=="boost-end" then session.boost(false);render();return end
-    if (numeric or menu=="markers" or menu=="context" or menu=="episodes") and raw and raw~="" and key~="episodes" then key=raw end
-    if menu=="episodes" then
-        activity=mp.get_time()
-        if key=="escape" or key=="episodes" then change_menu(nil)
-        elseif key=="tab" and personal then session.select_tab(not session.queue)
-        elseif key=="up" or key=="wheel-up" then page_episodes(-3)
-        elseif key=="down" or key=="wheel-down" then page_episodes(3)
-        elseif key=="left" then page_episodes(-visible_rows)
-        elseif key=="right" then page_episodes(visible_rows)
-        elseif key=="backspace" then jump_digits=jump_digits:sub(1,-2)
-        elseif not session.queue and key:match("^%d$") and #jump_digits<6 then jump_digits=jump_digits..key
-        elseif key=="enter" and tonumber(jump_digits) then select_episode(tonumber(jump_digits)) end
+    if key=="escape" and cancel_scrub() then return end
+    if key=="backspace" and not menu and not drag and tools.return_to and mp.get_time()<tools.return_until then
+        tools.back()
+        render()
+        return
+    end
+    if menu=="tools" and key~="boost-end" then
+        activity=mp.get_time();session.focus=true
+        tools.key(raw and raw~="" and raw or key)
         render();return
     end
+    if key=="boost-end" then session.boost(false);render();return end
+    if key=="context" and not menu then
+        context_x,context_y=32,80
+        context_index,context_focus=1,true
+        change_menu("context")
+        session.announce(context_actions[context_index][1])
+        activity=mp.get_time();render();return
+    end
+    if (numeric or menu=="markers" or menu=="context" or menu=="episodes") and raw and raw~="" and key~="episodes" then key=raw end
+    if menu=="episodes" then session.episode_key(key);render();return end
     if numeric then number_key(key);activity=mp.get_time();render();return end
     if menu=="markers" then edit_key(key);activity=mp.get_time();render();return end
     if menu=="context" then
@@ -1662,12 +2021,14 @@ local function player_key(key,raw)
         context_focus=true
         if key=="home" then context_index=1
         elseif key=="end" then context_index=#context_actions
-        elseif key=="up" or key=="down" or key=="tab" then
-            context_index=(context_index-1+(key=="up" and -1 or 1))%#context_actions+1
+        elseif key=="up" or key=="down" or key=="tab" or key=="backtab" then
+            context_index=(context_index-1+((key=="up" or key=="backtab") and -1 or 1))%#context_actions+1
         elseif key=="enter" or key=="pause" then choose_action(context_index)
         elseif key=="escape" then change_menu(nil) end
+        if menu=="context" then session.announce(context_actions[context_index][1]) end
         render();return
     end
+    if session.navigate(raw and raw~="" and raw or key) then activity=mp.get_time();render();return end
     if #key==1 or key=="backspace" or key=="tab" or key=="enter" then return end
     activity=mp.get_time()
     if key=="escape" then
@@ -1691,6 +2052,13 @@ local function player_key(key,raw)
     render()
 end
 mp.register_script_message("nen-key",player_key)
+mp.register_script_message("nen-type",function(text)
+    if menu=="tools" and tools.type_text(text) then
+        activity=mp.get_time()
+        session.focus,tools.keyboard=true,true
+        render()
+    end
+end)
 -- Use the same interval and room permissions if the video owns focus.
 mp.add_forced_key_binding("LEFT","nen-left",function() player_key("left") end,{repeatable=true})
 mp.add_forced_key_binding("RIGHT","nen-right",function() player_key("right") end,{repeatable=true})

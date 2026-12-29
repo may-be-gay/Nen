@@ -198,8 +198,13 @@ struct Playing {
     window_ready: bool,
     video_ready: bool,
     episode_panel_start: Option<u32>,
+    panel_open: bool,
+    control_label: String,
+    temporary_replay: bool,
+    defer_progress: Option<Instant>,
     shared: bool,
     phone: bool,
+    phone_skip: Option<&'static str>,
     previews: player_tools::Previews,
     started: Instant,
     paused: bool,
@@ -280,7 +285,6 @@ pub struct App {
     loading: bool,
     notice: String,
     dialog: Option<Dialog>,
-    quality_open: bool,
     return_focus: Option<egui::Id>,
     tab: &'static str,
     changes: changelog::History,
@@ -410,7 +414,6 @@ impl App {
             loading: false,
             notice: String::new(),
             dialog: None,
-            quality_open: false,
             return_focus: None,
             tab: "App",
             changes: Default::default(),
@@ -1896,6 +1899,26 @@ impl App {
                 self.lib.local_resume(p, local_stamp),
             ),
         };
+        let offer_catchup = pos >= 30.
+            && !self.lib.private
+            && self.source_switch.is_none()
+            && self.recovery.position.is_none()
+            && self.moment_start(&item, local_stamp).is_none()
+            && !self.together.connected()
+            && match &item {
+                Item::Series(a, n) => self
+                    .lib
+                    .entries
+                    .get(&a.id)
+                    .and_then(|e| e.episode_updated.get(n).copied()),
+                Item::Edit(a, edit, _) => self
+                    .lib
+                    .entries
+                    .get(&a.id)
+                    .and_then(|e| e.edits.records.get(&edit.id).map(|r| r.updated)),
+                Item::Local(_) => None,
+            }
+            .is_some_and(|ms| ms > 0 && now().saturating_sub(ms / 1000) >= 48 * 3600);
         let pos = self.source_switch.as_ref().map_or_else(
             || {
                 self.together
@@ -1926,6 +1949,7 @@ impl App {
             &self.lib,
             PlaybackOptions {
                 start: pos,
+                offer_catchup,
                 speed,
                 subtitle: self.playback.subtitle.as_deref(),
                 audio: source_audio.as_deref().or(self.playback.audio.as_deref()),
@@ -1947,6 +1971,7 @@ impl App {
                 self.playing = Some(Playing {
                     shared: self.together.connected(),
                     phone: false,
+                    phone_skip: None,
                     player,
                     edit_stream: None,
                     edit_url: None,
@@ -1964,6 +1989,10 @@ impl App {
                     window_ready: false,
                     video_ready: false,
                     episode_panel_start: None,
+                    panel_open: false,
+                    control_label: String::new(),
+                    temporary_replay: false,
+                    defer_progress: None,
                     previews: Default::default(),
                     started: Instant::now(),
                     paused,
@@ -2451,6 +2480,41 @@ impl App {
                             }
                         }
                     }
+                    Update::Action(a) if a.starts_with("focus:") => {
+                        p.control_label.clear();
+                        p.control_label.extend(a[6..].chars().take(380));
+                    }
+                    Update::Action(a) if a == "typing:on" || a == "typing:off" => {
+                        p.player.host.text_mode(a == "typing:on")
+                    }
+                    Update::Action(a) if a.starts_with("phone-skip:") => {
+                        p.phone_skip = match a.as_str() {
+                            "phone-skip:intro" => Some("intro"),
+                            "phone-skip:outro" => Some("outro"),
+                            "phone-skip:recap" => Some("recap"),
+                            _ => None,
+                        };
+                    }
+                    Update::Action(a) if a == "panel:open" || a == "panel:closed" => {
+                        p.panel_open = a == "panel:open";
+                        if !p.panel_open {
+                            p.player.host.text_mode(false);
+                        }
+                    }
+                    Update::Action(a)
+                        if matches!(
+                            a.as_str(),
+                            "catchup:start" | "loop:on" | "catchup:end" | "loop:off"
+                        ) =>
+                    {
+                        p.temporary_replay = matches!(a.as_str(), "catchup:start" | "loop:on");
+                    }
+                    Update::Action(a) if matches!(a.as_str(), "seek-window" | "seek-undone") => {
+                        // Do not mark a title complete during the undo interval.
+                        // Give mpv one position update after undoing the seek.
+                        let seconds = if a == "seek-window" { 6 } else { 1 };
+                        p.defer_progress = Some(Instant::now() + Duration::from_secs(seconds));
+                    }
                     Update::Action(a) => actions.push(a),
                     Update::Pause(v) => p.paused = v,
                     Update::Speed(v) => p.speed = v,
@@ -2528,7 +2592,10 @@ impl App {
                     self.stop();
                     self.torrent = None;
                 }
-            } else if self.save_at.elapsed() > Duration::from_secs(5) {
+            } else if self.save_at.elapsed() > Duration::from_secs(5)
+                && p.defer_progress
+                    .is_none_or(|deadline| Instant::now() >= deadline)
+            {
                 self.record();
             }
         }
@@ -2550,9 +2617,9 @@ impl App {
             && !self.lib.manual_source
             && self.torrent.is_some()
             && !self.together.connected()
-            && self.sleep != play_plan::Sleep::End
             && self.playing.as_ref().is_some_and(|p| {
-                !p.download_complete
+                self.before_break(&p.item)
+                    && !p.download_complete
                     && p.stats_due <= Instant::now()
                     && self.first_queued().is_none()
                     && self.next_series(&p.item).is_some()
@@ -2664,7 +2731,7 @@ impl App {
             || self.together.waiting_for_episode()
     }
     fn offer_story(&mut self, item: &Item) -> bool {
-        if self.sleep == play_plan::Sleep::End || !self.story_stop(item) {
+        if !self.before_break(item) || !self.story_stop(item) {
             return false;
         }
         let Item::Series(a, n) = item else {
@@ -2688,7 +2755,7 @@ impl App {
             .as_ref()
             .is_some_and(|p| self.personal.replaying(p));
         if self.rerun_next(&item).is_some() {
-            if self.sleep.autoplay(true, Instant::now()) && self.sleep != play_plan::Sleep::End {
+            if self.sleep.autoplay(true, Instant::now()) && self.before_break(&item) {
                 self.sleep.advance();
                 self.play_rerun(ctx);
             } else {
@@ -2708,14 +2775,19 @@ impl App {
         if !replay && self.offer_story(&item) {
             return;
         }
-        if self.sleep.autoplay(auto, Instant::now()) && self.together.can_advance() {
+        if !replay
+            && self.has_next_video(&item)
+            && self.before_break(&item)
+            && self.sleep.autoplay(auto, Instant::now())
+            && self.together.can_advance()
+        {
             self.next_episode(ctx, item);
         } else {
             if !replay {
                 self.offer_extras(&item);
             }
             let offer = !replay
-                && self.sleep != play_plan::Sleep::End
+                && self.before_break(&item)
                 && self.playing.as_ref().is_some_and(|p| !p.private && p.end);
             self.stop();
             self.torrent = None;
@@ -2779,9 +2851,12 @@ impl App {
             msg if msg.starts_with("share:") => self.share_playing(ctx, &msg[6..]),
             "companion" if !self.lib.private && !self.mini => self.group.panel = !self.group.panel,
             "remote-off" => self.phone = Default::default(),
+            msg if msg.starts_with("save-loop:") => self.save_loop(&msg[10..]),
             msg if msg.starts_with("track-info:") => self.receive_tracks(&msg[11..]),
             msg if self.credit_action(ctx, msg) => {}
+            msg if self.playback_preference(msg) => {}
             a if a.starts_with("queue:") => self.queue_action(ctx, &a[6..]),
+            a if a.starts_with("forecast:") => self.forecast(&a[9..]),
             a if a.starts_with("sleep:") => self.set_sleep(&a[6..]),
             "clock:0" | "clock:1" | "clock:2" => self.clock_mode = action.as_bytes()[6] - b'0',
             msg if msg.starts_with("sub-adjust:") => {
@@ -2995,12 +3070,20 @@ impl App {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
                     }
                     let ready = p.window_ready && p.video_ready;
+                    if ready {
+                        ctx.accesskit_node_builder(ui.id().with("player-controls"), |node| {
+                            node.set_role(egui::accesskit::Role::Status);
+                            node.set_live(egui::accesskit::Live::Polite);
+                            node.set_label("Player");
+                            node.set_value(p.control_label.as_str());
+                        });
+                    }
                     p.player.host.place(
                         rect,
                         ctx.pixels_per_point(),
                         ready,
                         keyboard,
-                        p.episode_panel_start.is_some(),
+                        p.panel_open || p.episode_panel_start.is_some(),
                     );
                     if !ready {
                         Self::show_loading(ctx, ui);

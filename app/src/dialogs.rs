@@ -64,7 +64,6 @@ pub(super) fn dismiss_modal(modal: &egui::ModalResponse<()>) -> bool {
 impl App {
     pub(super) fn open_dialog(&mut self, dialog: Dialog) {
         self.dismiss_search();
-        self.quality_open = false;
         self.shortcuts = Default::default();
         if dialog == Dialog::Settings {
             self.network.open(self.profiles.network.clone());

@@ -14,11 +14,20 @@ enum Pairing {
     Paired,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Controls {
+    state: &'static str,
+    next: bool,
+    seek: bool,
+    skip: Option<&'static str>,
+}
+
 #[derive(Default)]
 pub(super) struct Phone {
     link: Option<Connection>,
     pairing: Pairing,
-    last: Option<(&'static str, bool, bool)>,
+    last: Option<Controls>,
+    offer: u32,
     error: bool,
     qr: Option<egui::TextureHandle>,
 }
@@ -219,8 +228,13 @@ impl App {
         });
     }
 
-    fn phone_state(&self) -> (&'static str, bool, bool) {
-        let busy = ("busy", false, false);
+    fn phone_state(&self) -> Controls {
+        let busy = Controls {
+            state: "busy",
+            next: false,
+            seek: false,
+            skip: None,
+        };
         if self.dialog.is_some() || self.source_switch.is_some() || self.lib.private {
             return busy;
         }
@@ -228,7 +242,10 @@ impl App {
             return if self.together.connecting() || self.switching_episode() {
                 busy
             } else {
-                ("idle", false, false)
+                Controls {
+                    state: "idle",
+                    ..busy
+                }
             };
         };
         if p.private || !p.video_ready || p.duration <= 0. || p.end {
@@ -238,16 +255,26 @@ impl App {
         if !host && self.together.room.as_ref().is_none_or(|r| !r.allow_pause) {
             return busy;
         }
-        (
-            if p.paused { "paused" } else { "playing" },
-            host && self.has_next_video(&p.item),
-            host,
-        )
+        Controls {
+            state: if p.paused { "paused" } else { "playing" },
+            next: host && self.has_next_video(&p.item),
+            seek: host,
+            skip: if host && p.phone && !p.panel_open {
+                p.phone_skip
+            } else {
+                None
+            },
+        }
     }
 
     fn phone_command(&mut self, ctx: &Context, packet: Value) {
         let action = packet["action"].as_str().unwrap_or_default();
-        let (state, next, can_seek) = self.phone_state();
+        let Controls {
+            state,
+            next,
+            seek: can_seek,
+            skip,
+        } = self.phone_state();
         if action == "search" && state == "idle" {
             if let Some(q) = packet["text"].as_str().map(str::trim)
                 && !q.is_empty()
@@ -267,6 +294,19 @@ impl App {
         let command = match action {
             "play" if p.paused => json!(["set_property", "pause", false]),
             "pause" if !p.paused => json!(["set_property", "pause", true]),
+            "skip" if can_seek && self.phone.paired() => {
+                // Each offer expires when the marker or active episode changes.
+                // mpv rechecks its current position and applies its normal skip.
+                if let Some(kind) = skip
+                    && packet["offer"].as_u64() == Some(u64::from(self.phone.offer))
+                    && self.phone.last.is_some_and(|last| last.skip == skip)
+                {
+                    let _ = p
+                        .player
+                        .control(json!(["script-message", "nen-phone-skip", kind]));
+                }
+                return;
+            }
             "next" if next => {
                 self.player_action(ctx, "next");
                 return;
@@ -316,11 +356,27 @@ impl App {
         if paired {
             let flags = self.phone_state();
             if self.phone.last != Some(flags) {
-                let (state, next, seek) = flags;
-                if self.phone.link.as_ref().is_none_or(|c| {
-                    c.send(json!({"type":"remoteState","state":state,"next":next,"seek":seek}))
-                        .is_err()
-                }) {
+                let Controls {
+                    state,
+                    next,
+                    seek,
+                    skip,
+                } = flags;
+                let mut packet =
+                    json!({"type":"remoteState","state":state,"next":next,"seek":seek});
+                if let Some(kind) = skip {
+                    if self.phone.last.is_none_or(|last| last.skip != skip) {
+                        self.phone.offer = self.phone.offer.wrapping_add(1).max(1);
+                    }
+                    packet["skip"] = json!(kind);
+                    packet["offer"] = json!(self.phone.offer);
+                }
+                if self
+                    .phone
+                    .link
+                    .as_ref()
+                    .is_none_or(|c| c.send(packet).is_err())
+                {
                     self.phone.failed();
                 } else {
                     self.phone.last = Some(flags);
@@ -338,6 +394,7 @@ impl App {
                 .is_ok()
         {
             p.phone = paired;
+            p.phone_skip = None;
         }
     }
 }

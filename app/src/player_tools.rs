@@ -524,3 +524,72 @@ impl App {
         }
     }
 }
+
+impl App {
+    pub(super) fn playback_preference(&mut self, event: &str) -> bool {
+        let Some((key, value)) = event.split_once(':') else {
+            return false;
+        };
+        if !matches!(
+            key,
+            "night" | "caption-mute" | "caption-replay" | "sub-pair" | "sub-style"
+        ) {
+            return false;
+        }
+        let Some(p) = &self.playing else { return true };
+        if self.lib.private || p.private || self.source_switch.is_some() {
+            return true;
+        }
+        let series = p.item.series_id();
+        match key {
+            "night" => self.lib.player.night_mode = value == "on",
+            "caption-mute" => self.lib.player.captions_mute = value == "on",
+            "caption-replay" => self.lib.player.captions_replay = value == "on",
+            "sub-pair" => {
+                if let Some((lang, choice)) = value.split_once(':')
+                    && !lang.is_empty()
+                    && lang.len() <= 32
+                    && choice.len() <= 4096
+                    && (choice == "off"
+                        || serde_json::from_str::<serde_json::Value>(choice)
+                            .is_ok_and(|v| v.is_object()))
+                {
+                    let pairs = &mut self.lib.choices_mut(series).audio_pairs;
+                    if pairs.len() < 64 || pairs.contains_key(lang) {
+                        pairs.insert(lang.to_owned(), choice.to_owned());
+                    }
+                }
+            }
+            "sub-style" => {
+                let Some((n, style)) = value.split_once(':') else {
+                    return true;
+                };
+                let scoped = series.is_some_and(|id| self.lib.scoped_for(id));
+                if n == "6" && matches!(style, "force" | "scale") {
+                    self.lib.choices_mut(series).custom_style = Some(style == "force");
+                } else if n == "5" {
+                    if scoped {
+                        self.lib.choices_mut(series).shadow = Some(style == "2")
+                    } else {
+                        self.lib.subtitle_shadow = style == "2"
+                    }
+                } else if let Some(hex) = style.strip_prefix('#')
+                    && hex.len() == 6
+                    && let Ok(v) = u32::from_str_radix(hex, 16)
+                {
+                    let color = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+                    match (n, scoped) {
+                        ("3", true) => self.lib.choices_mut(series).colour = Some(color),
+                        ("4", true) => self.lib.choices_mut(series).outline = Some(color),
+                        ("3", false) => self.lib.subtitle_colour = color,
+                        ("4", false) => self.lib.subtitle_outline = color,
+                        _ => return true,
+                    }
+                }
+            }
+            _ => return false,
+        }
+        self.dirty = true;
+        true
+    }
+}

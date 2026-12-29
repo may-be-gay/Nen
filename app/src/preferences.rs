@@ -3,6 +3,14 @@ use crate::options::Choices;
 use dialogs::switch;
 use egui::{RichText, vec2};
 
+const STEP_WIDTH: f32 = 140.;
+
+fn three_column_gap(ui: &Ui) -> f32 {
+    ((ui.available_width() - 3. * STEP_WIDTH) / 2.)
+        .floor()
+        .max(12.)
+}
+
 fn caption(ui: &mut Ui, label: &str) {
     ui.label(RichText::new(label).font(chrome::bold(11.5)));
 }
@@ -19,6 +27,31 @@ pub(super) fn episode_field(ui: &mut Ui, label: &str, value: &mut String) -> boo
     ));
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, label));
     r.changed()
+}
+
+fn section(ui: &mut Ui, name: &str) {
+    ui.add_space(8.);
+    ui.separator();
+    ui.add_space(6.);
+    panels::heading(ui, name);
+    ui.add_space(3.);
+}
+
+fn options(ui: &mut Ui, items: &mut [(&str, &str, &mut bool, &str)]) -> bool {
+    let mut changed = false;
+    let columns = if ui.available_width() >= 430. { 2 } else { 1 };
+    for row in items.chunks_mut(columns) {
+        ui.columns(columns, |cols| {
+            for (col, (_key, label, value, help)) in cols.iter_mut().zip(row) {
+                let button = dialogs::switch_response(col, label, value);
+                changed |= button.changed();
+                if !help.is_empty() {
+                    button.on_hover_text(*help);
+                }
+            }
+        });
+    }
+    changed
 }
 
 fn choices(ui: &mut Ui, label: &str, value: &mut String, options: &[(&str, &str)]) -> bool {
@@ -103,6 +136,7 @@ fn group_field(ui: &mut Ui, label: &str, groups: &mut String) -> bool {
             .hint_text(hint)
             .desired_width(f32::INFINITY),
     ))
+    .on_hover_text("Separate group names with commas.")
     .changed()
 }
 
@@ -122,299 +156,253 @@ impl App {
     pub(super) fn player_preferences(&mut self, ui: &mut Ui) {
         ui.add_space(4.);
         ui.spacing_mut().item_spacing = vec2(17., 6.);
-        ui.columns(2, |cols| {
-            if language(&mut cols[0], "Preferred audio", &mut self.lib.audio, false) {
-                self.lib.player.global.audio = None;
-                self.playback.audio = None;
-                self.dirty = true;
-            }
-            self.subtitle_language(&mut cols[1], "Preferred subtitles");
-        });
-        ui.add_space(20.);
-        let mut mode = if self.lib.manual_source {
-            "manual"
-        } else {
-            "auto"
-        }
-        .to_owned();
-        if choices(
+        let lib = &mut self.lib;
+        let (audio, subs) = paired_settings(
             ui,
-            "Choose a source",
-            &mut mode,
-            &[
-                ("auto", "Find the best source automatically"),
-                ("manual", "Always let me choose"),
+            |ui| language(ui, "Preferred audio", &mut lib.audio, false),
+            |ui| language(ui, "Preferred subtitles", &mut lib.subtitle_language, true),
+        );
+        if audio {
+            lib.player.global.audio = None;
+            self.playback.audio = None;
+        }
+        if subs {
+            lib.player.global.subtitle = None;
+            self.playback.subtitle = None;
+        }
+        self.dirty |= audio || subs;
+        ui.add_space(7.);
+        let mut scope = lib.scoped();
+        self.dirty |= options(
+            ui,
+            &mut [
+                ("auto", "Autoplay next episode", &mut lib.auto_next, ""),
+                (
+                    "prepare",
+                    "Prepare next episode",
+                    &mut lib.prepare_next,
+                    "Find the next episode in advance.",
+                ),
+                ("intro", "Skip intros and outros", &mut lib.skip_themes, ""),
+                ("recap", "Skip recaps", &mut lib.skip_recaps, ""),
+                (
+                    "story",
+                    "Suggest the next season",
+                    &mut lib.player.story_prompt,
+                    "Follow story order when a season ends.",
+                ),
+                (
+                    "extras",
+                    "Show extras after playback",
+                    &mut lib.interests.offer_extras,
+                    "",
+                ),
+                (
+                    "scope",
+                    "Remember settings per anime",
+                    &mut scope,
+                    "Turn off to share playback settings across titles.",
+                ),
+                ("speed", "Show speed slider", &mut lib.speed_slider, ""),
             ],
-        ) {
-            self.lib.manual_source = mode == "manual";
-            self.dirty = true;
+        );
+        if scope != lib.scoped() {
+            lib.player.per_anime = Some(scope);
         }
-        ui.add_space(11.);
+
+        section(ui, "Audio and controls");
+        self.dirty |= options(
+            ui,
+            &mut [
+                (
+                    "night",
+                    "Night mode",
+                    &mut lib.player.night_mode,
+                    "Reduce the difference between loud and quiet sounds.",
+                ),
+                (
+                    "description",
+                    "Prefer audio description",
+                    &mut lib.player.audio_description,
+                    "Use a narrated audio track when available.",
+                ),
+            ],
+        );
+        ui.add_space(5.);
+        let gap = three_column_gap(ui);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, 10.);
+            step_anchor(ui, "volume");
+            self.dirty |= volume_limit(ui, lib);
+            step_anchor(ui, "seek");
+            self.dirty |= stepper(
+                ui,
+                "Arrow key seek interval",
+                &mut lib.seek_seconds,
+                1,
+                60,
+                1,
+                " s",
+            );
+            step_anchor(ui, "rewind");
+            self.dirty |= stepper(
+                ui,
+                "Rewind on resume",
+                &mut lib.player.resume_seconds,
+                0,
+                60,
+                1,
+                " s",
+            );
+        });
+
+        section(ui, "Sources");
+        self.dirty |= options(
+            ui,
+            &mut [
+                (
+                    "choose",
+                    "Choose sources manually",
+                    &mut lib.manual_source,
+                    "Turn off to let Nen choose a source.",
+                ),
+                (
+                    "seeds",
+                    "Hide videos with 0 seeders",
+                    &mut lib.hide_zero_seeds,
+                    "",
+                ),
+            ],
+        );
+        ui.add_space(4.);
         caption(ui, "Preferred quality");
-        ui.add_space(11.);
-        let text = self
-            .lib
-            .qualities
-            .iter()
-            .map(|q| format!("{q}p"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let id = ui.id().with("quality choices");
-        let mut open = self.quality_open;
-        let header =
-            egui::Rect::from_min_size(ui.next_widget_position(), vec2(ui.available_width(), 39.));
-        let response = ui
-            .interact(header, id, egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, &text)
-        });
-        if response.clicked() {
-            open = !open;
-            self.quality_open = open;
-        }
-        let fraction = chrome::transition(ui.ctx(), id.with("expand"), open, 0.18);
-        let (_, panel) = ui.allocate_space(header.size() + vec2(0., 112. * fraction));
-        let style = ui.style().interact(&response);
-        ui.painter().rect(
-            panel,
-            4.,
-            ui.visuals().panel_fill,
-            style.bg_stroke,
-            egui::StrokeKind::Inside,
-        );
-        let mid = header.left_center();
-        let arrow = egui::emath::Rot2::from_angle(fraction * std::f32::consts::FRAC_PI_2);
-        ui.painter().add(egui::Shape::line(
-            [vec2(-2., -4.), vec2(2., 0.), vec2(-2., 4.)]
-                .map(|v| mid + vec2(15., 0.) + arrow * v)
-                .to_vec(),
-            egui::Stroke::new(1_f32, ui.visuals().text_color()),
-        ));
-        ui.painter().text(
-            mid + vec2(28., 0.),
-            egui::Align2::LEFT_CENTER,
-            text,
-            egui::FontId::proportional(12.5),
-            ui.visuals().text_color(),
-        );
-        if fraction > 0. {
-            let clip = panel.intersect(ui.clip_rect());
-            let width = (panel.width() - 28.) * 0.5;
-            for (index, q) in [2160, 1440, 1080, 720, 480, 360].into_iter().enumerate() {
-                let pos = header.left_bottom()
-                    + vec2(
-                        14. + width * (index % 2) as f32,
-                        7. + 34.5 * (index / 2) as f32,
-                    );
-                let mut cell = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt((id, q))
-                        .max_rect(egui::Rect::from_min_size(pos, vec2(width, 21.))),
-                );
-                cell.set_clip_rect(clip);
-                let mut enabled = self.lib.qualities.contains(&q);
-                let label = if q == 2160 {
-                    "2160p (4K)".to_owned()
-                } else {
-                    format!("{q}p")
-                };
-                if switch(&mut cell, &label, &mut enabled) {
-                    if enabled {
-                        self.lib.qualities.push(q);
-                        self.lib.qualities.sort_unstable_by(|a, b| b.cmp(a));
-                    } else if self.lib.qualities.len() > 1 {
-                        self.lib.qualities.retain(|v| *v != q);
+        let columns = if ui.available_width() >= 365. { 3 } else { 2 };
+        for row in [2160, 1440, 1080, 720, 480, 360].chunks(columns) {
+            ui.columns(columns, |cols| {
+                for (col, &q) in cols.iter_mut().zip(row) {
+                    let mut enabled = lib.qualities.contains(&q);
+                    let label = if q == 2160 {
+                        "2160p (4K)".to_owned()
                     } else {
-                        self.notice = "Select at least one quality.".into();
+                        format!("{q}p")
+                    };
+                    if switch(col, &label, &mut enabled) {
+                        if enabled {
+                            lib.qualities.push(q);
+                            lib.qualities.sort_unstable_by(|a, b| b.cmp(a));
+                        } else if lib.qualities.len() > 1 {
+                            lib.qualities.retain(|v| *v != q);
+                        } else {
+                            self.notice = "Select at least one quality.".into();
+                        }
+                        self.dirty = true;
                     }
-                    self.dirty = true;
                 }
-            }
-        }
-        ui.add_space(2.);
-        let l = &mut self.lib;
-        for (name, v) in [
-            ("Auto play next episode", &mut l.auto_next),
-            ("Automatically skip intros and outros", &mut l.skip_themes),
-            ("Automatically skip recaps", &mut l.skip_recaps),
-            (
-                "Prepare next episode when current episode is complete",
-                &mut l.prepare_next,
-            ),
-            ("Hide videos with 0 seeders", &mut l.hide_zero_seeds),
-            ("Show playback speed slider", &mut l.speed_slider),
-        ] {
-            self.dirty |= switch(ui, name, v);
-        }
-        ui.add_space(10.);
-        let limit = l.max_volume;
-        let step = step_control(ui, "Maximum volume", limit > 100, limit < 1000, |ui, r| {
-            let field = r.shrink2(vec2(34., 2.));
-            ui.scope(|ui| {
-                ui.style_mut().visuals.button_frame = false;
-                ui.style_mut().visuals.text_edit_bg_color = Some(ui.visuals().panel_fill);
-                ui.style_mut().visuals.selection.stroke.width = 0.;
-                ui.put(
-                    field,
-                    egui::DragValue::new(&mut l.max_volume)
-                        .range(100..=1000)
-                        .suffix("%")
-                        .update_while_editing(false),
-                )
-                .on_hover_text("Click to enter 100–1000%. High volume can distort the sound.");
             });
-        });
-        if step != 0 {
-            l.max_volume = (i32::from(limit) + i32::from(step) * 25).clamp(100, 1000) as u16;
-        }
-        if l.max_volume != limit {
-            l.volume = l.volume.min(l.max_volume);
-            self.dirty = true;
         }
         ui.add_space(6.);
-        self.dirty |= stepper(
+        let (provider, recovery) = paired_settings(
             ui,
-            "Arrow key seek interval",
-            &mut l.seek_seconds,
-            1,
-            60,
-            1,
-            " s",
+            |ui| choices(ui, "Source provider", &mut lib.source_provider, PROVIDERS),
+            |ui| {
+                let mut changed = switch(ui, "Recover stalled streams", &mut lib.player.recovery);
+                if lib.player.recovery {
+                    let mut n = lib.player.stall_interval();
+                    if stepper(ui, "Retry after", &mut n, 10, 120, 5, " s") {
+                        lib.player.stall_seconds = n;
+                        changed = true;
+                    }
+                }
+                changed
+            },
         );
-        ui.add_space(6.);
-        self.dirty |= stepper(
+        self.dirty |= provider || recovery;
+        ui.add_space(5.);
+        let (preferred, blocked) = paired_settings(
             ui,
-            "Rewind on resume",
-            &mut l.player.resume_seconds,
-            0,
-            60,
-            1,
-            " s",
+            |ui| {
+                group_field(
+                    ui,
+                    "Preferred release groups",
+                    &mut lib.player.global.groups,
+                )
+            },
+            |ui| {
+                group_field(
+                    ui,
+                    "Excluded release groups",
+                    &mut lib.player.blocked_groups,
+                )
+            },
         );
-        ui.label(
-            RichText::new("Set to 0 to resume at the saved position.")
-                .weak()
-                .size(11.5),
-        );
-        ui.add_space(8.);
-        self.preference_scope(ui);
-        ui.separator();
-        ui.label(RichText::new("Sources").font(chrome::bold(14.)));
-        self.dirty |= switch(
-            ui,
-            "Automatically recover stalled streams",
-            &mut self.lib.player.recovery,
-        );
-        if self.lib.player.recovery {
-            let mut n = self.lib.player.stall_interval();
-            if stepper(ui, "Retry after", &mut n, 10, 120, 5, " s") {
-                self.lib.player.stall_seconds = n;
-                self.dirty = true;
-            }
-        }
-        self.dirty |= choices(
-            ui,
-            "Source provider",
-            &mut self.lib.source_provider,
-            PROVIDERS,
-        );
-        self.dirty |= group_field(
-            ui,
-            "Preferred release groups",
-            &mut self.lib.player.global.groups,
-        );
-        self.dirty |= group_field(
-            ui,
-            "Excluded release groups",
-            &mut self.lib.player.blocked_groups,
-        );
-        ui.label(
-            RichText::new("Separate group names with commas. Put your preferred group first.")
-                .weak()
-                .size(11.5),
-        );
+        self.dirty |= preferred || blocked;
         if !self.lib.player.reported.is_empty() {
-            ui.collapsing("Wrong episode reports", |ui| {
-                ui.label(
-                    RichText::new(
-                        "Reports stay in this profile. Restore a source to allow it again.",
-                    )
-                    .weak(),
-                );
-                let mut restore = None;
-                for (&id, episodes) in &self.lib.player.reported {
-                    for (&ep, hashes) in episodes {
-                        for hash in hashes {
-                            let name = self
-                                .lib
-                                .entries
-                                .get(&id)
-                                .map(|e| e.anime.title.clone())
-                                .unwrap_or_else(|| format!("Title {id}"));
-                            ui.horizontal(|ui| {
-                                if ui.button("Restore").clicked() {
-                                    restore = Some((id, ep, hash.clone()));
-                                }
-                                ui.vertical(|ui| {
-                                    ui.label(format!("{name} · Episode {ep}"));
+            section(ui, "Wrong episode reports");
+            let mut restore = None;
+            for (&id, episodes) in &self.lib.player.reported {
+                let name = self
+                    .lib
+                    .entries
+                    .get(&id)
+                    .filter(|e| self.lib.show_adult || !e.anime.adult)
+                    .map(|e| e.anime.title.clone())
+                    .unwrap_or_else(|| format!("Title {id}"));
+                for (&ep, hashes) in episodes {
+                    for hash in hashes {
+                        let label = format!("{name} · Episode {ep}");
+                        let source = self.lib.player.release_names.get(hash).unwrap_or(hash);
+                        ui.horizontal(|ui| {
+                            let width = (ui.available_width() - 82.).max(36.);
+                            ui.allocate_ui_with_layout(
+                                vec2(width, 36.),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(width);
+                                    ui.spacing_mut().item_spacing.y = 2.;
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(
-                                                self.lib
-                                                    .player
-                                                    .release_names
-                                                    .get(hash)
-                                                    .unwrap_or(hash),
-                                            )
-                                            .weak()
-                                            .size(11.),
+                                            RichText::new(&label).font(chrome::bold(12.5)),
                                         )
                                         .truncate(),
-                                    );
-                                });
-                            });
-                        }
+                                    )
+                                    .on_hover_text(&label);
+                                    ui.add(
+                                        egui::Label::new(RichText::new(source).weak().size(11.5))
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(source);
+                                },
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .button("Restore")
+                                        .on_hover_text("Allow this source for this episode again.")
+                                        .clicked()
+                                    {
+                                        restore = Some((id, ep, hash.clone()));
+                                    }
+                                },
+                            );
+                        });
                     }
                 }
-                if let Some((id, ep, hash)) = restore
-                    && let Some(rows) = self.lib.player.reported.get_mut(&id)
-                {
-                    if let Some(hashes) = rows.get_mut(&ep) {
-                        hashes.remove(&hash);
-                    }
-                    rows.retain(|_, h| !h.is_empty());
-                    if rows.is_empty() {
-                        self.lib.player.reported.remove(&id);
-                    }
-                    self.dirty = true;
+            }
+            if let Some((id, ep, hash)) = restore
+                && let Some(rows) = self.lib.player.reported.get_mut(&id)
+            {
+                if let Some(hashes) = rows.get_mut(&ep) {
+                    hashes.remove(&hash);
                 }
-            });
+                rows.retain(|_, h| !h.is_empty());
+                if rows.is_empty() {
+                    self.lib.player.reported.remove(&id);
+                }
+                self.dirty = true;
+            }
         }
     }
-    fn preference_scope(&mut self, ui: &mut Ui) {
-        let mut mode = if self.lib.scoped() {
-            "series"
-        } else {
-            "global"
-        }
-        .to_owned();
-        if choices(
-            ui,
-            "Remember playback preferences",
-            &mut mode,
-            &[("global", "Global"), ("series", "Per anime")],
-        ) {
-            self.lib.player.per_anime = Some(mode == "series");
-            self.dirty = true;
-        }
-        ui.label(
-            RichText::new("Anime settings on a title’s page take priority.")
-                .size(11.5)
-                .weak(),
-        );
-    }
-
     pub(super) fn series_preferences(&mut self, ui: &mut Ui, id: u64, series: bool, filler: bool) {
         let mut audio = self.lib.anime_audio(id).map(str::to_owned);
         let local = self.lib.anime_choices(id);
@@ -583,7 +571,7 @@ impl App {
         let mut outline = settings.outline.unwrap_or(self.lib.subtitle_outline);
         let mut shadow = settings.shadow.unwrap_or(self.lib.subtitle_shadow);
         let mut changed = false;
-        let gap = ((ui.available_width() - 3. * 140.) / 2.).floor().max(12.);
+        let gap = three_column_gap(ui);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(gap, 12.);
             if stepper(ui, "Size", &mut size, 50, 250, 5, "%") {
@@ -592,6 +580,7 @@ impl App {
             if stepper(ui, "Vertical position", &mut pos, 0, 100, 1, "%") {
                 changed |= settings.adjust("position", pos.into());
             }
+            step_anchor(ui, "delay");
             let offset = step_buttons(
                 ui,
                 "Subtitle delay",
@@ -604,7 +593,7 @@ impl App {
                 changed |= settings.adjust("delay", delay);
             }
         });
-        ui.add_space(10.);
+        ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(gap, 12.);
             if colour(ui, "Colour", &mut text) {
@@ -615,16 +604,31 @@ impl App {
                 settings.outline = Some(outline);
                 changed = true;
             }
+            if ui.available_size_before_wrap().x < STEP_WIDTH {
+                ui.end_row();
+            }
             ui.vertical(|ui| {
-                ui.set_width(140.);
-                ui.add_space(33.);
+                ui.set_width(STEP_WIDTH);
+                ui.spacing_mut().item_spacing.y = 8.;
+                ui.add_space(3.);
                 if switch(ui, "Drop shadow", &mut shadow) {
                     settings.shadow = Some(shadow);
                     changed = true;
                 }
+                let mut custom = settings
+                    .custom_style
+                    .or(self.lib.player.global.custom_style)
+                    .unwrap_or(false);
+                if dialogs::switch_response(ui, "Override file style", &mut custom)
+                    .on_hover_text("Use this style for subtitles with embedded formatting.")
+                    .changed()
+                {
+                    settings.custom_style = Some(custom);
+                    changed = true;
+                }
             });
         });
-        ui.add_space(13.);
+        ui.add_space(8.);
         subtitle_preview(ui, size, pos, text, outline, shadow);
         changed
     }
@@ -638,45 +642,95 @@ impl App {
     }
     pub(super) fn subtitle_preferences(&mut self, ui: &mut Ui) {
         ui.add_space(4.);
+        ui.spacing_mut().item_spacing = vec2(17., 6.);
         self.subtitle_language(ui, "Preferred subtitle language");
-        ui.add_space(25.);
-        ui.with_layout(
-            if ui.available_width() < 302. {
-                egui::Layout::top_down(egui::Align::Min)
-            } else {
-                egui::Layout::left_to_right(egui::Align::Min)
-            },
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 22.;
-                let mut size = self.lib.subtitle_percent();
-                if stepper(ui, "Size", &mut size, 50, 250, 5, "%") {
-                    self.lib.subtitle_scale = Some(size);
-                    self.dirty = true;
-                }
-                let mut pos = self.lib.subtitle_position.min(100).into();
-                if stepper(ui, "Vertical position", &mut pos, 0, 100, 1, "%") {
-                    self.lib.subtitle_position = pos as u8;
-                    self.dirty = true;
-                }
-            },
-        );
         ui.add_space(7.);
-        ui.with_layout(
-            if ui.available_width() < 302. {
-                egui::Layout::top_down(egui::Align::Min)
-            } else {
-                egui::Layout::left_to_right(egui::Align::Min)
-            },
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 22.;
-                self.dirty |= colour(ui, "Colour", &mut self.lib.subtitle_colour);
-                self.dirty |= colour(ui, "Outline colour", &mut self.lib.subtitle_outline);
-            },
+        let p = &mut self.lib.player;
+        self.dirty |= options(
+            ui,
+            &mut [
+                (
+                    "pair",
+                    "Remember by audio language",
+                    &mut p.pair_subtitles,
+                    "Remember a subtitle track for each audio language.",
+                ),
+                (
+                    "sdh",
+                    "Prefer descriptive captions",
+                    &mut p.descriptive_captions,
+                    "Include sounds and speaker names when available.",
+                ),
+                ("mute", "Show captions when muted", &mut p.captions_mute, ""),
+                (
+                    "replay",
+                    "Show captions on replay",
+                    &mut p.captions_replay,
+                    "",
+                ),
+            ],
         );
-        ui.add_space(2.);
-        self.dirty |= switch(ui, "Drop shadow", &mut self.lib.subtitle_shadow);
+        section(ui, "Subtitle style");
+        // Apply only the changed fields to the profile. Keep the per-title overrides intact.
+        let mut edits = Choices::default();
+        if self.anime_subtitles(ui, &mut edits) {
+            if let Some(size) = edits.size {
+                self.lib.subtitle_scale = Some(size);
+            }
+            if let Some(position) = edits.position {
+                self.lib.subtitle_position = position;
+            }
+            if let Some(delay) = edits.delay {
+                self.lib.subtitle_delay = delay;
+            }
+            if let Some(colour) = edits.colour {
+                self.lib.subtitle_colour = colour;
+            }
+            if let Some(outline) = edits.outline {
+                self.lib.subtitle_outline = outline;
+            }
+            if let Some(shadow) = edits.shadow {
+                self.lib.subtitle_shadow = shadow;
+            }
+            if let Some(custom) = edits.custom_style {
+                self.lib.player.global.custom_style = Some(custom);
+            }
+            self.dirty = true;
+        }
     }
 }
+fn volume_limit(ui: &mut Ui, lib: &mut Library) -> bool {
+    let limit = lib.max_volume;
+    let step = step_control(ui, "Maximum volume", limit > 100, limit < 1000, |ui, r| {
+        let field = r.shrink2(vec2(34., 2.));
+        ui.scope(|ui| {
+            let style = ui.style_mut();
+            style
+                .text_styles
+                .insert(style.drag_value_text_style.clone(), chrome::bold(11.));
+            style.visuals.button_frame = false;
+            style.visuals.text_edit_bg_color = Some(style.visuals.panel_fill);
+            style.visuals.selection.stroke.width = 0.;
+            ui.put(
+                field,
+                egui::DragValue::new(&mut lib.max_volume)
+                    .range(100..=1000)
+                    .suffix("%")
+                    .update_while_editing(false),
+            )
+            .on_hover_text("Click to enter 100–1000%. High volume can distort the sound.");
+        });
+    });
+    if step != 0 {
+        lib.max_volume = (i32::from(limit) + i32::from(step) * 25).clamp(100, 1000) as u16;
+    }
+    if lib.max_volume == limit {
+        return false;
+    }
+    lib.volume = lib.volume.min(lib.max_volume);
+    true
+}
+
 fn stepper(
     ui: &mut Ui,
     label: &str,
@@ -713,6 +767,12 @@ fn step_buttons(ui: &mut Ui, label: &str, text: String, decrease: bool, increase
     })
 }
 
+fn step_anchor(ui: &mut Ui, _setting: &str) {
+    if ui.layout().main_wrap() && ui.available_size_before_wrap().x < STEP_WIDTH {
+        ui.end_row();
+    }
+}
+
 fn step_control(
     ui: &mut Ui,
     label: &str,
@@ -721,10 +781,13 @@ fn step_control(
     center: impl FnOnce(&mut Ui, egui::Rect),
 ) -> i8 {
     let mut change = 0;
+    if ui.layout().main_wrap() && ui.available_size_before_wrap().x < STEP_WIDTH {
+        ui.end_row();
+    }
     ui.vertical(|ui| {
-        ui.set_width(140.);
+        ui.set_width(STEP_WIDTH);
         caption(ui, label);
-        let (r, _) = ui.allocate_exact_size(vec2(140., 32.), egui::Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(STEP_WIDTH, 32.), egui::Sense::hover());
         ui.painter().rect_filled(r, 16, ui.visuals().panel_fill);
         center(ui, r);
         for (left, text) in [(true, "−"), (false, "+")] {
@@ -746,10 +809,13 @@ fn step_control(
                     egui::Sense::hover()
                 },
             );
+            if response.gained_focus() {
+                response.scroll_to_me(None);
+            }
             let amount = chrome::transition(
                 ui.ctx(),
                 response.id.with("over"),
-                enabled && response.hovered(),
+                enabled && (response.hovered() || response.has_focus()),
                 0.16,
             );
             let visuals = ui.visuals();
@@ -832,8 +898,11 @@ fn subtitle_preview(
 
 fn colour(ui: &mut Ui, label: &str, value: &mut [u8; 3]) -> bool {
     let old = *value;
+    if ui.layout().main_wrap() && ui.available_size_before_wrap().x < STEP_WIDTH {
+        ui.end_row();
+    }
     ui.vertical(|ui| {
-        ui.set_width(140.);
+        ui.set_width(STEP_WIDTH);
         caption(ui, label);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.;

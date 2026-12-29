@@ -444,11 +444,7 @@ impl Session {
     pub fn restore(&mut self, settings: &crate::library::Library, series: Option<u64>) {
         let global = &settings.player.global;
         let local = series.and_then(|id| settings.anime_choices(id));
-        self.speed = local
-            .and_then(|c| c.speed)
-            .or(global.speed)
-            .filter(|n| (0.25..=100.).contains(n))
-            .unwrap_or(1.);
+        self.speed = settings.playback_speed(series);
         // A remembered track takes priority over mpv's language flags. Never
         // restore a global track over a language selected for this anime.
         let use_audio = series.and_then(|id| settings.anime_audio(id)).is_none();
@@ -509,6 +505,7 @@ fn source_backdrop(path: tempfile::TempPath) -> Option<eframe::egui::ColorImage>
 
 pub struct PlaybackOptions<'a> {
     pub start: f64,
+    pub offer_catchup: bool,
     pub speed: f64,
     pub subtitle: Option<&'a str>,
     pub audio: Option<&'a str>,
@@ -551,6 +548,7 @@ impl Player {
     ) -> Result<Self> {
         let PlaybackOptions {
             start,
+            offer_catchup,
             speed,
             subtitle,
             audio,
@@ -578,12 +576,34 @@ impl Player {
                 "0"
             },
         );
+        fs::write(
+            scripts.path().join("panels.lua"),
+            include_bytes!("player_panels.lua"),
+        )
+        .map_err(|e| e.to_string())?;
+        let choice = settings.choices(series_id);
+        c.env(
+            "NEN_PLAYER_OPTIONS",
+            json!({
+                "start":start,
+                "catchup":offer_catchup && start>=10.,
+                "night":settings.player.night_mode,
+                "on_mute":settings.player.captions_mute,
+                "on_replay":settings.player.captions_replay,
+                "description":settings.player.audio_description,
+                "sdh":settings.player.descriptive_captions,
+                "pair":settings.player.pair_subtitles,
+                "pairs":choice.audio_pairs,
+                "lang":choice.subtitle_language.as_ref().unwrap_or(&settings.subtitle_language),
+                "spoilers":settings.spoiler_protection
+            })
+            .to_string(),
+        );
         c.env("NEN_PLAYER_PATH", mpv)
             .env("NEN_SUBTITLE_CHOICE", subtitle.unwrap_or_default())
             .env("NEN_AUDIO_CHOICE", audio.unwrap_or_default())
             .env("NEN_HAS_EPISODES", if episodes { "1" } else { "0" })
             .env("NEN_PREVIEWS", scripts.path());
-        let choice = settings.choices(series_id);
         c.args([
             "--no-config",
             "--idle=no",
@@ -659,6 +679,13 @@ impl Player {
             c.arg(format!("--slang={language}"));
         }
         let rgb = |c: [u8; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+        if choice
+            .custom_style
+            .or(settings.player.global.custom_style)
+            .unwrap_or(false)
+        {
+            c.arg("--sub-ass-override=force");
+        }
         c.arg("--sub-font-size=55")
             .arg(format!(
                 "--sub-delay={}",
@@ -747,7 +774,9 @@ impl Player {
                     let _ = errors.send(Update::Action(msg.to_owned()));
                     controls_ctx.request_repaint();
                 };
-                let mut pending = None;
+                // Only the other pipe reads events while idle. Keep this one free
+                // for replies, even during bursts of portrait and pointer events.
+                let mut pending = Some(json!(["disable_event", "all"]));
                 while let Some(mut command) = next_command(&requests, &mut pending) {
                     let picker = command[0] == "source-backdrop";
                     let temporary = if picker || command[0] == "copy-screenshot" {
