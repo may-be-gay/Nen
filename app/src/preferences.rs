@@ -2,6 +2,7 @@ use super::*;
 use crate::options::Choices;
 use dialogs::switch;
 use egui::{RichText, vec2};
+use settings_search::anchor;
 
 const STEP_WIDTH: f32 = 140.;
 
@@ -42,7 +43,8 @@ fn options(ui: &mut Ui, items: &mut [(&str, &str, &mut bool, &str)]) -> bool {
     let columns = if ui.available_width() >= 430. { 2 } else { 1 };
     for row in items.chunks_mut(columns) {
         ui.columns(columns, |cols| {
-            for (col, (_key, label, value, help)) in cols.iter_mut().zip(row) {
+            for (col, (key, label, value, help)) in cols.iter_mut().zip(row) {
+                anchor(col, key);
                 let button = dialogs::switch_response(col, label, value);
                 changed |= button.changed();
                 if !help.is_empty() {
@@ -275,6 +277,7 @@ impl App {
             ],
         );
         ui.add_space(4.);
+        anchor(ui, "quality");
         caption(ui, "Preferred quality");
         let columns = if ui.available_width() >= 365. { 3 } else { 2 };
         for row in [2160, 1440, 1080, 720, 480, 360].chunks(columns) {
@@ -303,8 +306,12 @@ impl App {
         ui.add_space(6.);
         let (provider, recovery) = paired_settings(
             ui,
-            |ui| choices(ui, "Source provider", &mut lib.source_provider, PROVIDERS),
             |ui| {
+                anchor(ui, "provider");
+                choices(ui, "Source provider", &mut lib.source_provider, PROVIDERS)
+            },
+            |ui| {
+                anchor(ui, "recover");
                 let mut changed = switch(ui, "Recover stalled streams", &mut lib.player.recovery);
                 if lib.player.recovery {
                     let mut n = lib.player.stall_interval();
@@ -318,6 +325,7 @@ impl App {
         );
         self.dirty |= provider || recovery;
         ui.add_space(5.);
+        anchor(ui, "groups");
         let (preferred, blocked) = paired_settings(
             ui,
             |ui| {
@@ -337,6 +345,7 @@ impl App {
         );
         self.dirty |= preferred || blocked;
         if !self.lib.player.reported.is_empty() {
+            anchor(ui, "reports");
             section(ui, "Wrong episode reports");
             let mut restore = None;
             for (&id, episodes) in &self.lib.player.reported {
@@ -572,6 +581,7 @@ impl App {
         let mut shadow = settings.shadow.unwrap_or(self.lib.subtitle_shadow);
         let mut changed = false;
         let gap = three_column_gap(ui);
+        anchor(ui, "subsize");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(gap, 12.);
             if stepper(ui, "Size", &mut size, 50, 250, 5, "%") {
@@ -594,6 +604,7 @@ impl App {
             }
         });
         ui.add_space(6.);
+        anchor(ui, "subcolor");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(gap, 12.);
             if colour(ui, "Colour", &mut text) {
@@ -611,6 +622,7 @@ impl App {
                 ui.set_width(STEP_WIDTH);
                 ui.spacing_mut().item_spacing.y = 8.;
                 ui.add_space(3.);
+                anchor(ui, "shadow");
                 if switch(ui, "Drop shadow", &mut shadow) {
                     settings.shadow = Some(shadow);
                     changed = true;
@@ -619,6 +631,7 @@ impl App {
                     .custom_style
                     .or(self.lib.player.global.custom_style)
                     .unwrap_or(false);
+                anchor(ui, "style");
                 if dialogs::switch_response(ui, "Override file style", &mut custom)
                     .on_hover_text("Use this style for subtitles with embedded formatting.")
                     .changed()
@@ -767,10 +780,11 @@ fn step_buttons(ui: &mut Ui, label: &str, text: String, decrease: bool, increase
     })
 }
 
-fn step_anchor(ui: &mut Ui, _setting: &str) {
+fn step_anchor(ui: &mut Ui, setting: &str) {
     if ui.layout().main_wrap() && ui.available_size_before_wrap().x < STEP_WIDTH {
         ui.end_row();
     }
+    anchor(ui, setting);
 }
 
 fn step_control(

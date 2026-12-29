@@ -59,6 +59,7 @@ impl App {
         }
         self.load_smart();
         settings::divider(ui);
+        crate::app::settings_search::anchor(ui, "smart");
         let state = &self.downloads.smart;
         let data = &state.manifest;
         ui.horizontal_wrapped(|ui| {

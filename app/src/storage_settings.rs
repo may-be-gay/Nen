@@ -297,11 +297,13 @@ impl App {
         self.batch_status(ui);
         if self.unfinished_downloads() {
             divider(ui);
+            crate::app::settings_search::anchor(ui, "queue");
             self.download_rows(ui);
         }
 
         if self.offline_check_available() {
             divider(ui);
+            crate::app::settings_search::anchor(ui, "offline");
             self.check_status(ui);
         }
 
@@ -310,6 +312,7 @@ impl App {
         }
 
         divider(ui);
+        crate::app::settings_search::anchor(ui, "cache");
         self.downloads.storage.summary(ui, &self.root);
         ui.add_space(3.);
         caption(ui, "Temporary stream limit");

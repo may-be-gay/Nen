@@ -419,6 +419,9 @@ pub(super) struct Updates {
     confirm: bool,
 }
 impl Updates {
+    pub(super) fn installing(&self) -> bool {
+        self.task.is_some() || self.ready.is_some()
+    }
     pub(super) fn new() -> Self {
         let marker = std::env::current_exe()
             .ok()
@@ -875,13 +878,13 @@ impl App {
         let mut enabled = self.profiles.auto_updates;
         if self.updates.current.is_none() {
             ui.add_enabled_ui(false, |ui| {
-                dialogs::switch(ui, "Enable auto updates", &mut enabled)
+                dialogs::switch(ui, "Automatic updates", &mut enabled)
             })
             .response
             .on_hover_text("Available after installing Nen.");
             return;
         }
-        if dialogs::switch(ui, "Enable auto updates", &mut enabled) {
+        if dialogs::switch(ui, "Automatic updates", &mut enabled) {
             let mut next = self.profiles.clone();
             next.auto_updates = enabled;
             self.dirty = true;

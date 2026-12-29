@@ -1128,6 +1128,12 @@ pub(super) struct Accounts {
 }
 
 impl Accounts {
+    pub(super) fn has_connections(&self) -> bool {
+        !self.users.is_empty()
+    }
+    pub(super) fn block_switch(&self) -> bool {
+        self.busy || self.review.is_some()
+    }
     pub(super) fn watch_totals(
         &self,
     ) -> impl ExactSizeIterator<Item = (&'static str, Option<WatchTotals>, u64)> + '_ {
@@ -3180,7 +3186,10 @@ impl App {
     }
 
     fn switch_profile(&mut self, ctx: &Context, id: u32) {
-        if self.accounts.busy || self.accounts.review.is_some() {
+        if self.gate.is_guest() || self.gate.busy() {
+            return;
+        }
+        if self.accounts.block_switch() {
             self.notice = "Finish account sync before switching profiles.".into();
         } else if self.waiting.is_some()
             || self.playing.is_some()
@@ -3188,6 +3197,8 @@ impl App {
             || self.downloads.busy()
         {
             self.notice = "Finish playback and file transfers before switching profiles.".into();
+        } else if self.gate.protected(id) {
+            self.lock_profile(id, true);
         } else if let Err(e) = self.change_profile(ctx, id) {
             self.notice = e.to_string();
         } else {
@@ -3390,7 +3401,13 @@ impl App {
             ui.visuals().text_color()
         };
         let font = chrome::bold(13.);
-        let actions = if active { 74. } else { 219. };
+        let protected = self.gate.protected(id);
+        let actions = match (active, protected) {
+            (true, true) => 286.,
+            (true, false) => 170.,
+            (false, true) => 173.,
+            (false, false) => 229.,
+        };
         let stack = ui.available_width()
             < actions
                 + 11.
@@ -3422,35 +3439,58 @@ impl App {
                     }
                 },
             );
-            if !active && ui.button("Switch").clicked() {
-                if self.together.connected() {
-                    self.accounts.prompt = Some(AccountPrompt::Switch(id));
-                } else {
-                    self.switch_profile(ui.ctx(), id);
-                }
+            if stack {
+                ui.end_row();
+                ui.add_space(5.);
             }
-            if ui.button("Rename").clicked() {
-                self.start_profile_edit(ProfileEdit::Rename(id));
-            }
-            if !active && ui.button("Delete").clicked() {
-                self.delete_profile = Some(id);
-            }
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(7., 7.);
+                    if active {
+                        self.pin_actions(ui);
+                    } else if !protected && ui.button("Delete").clicked() {
+                        self.delete_profile = Some(id);
+                    }
+                    if !active && protected {
+                        ui.weak("PIN required");
+                    } else if ui.button("Rename").clicked() {
+                        self.start_profile_edit(ProfileEdit::Rename(id));
+                    }
+                    if !active && ui.button("Switch").clicked() {
+                        if self.together.connected() {
+                            self.accounts.prompt = Some(AccountPrompt::Switch(id));
+                        } else {
+                            self.switch_profile(ui.ctx(), id);
+                        }
+                    }
+                },
+            );
         });
         ui.add_space(10.);
         account_rule(ui);
     }
 
     pub(super) fn account_settings(&mut self, ui: &mut Ui) {
+        if self.gate.is_guest() {
+            self.guest_settings(ui);
+            return;
+        }
         ui.spacing_mut().button_padding = egui::vec2(14., 9.);
         ui.spacing_mut().interact_size.y = 36.;
         ui.spacing_mut().item_spacing.y = 0.;
         ui.add_space(1.);
-        account_heading(ui, "Profiles");
-        ui.add_space(13.);
-        account_rule(ui);
+        ui.horizontal(|ui| {
+            ui.set_row_height(30.);
+            account_heading(ui, "Profiles");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.guest_action(ui)
+            });
+        });
         let active = self.profiles.active;
         self.accounts.load(&self.root, active);
         let profiles = self.profiles.names.clone();
+        crate::app::settings_search::anchor(ui, "pin");
         self.profile_row(ui, active, &profiles[&active]);
         for (id, name) in profiles {
             if id != active {
@@ -3458,23 +3498,25 @@ impl App {
             }
         }
         ui.add_space(11.);
-        self.profile_editor(ui);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.;
-            ui.spacing_mut().interact_size.y = 37.;
-            if ui
-                .add(egui::Button::new("New profile").min_size(egui::vec2(95., 37.)))
-                .clicked()
-            {
-                self.start_profile_edit(ProfileEdit::Create);
-            }
-            if ui.button("New profile from file").clicked() {
-                self.start_profile_edit(ProfileEdit::FromFile);
-            }
-        });
-        ui.add_space(22.);
-        account_rule(ui);
-        ui.add_space(21.);
+        if self.profile_name.is_some() {
+            self.profile_editor(ui);
+        } else if !self.pin_editor(ui) {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(7., 7.);
+                ui.spacing_mut().interact_size.y = 36.;
+                if ui.button("New profile").clicked() {
+                    self.start_profile_edit(ProfileEdit::Create);
+                }
+                if ui
+                    .button("Import profile")
+                    .on_hover_text("Create a profile from a Nen backup.")
+                    .clicked()
+                {
+                    self.start_profile_edit(ProfileEdit::FromFile);
+                }
+            });
+        }
+        account_separator(ui);
         ui.spacing_mut().item_spacing.y = 8.;
         if !self.accounts.notice.is_empty() {
             ui.label(&self.accounts.notice);
@@ -3483,6 +3525,7 @@ impl App {
             ui.weak("End the private session to sync your accounts.");
         }
         ui.spacing_mut().item_spacing.y = 0.;
+        crate::app::settings_search::anchor(ui, "sync");
         self.sync_preview(ui);
         account_heading(ui, "Accounts");
         ui.add_space(4.);
@@ -3492,9 +3535,11 @@ impl App {
                 account_rule(ui);
             }
             ui.add_space(8.);
+            settings_search::anchor(ui, if provider == ANI { "anilist" } else { "mal" });
             ui.push_id(provider, |ui| self.account_panel(ui, provider));
         }
         account_separator(ui);
+        crate::app::settings_search::anchor(ui, "backup");
         account_heading(ui, "Local data");
         ui.add_space(13.);
         ui.horizontal_wrapped(|ui| {

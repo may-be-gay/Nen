@@ -44,8 +44,12 @@ mod network_settings;
 mod preferences;
 #[path = "preparation.rs"]
 mod preparation;
+#[path = "profile_access.rs"]
+mod profile_access;
 #[path = "schedule.rs"]
 pub(crate) mod schedule;
+#[path = "settings_search.rs"]
+mod settings_search;
 #[path = "shelves.rs"]
 mod shelves;
 #[path = "source_switch.rs"]
@@ -230,6 +234,7 @@ pub struct App {
     _lock: File,
     lib: Library,
     profiles: crate::library::Profiles,
+    gate: profile_access::Gate,
     accounts: accounts::Accounts,
     offline: catalog::offline::Store,
     next_catalog_check: Instant,
@@ -287,6 +292,7 @@ pub struct App {
     dialog: Option<Dialog>,
     return_focus: Option<egui::Id>,
     tab: &'static str,
+    find_setting: settings_search::Search,
     changes: changelog::History,
     discover: discover::Discover,
     trending: Arc<Vec<Anime>>,
@@ -351,6 +357,7 @@ impl App {
             phone: Default::default(),
             offline: catalog::offline::Store::new(&root),
             next_catalog_check: Instant::now(),
+            gate: profile_access::Gate::load(&root, &profiles),
             root,
             parent,
             repaint: Context::default(),
@@ -416,6 +423,7 @@ impl App {
             dialog: None,
             return_focus: None,
             tab: "App",
+            find_setting: Default::default(),
             changes: Default::default(),
             discover: Default::default(),
             trending: Default::default(),
@@ -468,39 +476,49 @@ impl App {
         a.work(ctx, move || {
             Msg::StreamCleanup(cleanup.run(&root, previous))
         });
-        if let Some(path) = std::env::args_os()
-            .nth(1)
-            .filter(|arg| arg != "--updated")
-            .map(PathBuf::from)
+        if !a.gate.locked() {
+            a.start_profile(ctx, true);
+        }
+        a
+    }
+    fn start_profile(&mut self, ctx: &Context, initial: bool) {
+        if initial
+            && let Some(path) = std::env::args_os()
+                .nth(1)
+                .filter(|arg| arg != "--updated")
+                .map(PathBuf::from)
         {
             if path.is_file() && crate::library::is_video(&path) {
-                a.page = "Local files".into();
-                a.play(Item::Local(path.clone()), path.as_os_str());
+                self.page = "Local files".into();
+                self.play(Item::Local(path.clone()), path.as_os_str());
             } else {
-                a.notice = "Select an existing video file.".into();
+                self.notice = "Select an existing video file.".into();
             }
         }
-        if let Ok(bytes) = fs::read(a.root.join("friends.json"))
+        if let Ok(bytes) = fs::read(self.root.join("friends.json"))
             && let Ok((user, friends)) =
                 serde_json::from_slice::<(String, crate::social::Friends)>(&bytes)
-            && user == a.lib.public_user
+            && user == self.lib.public_user
         {
-            a.friends = friends;
+            self.friends = friends;
         }
-        if !a.lib.public_user.is_empty() && !a.lib.private && crate::network::status().is_ok() {
-            a.refresh_friends(ctx);
+        if !self.lib.public_user.is_empty() && !self.lib.private && crate::network::status().is_ok()
+        {
+            self.refresh_friends(ctx);
         }
-        if a.playing.is_none() && !chrome::reduced_motion() {
-            a.startup_time = Some(ctx.input(|i| i.time));
+        if self.playing.is_none() && !chrome::reduced_motion() {
+            self.startup_time = Some(ctx.input(|i| i.time));
         }
-        a.refresh_home(ctx);
-        a.scan(ctx);
-        a
+        self.refresh_home(ctx);
+        self.scan(ctx);
     }
     fn work(&self, ctx: &Context, f: impl FnOnce() -> Msg + Send + 'static) {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        // A guest can leave while an image or metadata request is still writing.
+        let guest_data = self.gate.guest_data();
         thread::spawn(move || {
+            let _data = guest_data;
             let msg = f();
             let _ = tx.send(msg);
             ctx.request_repaint();
@@ -3100,6 +3118,12 @@ impl App {
         let lib = Library::read(&Profiles::path(&self.root, id))?;
         profiles.active = id;
         profiles.save(&self.root)?;
+        // Text fields retain undo, selection and scroll state under their widget IDs.
+        ctx.memory_mut(|m| m.data.clear());
+        self.find_setting = Default::default();
+        self.new_list.clear();
+        self.source_query.clear();
+        self.toast = None;
         self.together = Default::default();
         self.return_focus = None;
         self.group = Default::default();
@@ -3216,21 +3240,6 @@ impl eframe::App for App {
         {
             window.apply(self.parent, false);
         }
-        self.desktop_zoom(ctx);
-        self.network_tick(ctx);
-        self.schedule_tick(ctx);
-        if take_reload(ctx) {
-            self.reload(ctx);
-        }
-        self.accounts.cancel_if_private(self.lib.private);
-        self.tick(ctx);
-        self.sample_watch_time();
-        self.account_tick(ctx);
-        self.update_tick(ctx);
-        self.session_tick(ctx);
-        self.companion_tick(ctx);
-        self.phone_tick(ctx);
-        self.discord_tick(ctx);
         if self.lib.system_theme {
             self.lib.light = ctx.input(|i| i.raw.system_theme == Some(egui::Theme::Light));
         }
@@ -3304,6 +3313,24 @@ impl eframe::App for App {
             };
             ctx.set_visuals(visual);
         }
+        if self.access_screen(ctx) {
+            return;
+        }
+        self.desktop_zoom(ctx);
+        self.network_tick(ctx);
+        self.schedule_tick(ctx);
+        if take_reload(ctx) {
+            self.reload(ctx);
+        }
+        self.accounts.cancel_if_private(self.lib.private);
+        self.tick(ctx);
+        self.sample_watch_time();
+        self.account_tick(ctx);
+        self.update_tick(ctx);
+        self.session_tick(ctx);
+        self.companion_tick(ctx);
+        self.phone_tick(ctx);
+        self.discord_tick(ctx);
         if self.download_window(ctx) {
             return;
         }
@@ -3475,7 +3502,7 @@ impl eframe::App for App {
         self.closing = Default::default();
         self.remember_window();
         if let Some(window) = self.normal_window {
-            let _ = window.save(&self.root);
+            let _ = window.save(self.window_data_root());
         }
         self.stop();
         self.torrent = None;

@@ -66,6 +66,7 @@ impl App {
         self.dismiss_search();
         self.shortcuts = Default::default();
         if dialog == Dialog::Settings {
+            self.find_setting = Default::default();
             self.network.open(self.profiles.network.clone());
         }
         self.delete_profile = None;
@@ -372,6 +373,9 @@ impl App {
                     self.play(video, path.as_os_str());
                     return;
                 }
+                if dialog == Dialog::Settings {
+                    self.settings_input(ui, x);
+                }
                 let close_button = ui
                     .interact(x, id.with("close"), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -493,6 +497,8 @@ impl App {
                             }
                             if let Some(index) = next {
                                 self.shortcuts = Default::default();
+                                self.find_setting = Default::default();
+                                settings_search::reset(ctx);
                                 self.tab = tabs[index];
                                 buttons[index].request_focus();
                                 buttons[index].scroll_to_me(None);
@@ -559,7 +565,10 @@ impl App {
                 if tabbed {
                     scroll = scroll.scroll_bar_rect(body.shrink2(vec2(0., 12.)));
                 }
-                if editor {
+                if dialog == Dialog::Settings && !self.find_setting.query.trim().is_empty() {
+                    scroll = scroll.id_salt("found settings");
+                }
+                if editor || matches!(dialog, Dialog::Panel(_)) {
                     scroll = scroll.id_salt((dialog, &self.page));
                 }
                 if finding {
@@ -597,6 +606,9 @@ impl App {
                             | Dialog::Sources => self.source_picker(ui, dialog),
                             Dialog::Help => self.help_tab(ui, compact_help),
                             Dialog::Panel(panel) => close |= self.panel_contents(ui, panel),
+                            Dialog::Settings if !self.find_setting.query.trim().is_empty() => {
+                                self.settings_results(ui)
+                            }
                             Dialog::Settings => self.settings_tab(ui),
                             Dialog::Shelves => self.shelves_tab(ui),
                             Dialog::Watch => close |= self.watch_contents(ui),
@@ -758,6 +770,60 @@ impl App {
         }
     }
 
+    fn display_options(&mut self, ui: &mut Ui) {
+        panels::heading(ui, "Display");
+        ui.add_space(4.);
+        self.dirty |= switch(ui, "Compact view", &mut self.lib.compact);
+        self.dirty |= switch(ui, "Episode names", &mut self.lib.episode_names);
+        for (name, hidden) in [
+            ("AniList link", &mut self.lib.hide_anilist),
+            ("MyAnimeList link", &mut self.lib.hide_mal),
+        ] {
+            let mut visible = !*hidden;
+            if switch(ui, name, &mut visible) {
+                *hidden = !visible;
+                self.dirty = true;
+            }
+        }
+    }
+    fn privacy_options(&mut self, ui: &mut Ui) {
+        panels::heading(ui, "Privacy & content");
+        ui.add_space(4.);
+        if !self.gate.is_guest() && switch(ui, "Private session", &mut self.lib.private) {
+            self.change_search_privacy(ui.ctx());
+            self.playback = Default::default();
+            self.dirty = true;
+            if let Some(p) = &mut self.playing {
+                p.private |= self.lib.private;
+            }
+        }
+        self.dirty |= switch(
+            ui,
+            "Share activity on Discord",
+            &mut self.lib.discord_presence,
+        );
+        self.dirty |= switch(
+            ui,
+            "Blur unwatched episode images",
+            &mut self.lib.blur_unwatched,
+        );
+        if switch_response(ui, "Spoiler protection", &mut self.lib.spoiler_protection)
+            .on_hover_text("Hide unwatched episode titles, descriptions and future season artwork.")
+            .changed()
+        {
+            self.local_shelves.clear();
+            self.dirty = true;
+        }
+        if switch(ui, "Show NSFW content", &mut self.lib.show_adult) {
+            self.dirty = true;
+            self.refresh_home(ui.ctx());
+            if self.catalog_id > 0 {
+                self.pageno = 1;
+                self.load_catalog(ui.ctx());
+            }
+        }
+    }
+
     pub(super) fn appearance(&mut self, ui: &mut Ui) {
         ui.label(egui::RichText::new("Appearance").font(chrome::bold(11.5)));
         let theme = if self.lib.system_theme {
@@ -785,73 +851,75 @@ impl App {
     }
 
     fn settings_tab(&mut self, ui: &mut Ui) {
+        settings_search::anchor(
+            ui,
+            match self.tab {
+                "App" => "network",
+                "Local files" => "local",
+                "Player" => "audio",
+                "Storage" => "downloads",
+                "Subtitles" => "subtitle",
+                "Shortcuts" => "shortcuts",
+                "Account" => "profiles",
+                _ => "changes",
+            },
+        );
         match self.tab {
             "App" => {
                 ui.add_space(4.);
-                self.network_settings(ui);
+                if self.gate.is_guest() {
+                    self.guest_settings(ui);
+                } else {
+                    self.network_settings(ui);
+                }
                 ui.add_space(9.);
-                self.auto_updates_switch(ui);
-                if switch(ui, "Show NSFW content", &mut self.lib.show_adult) {
-                    self.dirty = true;
-                    self.refresh_home(ui.ctx());
-                    if self.catalog_id > 0 {
-                        self.pageno = 1;
-                        self.load_catalog(ui.ctx());
-                    }
+                ui.separator();
+                ui.add_space(9.);
+                if ui.available_width() >= 424. {
+                    ui.columns(2, |cols| {
+                        self.display_options(&mut cols[0]);
+                        self.privacy_options(&mut cols[1]);
+                    });
+                } else {
+                    self.display_options(ui);
+                    ui.add_space(8.);
+                    self.privacy_options(ui);
                 }
-                self.dirty |= switch(
-                    ui,
-                    "Show what I’m watching on Discord",
-                    &mut self.lib.discord_presence,
-                );
-                self.dirty |= switch(ui, "Use compact view", &mut self.lib.compact);
-                self.dirty |= switch(ui, "Show episode name", &mut self.lib.episode_names);
-                self.dirty |= switch(
-                    ui,
-                    "Blur unwatched episode images",
-                    &mut self.lib.blur_unwatched,
-                );
-                if switch_response(ui, "Spoiler protection", &mut self.lib.spoiler_protection)
-                    .on_hover_text(
-                        "Hide unwatched episode titles, descriptions and future season artwork.",
-                    )
-                    .changed()
-                {
-                    self.local_shelves.clear();
-                    self.dirty = true;
-                }
-                if switch(ui, "Private session", &mut self.lib.private) {
-                    self.change_search_privacy(ui.ctx());
-                    self.playback = Default::default();
-                    self.dirty = true;
-                    if let Some(p) = &mut self.playing {
-                        p.private |= self.lib.private;
-                    }
-                }
-                self.dirty |= switch(
-                    ui,
-                    "Hide Open on AniList button",
-                    &mut self.lib.hide_anilist,
-                );
-                self.dirty |= switch(
-                    ui,
-                    "Hide Open on MyAnimeList button",
-                    &mut self.lib.hide_mal,
-                );
                 ui.add_space(11.);
                 ui.separator();
                 ui.add_space(12.);
+                settings_search::anchor(ui, "advisory");
                 self.content_preferences(ui);
                 ui.add_space(11.);
                 ui.separator();
                 ui.add_space(12.);
                 if !self.lib.private {
+                    settings_search::anchor(ui, "phone");
                     self.phone_preferences(ui);
                     ui.add_space(11.);
                     ui.separator();
                     ui.add_space(12.);
                 }
-                self.update_actions(ui);
+                if !self.gate.is_guest() {
+                    settings_search::anchor(ui, "update");
+                    settings_search::anchor(ui, "uninstall");
+                    if ui.available_width() >= 452. {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 36.),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                self.auto_updates_switch(ui);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| self.update_actions(ui),
+                                );
+                            },
+                        );
+                    } else {
+                        self.auto_updates_switch(ui);
+                        self.update_actions(ui);
+                    }
+                }
             }
             "Account" => self.account_settings(ui),
             "Local files" => self.local_settings(ui),
@@ -999,6 +1067,22 @@ pub(super) fn switch(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
 }
 
 pub(super) fn switch_response(ui: &mut Ui, label: &str, value: &mut bool) -> egui::Response {
+    settings_search::anchor(
+        ui,
+        match label {
+            "Show NSFW content" => "adult",
+            "Share activity on Discord" => "discord",
+            "Compact view" => "compact",
+            "Episode names" => "names",
+            "Blur unwatched episode images" => "blur",
+            "Spoiler protection" => "spoilers",
+            "Private session" => "private",
+            "AniList link" => "links",
+            "Minimize to the system tray on close" => "tray",
+            "Quit Nen when all downloads finish" => "quit",
+            _ => label,
+        },
+    );
     let galley = ui.painter().layout(
         label.to_owned(),
         FontId::proportional(11.5),
