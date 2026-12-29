@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "grid.rs"]
+mod grid;
 use egui::{Align2, FontId, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use windows_sys::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
@@ -13,7 +16,7 @@ const MONTHS: [&str; 12] = [
 // A day is a local civil date, counted from Monday, Jan 1, 1601. Converting
 // each airing independently keeps both sides of a daylight saving change right.
 const TICKS: u64 = 10_000_000;
-const EPOCH: u64 = 11_644_473_600;
+pub(super) const EPOCH: u64 = 11_644_473_600;
 
 fn date(seconds: u64) -> Option<SYSTEMTIME> {
     let ticks = seconds.checked_mul(TICKS)?;
@@ -25,7 +28,7 @@ fn date(seconds: u64) -> Option<SYSTEMTIME> {
     (unsafe { FileTimeToSystemTime(&stamp, &mut utc) } != 0).then_some(utc)
 }
 
-fn local(seconds: u64) -> Option<(u64, String)> {
+pub(super) fn local(seconds: u64) -> Option<(u64, String)> {
     let utc = date(seconds.checked_add(EPOCH)?)?;
     let mut local = SYSTEMTIME::default();
     let mut wall = FILETIME::default();
@@ -49,77 +52,74 @@ fn label(day: u64) -> String {
     format!("{} {}", MONTHS[d.wMonth as usize - 1], d.wDay)
 }
 
-fn day_picker(ui: &mut Ui, today: u64, selected: &mut u64, counts: &[usize; 7]) {
-    let monday = today - today % 7;
-    let gap = if ui.available_width() > 480. { 8. } else { 3. };
-    let width = ((ui.available_width() - 6. * gap) / 7.).floor();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for (index, count) in counts.iter().enumerate() {
-            let day = monday + index as u64;
-            let Some(d) = date(day * DAY) else {
-                continue;
-            };
-            let (rect, response) = ui.allocate_exact_size(vec2(width, 62.), Sense::click());
-            let active = day == *selected;
-            let noun = if *count == 1 { "episode" } else { "episodes" };
-            let caption = format!("{} {}, {count} {noun}", DAYS[index], label(day));
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, &caption)
-            });
-            let hover = chrome::transition(
-                ui.ctx(),
-                response.id.with("day"),
-                active || response.hovered() || response.has_focus(),
-                0.12,
-            );
-            let palette = ui.visuals();
-            let muted = palette.weak_text_color();
-            let fg = palette.text_color();
-            let accent = palette.hyperlink_color;
-            let p = ui.painter();
-            p.rect(
-                rect,
-                4.,
-                palette.widgets.hovered.bg_fill.gamma_multiply(hover),
-                if active {
-                    Stroke::new(1_f32, accent)
-                } else {
-                    palette.window_stroke
-                },
-                StrokeKind::Inside,
-            );
-            let c = rect.center();
-            p.text(
-                c - vec2(0., 15.),
-                Align2::CENTER_CENTER,
-                if day == today && width > 45. {
-                    "Today"
-                } else {
-                    DAYS[index]
-                },
-                FontId::proportional(11.),
-                muted.lerp_to_gamma(fg, hover),
-            );
-            p.text(
-                c + vec2(0., 3.),
-                Align2::CENTER_CENTER,
-                d.wDay,
-                chrome::bold(16.),
-                if day == today { accent } else { fg },
-            );
-            if *count != 0 {
-                p.circle_filled(c + vec2(0., 21.), 2., accent);
-            }
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(caption)
-                .clicked()
-            {
-                *selected = day;
-            }
-        }
-    });
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+pub(super) fn civil_day(year: u16, month: u16, day: u16) -> Option<u64> {
+    let wall = SYSTEMTIME {
+        wYear: year,
+        wMonth: month,
+        wDay: day,
+        ..Default::default()
+    };
+    let mut stamp = FILETIME::default();
+    if unsafe { SystemTimeToFileTime(&wall, &mut stamp) } == 0 {
+        return None;
+    }
+    Some(((u64::from(stamp.dwHighDateTime) << 32) | u64::from(stamp.dwLowDateTime)) / TICKS / DAY)
+}
+
+fn period(day: u64, annual: bool) -> Span {
+    // Navigation only passes days in the range of AniList's Unix timestamps.
+    let wall = date(day * DAY).unwrap();
+    let (y, m) = (wall.wYear, if annual { 1 } else { wall.wMonth });
+    let (next_y, next_m) = if annual || m == 12 {
+        (y + 1, 1)
+    } else {
+        (y, m + 1)
+    };
+    Span {
+        first: civil_day(y, m, 1).unwrap(),
+        end: civil_day(next_y, next_m, 1).unwrap(),
+    }
+}
+
+struct Slot {
+    id: u64,
+    airing: Option<Airing>,
+    clock: String,
+}
+
+type Days = BTreeMap<u64, Vec<Slot>>;
+
+// A view only changes on navigation, catalog edits, or a schedule response.
+// Hover animations can reuse the local dates and poster metadata.
+pub(super) struct CalendarData {
+    span: Span,
+    days: Days,
+    titles: BTreeMap<u64, Anime>,
+    stale: bool,
+    empty: bool,
+}
+
+fn month_name(month: u16) -> &'static str {
+    MONTH_NAMES[month as usize - 1]
+}
+
+fn heading(ui: &mut Ui, s: impl Into<String>) {
+    ui.label(RichText::new(s).font(chrome::bold(18.)));
 }
 
 fn bell(ui: &mut Ui, rect: Rect, id: egui::Id, kind: Option<Kind>) -> Option<Option<Kind>> {
@@ -167,24 +167,100 @@ fn bell(ui: &mut Ui, rect: Rect, id: egui::Id, kind: Option<Kind>) -> Option<Opt
     menu.show(egui::Popup::menu(&response), Some("Remind me about"))
 }
 
-fn line(ui: &Ui, x: f32, y: f32, width: f32, text: &str, font: FontId, color: Color32) {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
-    job.wrap.max_width = width.max(1.);
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    let galley = ui.painter().layout_job(job);
-    ui.painter()
-        .galley(pos2(x, y - galley.size().y * 0.5), galley, color);
-}
-
 impl App {
-    fn week_row(&mut self, ui: &mut Ui, a: &Anime, slot: Option<(Airing, &str)>, time: u64) {
+    fn calendar_days(&mut self, span: Span) -> Arc<CalendarData> {
+        if let Some(display) = &self.schedule.display
+            && display.span == span
+        {
+            return display.clone();
+        }
+        let mut days = Days::new();
+        let mut titles = BTreeMap::new();
+        let mut stale = false;
+        let shows = self.followed(true);
+        let empty = shows.is_empty();
+        for (&id, &anime) in &shows {
+            let page = self.schedule.for_span(span, id);
+            stale |= page.is_some_and(|c| c.failed);
+            let cache = page
+                .filter(|c| !c.rows.is_empty() || !c.failed)
+                .or_else(|| self.schedule.cache.get(&id));
+            let reminder = (!self.lib.private)
+                .then(|| self.lib.reminders.get(&id))
+                .flatten();
+            let mut rows = airings(anime, cache, reminder);
+            // When switching from month to year, keep the dates already shown
+            // until the response for the whole year arrives.
+            if page.is_none_or(|p| p.failed) && span.end - span.first > 31 {
+                let mut seen: HashSet<_> = rows.iter().map(|r| r.episode).collect();
+                for (month, cache) in &self.schedule.pages {
+                    if span.contains(month.first)
+                        && month.end <= span.end
+                        && let Some(c) = cache.get(&id)
+                    {
+                        rows.extend(c.rows.iter().copied().filter(|r| seen.insert(r.episode)));
+                    }
+                }
+            }
+            // A premiere may have a known date but no time, particularly for a
+            // film. Never infer a time or use a date-only entry for a reminder.
+            if let Some([y, m, d]) = anime.premiere
+                && let Some(day) = civil_day(y, m, d)
+                && span.contains(day)
+                && !rows.iter().any(|r| r.episode == 1)
+            {
+                days.entry(day).or_default().push(Slot {
+                    id,
+                    airing: None,
+                    clock: String::new(),
+                });
+            }
+            for row in rows {
+                if let Some((day, clock)) = local(row.airing_at)
+                    && span.contains(day)
+                {
+                    days.entry(day).or_default().push(Slot {
+                        id,
+                        airing: Some(row),
+                        clock,
+                    });
+                }
+            }
+        }
+        for slots in days.values_mut() {
+            slots.sort_by_key(|s| {
+                (
+                    s.airing.map(|a| a.airing_at),
+                    s.id,
+                    s.airing.map(|a| a.episode),
+                )
+            });
+            for s in slots.iter() {
+                titles.entry(s.id).or_insert_with(|| shows[&s.id].clone());
+            }
+        }
+        let display = Arc::new(CalendarData {
+            span,
+            days,
+            titles,
+            stale,
+            empty,
+        });
+        self.schedule.display = Some(display.clone());
+        display
+    }
+
+    fn release_row(&mut self, ui: &mut Ui, a: &Anime, slot: Option<&Slot>, time: u64) {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.), Sense::hover());
         if !ui.is_rect_visible(rect) {
             return;
         }
         let enabled = self.can_remind(a);
-        let id = ui.make_persistent_id(("airing", a.id, slot.map(|(row, _)| row.episode)));
+        let id = ui.make_persistent_id((
+            "airing",
+            a.id,
+            slot.map(|s| s.airing.map(|row| row.episode)),
+        ));
         let mut content = rect;
         if enabled {
             content.max.x -= 48.;
@@ -213,7 +289,12 @@ impl App {
             .flatten();
         let kind = remind.map(|r| r.kind);
         let mut hidden = self.lib.private;
-        let detail = if let Some((air, clock)) = slot {
+        let detail = if let Some(Slot {
+            airing: Some(air),
+            clock,
+            ..
+        }) = slot
+        {
             let future = air.airing_at > time;
             hidden |= self.lib.spoiler_protection && future;
             painter.text(
@@ -251,6 +332,15 @@ impl App {
                 detail.push_str(name);
             }
             detail
+        } else if slot.is_some() {
+            hidden |= self.lib.spoiler_protection && a.airing_status == "NOT_YET_RELEASED";
+            chrome::icon(ui, "Calendar", pos2(x + 16., y), muted);
+            x += 60.;
+            if a.format == "MOVIE" {
+                "Film release".to_owned()
+            } else {
+                "Premiere".to_owned()
+            }
         } else if let Some(reminder) = remind {
             hidden |= self.lib.spoiler_protection && a.airing_status == "NOT_YET_RELEASED";
             let next = reminder
@@ -281,17 +371,20 @@ impl App {
             }
             x += 48.;
         }
-        let width = content.right() - x - 5.;
-        line(ui, x, y - 10., width, &a.title, chrome::bold(13.), fg);
-        line(
+        let top = Rect::from_min_max(pos2(x, y - 20.), pos2(content.right() - 5., y));
+        let short = chrome::text_line(ui, top, &a.title, chrome::bold(13.), fg);
+        let clipped = chrome::text_line(
             ui,
-            x,
-            y + 10.,
-            width,
+            top.translate(vec2(0., 20.)),
             &detail,
             FontId::proportional(11.5),
             muted,
         );
+        let response = if short || clipped {
+            response.on_hover_text(format!("{}\n{detail}", a.title))
+        } else {
+            response
+        };
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &a.title));
         if response
@@ -299,7 +392,10 @@ impl App {
             .clicked()
         {
             self.select(a.clone());
-            if let Some((row, _)) = slot.filter(|(row, _)| row.airing_at <= time) {
+            if let Some(row) = slot
+                .and_then(|s| s.airing)
+                .filter(|row| row.airing_at <= time)
+            {
                 self.show_all_episodes = row.episode > 50;
                 self.episode_data.scroll_to = Some(row.episode);
             }
@@ -316,21 +412,203 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn this_week(&mut self, ui: &mut Ui) {
+    fn agenda(&mut self, ui: &mut Ui, data: &CalendarData, time: u64, today: u64) {
+        let span = data.span;
+        let days = &data.days;
+        let selected = self.schedule.selected.filter(|day| span.contains(*day));
+        let any_future = days.range(today..).next().is_some();
+        let title = match selected {
+            Some(day) => format!("{}, {}", DAYS[(day % 7) as usize], label(day)),
+            None if span.contains(today) && any_future => "Coming up".to_string(),
+            None if span.contains(today) && !days.is_empty() => "Recently aired".to_string(),
+            None => "Releases".to_string(),
+        };
+        ui.horizontal(|ui| {
+            ui.set_min_height(29.);
+            ui.label(RichText::new(title).font(chrome::bold(16.)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if selected.is_some() {
+                    if chrome::quiet_button(ui, "All dates", false) {
+                        self.schedule.selected = None;
+                    }
+                } else {
+                    ui.label(RichText::new("Local time").weak().size(11.5))
+                        .on_hover_text("Air times can differ from release times.");
+                }
+            });
+        });
+        ui.add_space(5.);
+        let mut dates: Vec<_> = days
+            .keys()
+            .copied()
+            .filter(|d| selected.is_none_or(|s| s == *d))
+            .collect();
+        if span.contains(today) {
+            dates.sort_by_key(|&d| (d < today, d.abs_diff(today)));
+        }
+        if dates.is_empty() {
+            let hint = if data.empty {
+                "Add a series to Continue watching or Watch Later."
+            } else if self.schedule.worker.is_some() && days.is_empty() {
+                "Checking release dates"
+            } else if selected.is_some() {
+                "No releases scheduled for this day."
+            } else {
+                "No known releases this month."
+            };
+            ui.label(RichText::new(hint).size(12.).weak());
+            return;
+        }
+        let mut earlier = false;
+        for day in dates {
+            if selected.is_none() {
+                if day < today && !earlier && any_future {
+                    ui.add_space(14.);
+                    ui.label(RichText::new("Earlier this month").font(chrome::bold(15.)));
+                    earlier = true;
+                }
+                let date = if day == today {
+                    "Today".into()
+                } else {
+                    format!("{}, {}", DAYS[(day % 7) as usize], label(day))
+                };
+                ui.add_space(6.);
+                ui.label(
+                    RichText::new(date)
+                        .color(ui.visuals().hyperlink_color)
+                        .font(chrome::bold(12.)),
+                );
+                ui.add_space(3.);
+            }
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                for slot in &days[&day] {
+                    self.release_row(ui, &data.titles[&slot.id], Some(slot), time);
+                }
+            });
+        }
+    }
+
+    fn calendar_header(&mut self, ui: &mut Ui, today: u64, reminders: usize, time: u64) {
+        let annual = self.schedule.annual;
+        let anchor = self.schedule.anchor.unwrap_or(today);
+        let view = period(anchor, annual);
+        let d = date(anchor * DAY).unwrap();
+        let year = d.wYear;
+        let title = if annual {
+            year.to_string()
+        } else {
+            format!("{} {year}", month_name(d.wMonth))
+        };
+        let width = ui.available_width();
+        let (prev, next) = if annual {
+            ("Previous year", "Next year")
+        } else {
+            ("Previous month", "Next month")
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(7., 8.);
+            let left = ui.cursor().left();
+            heading(ui, title);
+            // Keep the arrow targets fixed when a shorter month name appears.
+            let reserve = if !annual && width >= 385. { 145. } else { 0. };
+            ui.add_space((left + reserve - ui.cursor().left()).max(4.));
+            if chrome::square_sized(
+                ui,
+                "Previous",
+                prev,
+                year > 1970 || (!annual && d.wMonth > 1),
+                30.,
+            )
+            .clicked()
+            {
+                self.schedule.anchor = Some(view.first - 1);
+                self.schedule.selected = None;
+            }
+            if chrome::square_sized(
+                ui,
+                "Next",
+                next,
+                year < 2037 || (!annual && d.wMonth < 12),
+                30.,
+            )
+            .clicked()
+            {
+                self.schedule.anchor = Some(view.end);
+                self.schedule.selected = None;
+            }
+            ui.add_space(6.);
+            if chrome::quiet_button(ui, "Today", false) {
+                self.schedule.today();
+                self.schedule.selected = Some(today);
+            }
+            let actions = |ui: &mut Ui| {
+                if self
+                    .schedule
+                    .worker
+                    .as_ref()
+                    .is_some_and(|w| w.browse == Some(view))
+                {
+                    let (r, response) = ui.allocate_exact_size(vec2(31., 31.), Sense::hover());
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        dialogs::loading_marker(ui.ctx()),
+                        chrome::bold(14.),
+                        ui.visuals().weak_text_color(),
+                    );
+                    response.on_hover_text("Checking release dates");
+                } else if !self.lib.private
+                    && chrome::square_sized(
+                        ui,
+                        "Refresh",
+                        "Refresh calendar",
+                        self.schedule.worker.is_none() && time >= self.schedule.refresh_at,
+                        31.,
+                    )
+                    .clicked()
+                {
+                    self.schedule.refresh_at = time + 30;
+                    self.schedule.next_poll = 0;
+                    for (s, page) in &mut self.schedule.pages {
+                        if s.first <= view.first && s.end >= view.end {
+                            for cached in page.values_mut() {
+                                cached.attempted = 0;
+                            }
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
+                for (is_year, name) in [(true, "Year"), (false, "Month")] {
+                    if library_tools::filter(ui, name, None, annual == is_year).clicked() {
+                        self.schedule.annual = is_year;
+                    }
+                }
+                if reminders > 0
+                    && chrome::quiet_button(ui, &format!("Reminders ({reminders})"), false)
+                {
+                    self.schedule.reminders = true;
+                }
+            };
+            let need = if reminders > 0 { 325. } else { 198. };
+            if ui.available_size_before_wrap().x < need {
+                ui.end_row();
+            }
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_size_before_wrap().x.min(width), 33.),
+                egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                actions,
+            );
+        });
+        ui.add_space(14.);
+    }
+
+    pub(in crate::app) fn release_calendar(&mut self, ui: &mut Ui) {
         let time = now();
         let Some((today, _)) = local(time) else {
             ui.weak("Local time is unavailable.");
             return;
         };
-        let monday = today - today % 7;
-        let frame = ui.ctx().cumulative_frame_nr();
-        if self.schedule.last_frame.is_none_or(|n| frame > n + 1) {
-            self.schedule.next_poll = 0;
-            ui.ctx().request_repaint();
-        }
-        self.schedule.last_frame = Some(frame);
-        self.schedule.visible = true;
-        ui.set_max_width(ui.available_width().min(800.));
         let mut reminders: Vec<_> = self
             .lib
             .reminders
@@ -338,120 +616,93 @@ impl App {
             .filter(|r| !self.lib.private && public(&self.lib, &r.anime))
             .map(|r| r.anime.id)
             .collect();
-        if reminders.is_empty() {
-            self.schedule.reminders = false;
-        }
-        let managing = self.schedule.reminders;
-        let narrow = ui.available_width() < 450.;
-        ui.horizontal(|ui| {
-            let title = if managing {
-                "Reminders".to_owned()
-            } else {
-                format!("{} – {}", label(monday), label(monday + 6))
-            };
-            ui.label(RichText::new(title).font(chrome::bold(if narrow { 13. } else { 17. })));
-            if !narrow && !managing {
-                ui.weak("Local time")
-                    .on_hover_text("Air times can differ from release times.");
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.lib.private
-                    && !managing
-                    && !narrow
-                    && chrome::square(
-                        ui,
-                        "Refresh",
-                        "Refresh schedule",
-                        self.schedule.worker.is_none() && time >= self.schedule.refresh_at,
-                    )
-                    .clicked()
-                {
-                    self.schedule.refresh_at = time + 30;
-                    self.schedule.next_poll = 0;
-                    for cached in self.schedule.cache.values_mut() {
-                        cached.attempted = 0;
-                    }
-                    ui.ctx().request_repaint();
-                }
-                if !reminders.is_empty() {
-                    let button = if managing {
-                        "Back to week".into()
-                    } else {
-                        format!("Reminders ({})", reminders.len())
-                    };
-                    if chrome::quiet_button(ui, &button, false) {
-                        self.schedule.reminders = !managing;
-                    }
+        self.schedule.reminders &= !reminders.is_empty();
+        if self.schedule.reminders {
+            ui.horizontal_wrapped(|ui| {
+                heading(ui, "Reminders");
+                if chrome::quiet_button(ui, "Back to calendar", false) {
+                    self.schedule.reminders = false;
                 }
             });
-        });
-        ui.add_space(12.);
-        if managing {
-            ui.weak("Nen checks for new releases while it’s open or in the system tray.");
-            ui.add_space(10.);
+            ui.add_space(12.);
             reminders.sort_by_cached_key(|id| self.lib.reminders[id].anime.title.to_lowercase());
             for id in reminders {
                 let a = self.lib.reminders[&id].anime.clone();
-                self.week_row(ui, &a, None, time);
+                self.release_row(ui, &a, None, time);
             }
             return;
         }
-
-        let shows = self.followed(true);
-        let mut counts = [0; 7];
-        let mut week = Vec::new();
-        let mut stale = false;
-        for (&id, &anime) in &shows {
-            let cache = self.schedule.cache.get(&id);
-            stale |= cache.is_some_and(|c| c.failed);
-            let reminder = (!self.lib.private)
-                .then(|| self.lib.reminders.get(&id))
-                .flatten();
-            for row in airings(anime, cache, reminder) {
-                if let Some((day, clock)) = local(row.airing_at)
-                    && (monday..monday + 7).contains(&day)
-                {
-                    counts[(day - monday) as usize] += 1;
-                    week.push((day, row, clock));
-                }
-            }
+        let header = ui.next_widget_position();
+        let previous_day = self.schedule.selected;
+        self.calendar_header(ui, today, reminders.len(), time);
+        let anchor = self.schedule.anchor.unwrap_or(today);
+        let span = period(anchor, self.schedule.annual);
+        let frame = ui.ctx().cumulative_frame_nr();
+        let changed = self.schedule.visible_span != Some(span);
+        if changed || self.schedule.last_frame.is_none_or(|n| frame > n + 1) {
+            self.schedule.next_poll = 0;
+            ui.ctx().request_repaint();
         }
-        let mut day = self
-            .schedule
-            .selected
-            .filter(|d| (monday..monday + 7).contains(d))
-            .unwrap_or(today);
-        day_picker(ui, today, &mut day, &counts);
-        let rows = {
-            week.retain(|(d, ..)| *d == day);
-            week.sort_by_key(|(_, r, _)| (r.airing_at, r.media_id, r.episode));
-            week.into_iter()
-                .map(|(_, r, c)| (shows[&r.media_id].clone(), r, c))
-                .collect::<Vec<_>>()
-        };
-        let empty = shows.is_empty();
-        self.schedule.selected = (day != today).then_some(day);
-        ui.add_space(16.);
+        self.schedule.last_frame = Some(frame);
+        self.schedule.visible_span = Some(span);
+        self.schedule.visible = true;
+        let data = self.calendar_days(span);
         if self.lib.private {
-            ui.weak("Private mode uses saved air times and pauses reminders.");
-        } else if crate::network::status().is_err() || stale {
-            ui.weak("Could not refresh all air times. Showing saved times.");
+            ui.weak("Private mode · Saved dates only");
+        } else if crate::network::status().is_err() || data.stale {
+            ui.weak("Some release dates could not be refreshed.");
         }
-        if rows.is_empty() {
-            if empty {
-                ui.weak("Add a series to Watching or Planning to see its air times.");
-            } else if self.schedule.worker.is_some() && self.schedule.cache.is_empty() {
-                ui.weak("Checking air times");
-            } else {
-                ui.weak(format!("No episodes scheduled for {}.", label(day)));
+        if self.schedule.annual {
+            if data.empty {
+                ui.weak("Add a series to Continue watching or Watch Later.");
             }
-        } else {
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.;
-                for (a, slot, clock) in rows {
-                    self.week_row(ui, &a, Some((slot, &clock)), time);
-                }
+            let year = date(anchor * DAY).unwrap().wYear;
+            if let Some((day, shown)) = grid::year_view(ui, year, today, &data) {
+                self.schedule.anchor = Some(day);
+                self.schedule.selected = shown.then_some(day);
+                self.schedule.annual = false;
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        let width = ui.available_width();
+        if width >= 790. {
+            let gap = 32.;
+            let left = (width * 0.56).floor().min(width - gap - 345.);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let grid = ui.vertical(|ui| {
+                    ui.set_width(left);
+                    self.month_grid(ui, &data, today);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(width - left - gap);
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    chrome::vertical_scroll()
+                        .id_salt(("releases", span.first, self.schedule.selected))
+                        .auto_shrink([false, true])
+                        .max_height(grid.response.rect.height())
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 10.).max(1.));
+                            self.agenda(ui, &data, time, today);
+                        });
+                });
             });
+        } else {
+            self.month_grid(ui, &data, today);
+            ui.add_space(18.);
+            let top = ui.next_widget_position();
+            self.agenda(ui, &data, time, today);
+            // In the stacked layout a selection may be below the fold.
+            // Only move for a new selection, never while browsing the results.
+            if let Some(day) = self.schedule.selected {
+                if span.contains(day) && (previous_day != Some(day) || changed) {
+                    let visible = (ui.cursor().top() - top.y).clamp(1., 190.);
+                    ui.scroll_to_rect(Rect::from_min_size(top, vec2(width, visible)), None);
+                }
+            } else if previous_day.is_some() {
+                ui.scroll_to_rect(Rect::from_min_size(header, vec2(width, 34.)), None);
+            }
         }
     }
 }

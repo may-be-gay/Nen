@@ -304,6 +304,23 @@ pub(super) fn friend_label(ui: &Ui, avatar: Rect, name: &str) {
     painter.galley(panel.min + vec2(9., 6.), text, ui.visuals().text_color());
 }
 
+pub(super) fn text_line(ui: &Ui, area: Rect, label: &str, font: FontId, color: Color32) -> bool {
+    let mut job = egui::text::LayoutJob::simple_singleline(label.into(), font, color);
+    job.wrap.max_width = area.width().max(1.);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let value = ui.painter().layout_job(job);
+    let clipped = value.elided;
+    ui.painter()
+        .with_clip_rect(ui.clip_rect().intersect(area))
+        .galley(
+            area.left_center() - vec2(0., value.size().y * 0.5),
+            value,
+            color,
+        );
+    clipped
+}
+
 pub(super) fn tab(ui: &mut Ui, label: &str, active: bool) -> bool {
     use egui::Sense;
     let text = ui.painter().layout_no_wrap(
@@ -884,7 +901,7 @@ impl App {
         };
         let width = ctx.content_rect().width();
         let short = ctx.content_rect().height() < 350.;
-        let (rail, padding) = if width < 535. {
+        let (rail, padding) = if width < 680. {
             (53., 7)
         } else if width <= 959. {
             (169., 11)
@@ -1006,7 +1023,8 @@ impl App {
         } else {
             match self.page.as_str() {
                 "Watch together" => (177., 0.),
-                "Lists" => (83., 138.),
+                "Lists" if self.on_my_lists() => (83., 138.),
+                "Lists" => (83., 18.),
                 "Browse" if self.discover.has_title => (169., 54.),
                 _ => (102., 54.),
             }
@@ -1084,7 +1102,7 @@ impl App {
         let area = Rect::from_center_size(r.right_center() - vec2(16.5, 0.), vec2(33., 33.));
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             match self.page.as_str() {
-                "Home" | "Lists" => {
+                "Home" | "Lists" if self.page == "Home" || self.on_my_lists() => {
                     if square(ui, "Shelves", "Edit shelves", true).clicked() {
                         self.open_dialog(Dialog::Shelves);
                     }
@@ -1099,7 +1117,7 @@ impl App {
                 }
             }
         });
-        if self.page == "Lists" {
+        if self.on_my_lists() {
             let pos = area.left_center() - vec2(46., 0.);
             if ui
                 .put(

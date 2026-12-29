@@ -15,6 +15,8 @@ use std::{
 };
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 
+const REQUEST_FAILED: &str = "Account request failed. Please try again later.";
+const INVALID_QUERY: &str = "AniList could not process the request.";
 const ANI: &str = "AniList";
 const MAL: &str = "MyAnimeList";
 const GRAPH: &str = "https://graphql.anilist.co";
@@ -35,7 +37,59 @@ struct Credentials {
     baseline: Option<WatchList>,
     #[serde(default)]
     favorites: HashSet<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    totals: Option<WatchTotals>,
 }
+
+// Provider totals are snapshots, not additional minutes for the local timer.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub(super) struct WatchTotals {
+    pub minutes: Option<u64>,
+    pub episodes: Option<u64>,
+    pub completed: Option<u64>,
+    pub score: Option<f64>,
+}
+
+impl WatchTotals {
+    fn anilist(viewer: &Value) -> Option<Self> {
+        let a = viewer.pointer("/statistics/anime")?.as_object()?;
+        Some(Self {
+            minutes: a.get("minutesWatched").and_then(Value::as_u64),
+            episodes: a.get("episodesWatched").and_then(Value::as_u64),
+            completed: a
+                .get("statuses")
+                .and_then(Value::as_array)
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row["status"] == "COMPLETED")
+                        .map_or(Some(0), |row| row["count"].as_u64())
+                }),
+            score: a
+                .get("meanScore")
+                .and_then(Value::as_f64)
+                .filter(|v| *v > 0.)
+                .map(|v| v / 10.),
+        })
+    }
+
+    fn mal(user: &Value) -> Option<Self> {
+        let a = user.get("anime_statistics")?.as_object()?;
+        Some(Self {
+            minutes: a
+                .get("num_days_watched")
+                .and_then(Value::as_f64)
+                .filter(|days| *days >= 0.)
+                .map(|days| (days * 1440.).round() as u64),
+            episodes: a.get("num_episodes").and_then(Value::as_u64),
+            completed: a.get("num_items_completed").and_then(Value::as_u64),
+            score: a
+                .get("mean_score")
+                .and_then(Value::as_f64)
+                .filter(|v| *v > 0.),
+        })
+    }
+}
+
 fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: bytes
@@ -299,13 +353,13 @@ fn parse_response(bytes: &[u8], url: &str) -> Result<Value> {
         Some(b"400") if url.ends_with("/oauth2/token") => {
             return Err("Sign-in expired. Disconnect and sign in again.".into());
         }
-        _ => return Err("Account request failed. Please try again later.".into()),
+        _ => return Err(REQUEST_FAILED.into()),
     }
     let v: Value = serde_json::from_slice(parts.next().unwrap_or_default())
         .map_err(|_| "Invalid account response.")?;
     if url == GRAPH {
         if !v["data"].is_object() || v["errors"].as_array().is_some_and(|a| !a.is_empty()) {
-            return Err("AniList could not process the request.".into());
+            return Err(INVALID_QUERY.into());
         }
         return Ok(v["data"].clone());
     }
@@ -573,7 +627,17 @@ struct Remote {
 }
 
 fn anilist_viewer(auth: &mut Credentials) -> Result<u64> {
-    let v = graph(&auth.token, "query {Viewer{id name}}", json!({}))?;
+    let v = graph(&auth.token,
+        "query {Viewer{id name statistics{anime{minutesWatched episodesWatched meanScore statuses{status count}}}}}",
+        json!({}),
+    ).or_else(|err| {
+        // An unavailable statistics field must not prevent normal list sync.
+        if matches!(err.as_str(), INVALID_QUERY | REQUEST_FAILED) {
+            graph(&auth.token, "query {Viewer{id name}}", json!({}))
+        } else {
+            Err(err)
+        }
+    })?;
     let name = v["Viewer"]["name"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -582,10 +646,42 @@ fn anilist_viewer(auth: &mut Credentials) -> Result<u64> {
         return Err("The connected account changed. Connect again.".into());
     }
     auth.user = name.to_string();
+    auth.totals = WatchTotals::anilist(&v["Viewer"]);
     v["Viewer"]["id"]
         .as_u64()
         .filter(|id| *id > 0)
         .ok_or_else(|| "Missing AniList viewer ID.".into())
+}
+
+fn mal_viewer(auth: &mut Credentials) -> Result<()> {
+    let user = request(
+        "https://api.myanimelist.net/v2/users/@me?fields=anime_statistics",
+        &auth.token,
+        "GET",
+        "",
+    )
+    .or_else(|err| {
+        if err == REQUEST_FAILED {
+            request(
+                "https://api.myanimelist.net/v2/users/@me",
+                &auth.token,
+                "GET",
+                "",
+            )
+        } else {
+            Err(err)
+        }
+    })?;
+    let name = user["name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Missing MyAnimeList viewer.")?;
+    if !auth.user.is_empty() && auth.user != name {
+        return Err("The connected account changed. Connect again.".into());
+    }
+    auth.user = name.to_owned();
+    auth.totals = WatchTotals::mal(&user);
+    Ok(())
 }
 
 // Some MAL entries cover more than one AniList title. A single episode
@@ -675,20 +771,7 @@ fn read_list(auth: &mut Credentials, provider: &str, cancel: &Cancel) -> Result<
             }
         }
     } else {
-        let user = request(
-            "https://api.myanimelist.net/v2/users/@me",
-            &auth.token,
-            "GET",
-            "",
-        )?;
-        let name = user["name"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or("Missing MyAnimeList viewer.")?;
-        if !auth.user.is_empty() && auth.user != name {
-            return Err("The connected account changed. Connect again.".into());
-        }
-        auth.user = name.to_owned();
+        mal_viewer(auth)?;
         for page in 0..100 {
             active(cancel)?;
             let v = request(
@@ -965,6 +1048,7 @@ const EDIT_WAIT: Duration = Duration::from_secs(12);
 const RETRY_WAIT: Duration = Duration::from_secs(60);
 const PERIOD: Duration = Duration::from_secs(300);
 struct Connected {
+    totals: Option<WatchTotals>,
     before_import: Option<Arc<HashSet<u64>>>,
     user: String,
     synced: u64,
@@ -974,8 +1058,9 @@ struct Connected {
     message: String,
 }
 impl Connected {
-    fn loaded(user: String, synced: u64, at: Instant) -> Self {
+    fn loaded(user: String, synced: u64, at: Instant, totals: Option<WatchTotals>) -> Self {
         Self {
+            totals,
             user,
             synced,
             due: at + OPEN_WAIT,
@@ -1036,6 +1121,14 @@ pub(super) struct Accounts {
 }
 
 impl Accounts {
+    pub(super) fn watch_totals(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&'static str, Option<WatchTotals>, u64)> + '_ {
+        self.users
+            .iter()
+            .map(|(&provider, user)| (provider, user.totals, user.synced))
+    }
+
     pub(super) fn library_imported(&mut self) {
         // Each connected provider must compare new backup entries before
         // normal sync resumes. Preserve the baseline for unrelated edits.
@@ -1077,7 +1170,7 @@ impl Accounts {
                     Ok(auth) if !auth.user.is_empty() && valid_token(&auth.token) => {
                         self.users.insert(
                             provider,
-                            Connected::loaded(auth.user, auth.synced, Instant::now()),
+                            Connected::loaded(auth.user, auth.synced, Instant::now(), auth.totals),
                         );
                     }
                     _ => {
@@ -1806,6 +1899,7 @@ fn authorize(
         renewed.synced = auth.synced;
         renewed.baseline = auth.baseline;
         renewed.favorites = auth.favorites;
+        renewed.totals = auth.totals;
         auth = renewed;
         // A renewal may invalidate the previous refresh token.
         auth.save(path)?;
@@ -1826,7 +1920,7 @@ fn current(changes: &[Change], entries: &BTreeMap<u64, Entry>, local: bool) -> b
 
 fn upload_changes(
     provider: &str,
-    auth: &Credentials,
+    auth: &mut Credentials,
     changes: &[Change],
     cancel: &Cancel,
 ) -> Result<usize> {
@@ -1837,6 +1931,19 @@ fn upload_changes(
             format!("Stopped after {sent} uploads. {e} Refresh before trying again.")
         })?;
         sent += 1;
+    }
+    if sent > 0 && auth.totals.is_some() {
+        // read_list captured the pre-upload totals. Refresh once per batch.
+        // A failed statistics lookup must not retry an accepted list edit.
+        active(cancel)?;
+        let refreshed = if provider == ANI {
+            anilist_viewer(auth).map(|_| ())
+        } else {
+            mal_viewer(auth)
+        };
+        if refreshed.is_err() {
+            auth.totals = None;
+        }
     }
     Ok(sent)
 }
@@ -1932,7 +2039,7 @@ fn perform(
                         .filter(|v| v.choice == Choice::Keep)
                         .count();
                 }
-                upload_changes(provider, &auth, &plan.uploads, &cancel)?;
+                upload_changes(provider, &mut auth, &plan.uploads, &cancel)?;
                 // A skipped MAL mapping is not a successful sync. Leave it
                 // eligible for the next poll if a mapping becomes available.
                 let baseline = auth.baseline.get_or_insert_with(WatchList::new);
@@ -1982,7 +2089,7 @@ fn perform(
             if provider == MAL {
                 verify_destinations(&mut uploads, &remote, &mal_ids, &cancel, false)?;
             }
-            let sent = upload_changes(provider, &auth, &uploads, &cancel)?;
+            let sent = upload_changes(provider, &mut auth, &uploads, &cancel)?;
             let merged = desired.is_none();
             if let Some(values) = desired {
                 auth.baseline
@@ -2025,7 +2132,7 @@ fn account_separator(ui: &mut Ui) {
     ui.add_space(20.);
 }
 
-fn sync_time(seconds: u64) -> Option<String> {
+pub(super) fn sync_time(seconds: u64) -> Option<String> {
     use windows_sys::Win32::{
         Foundation::{FILETIME, SYSTEMTIME},
         System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
@@ -2215,7 +2322,7 @@ fn review_merge(ui: &mut Ui, review: &mut Review, source: &str) {
                     let current = change
                         .there
                         .as_ref()
-                        .map(|e| describe_entry(e))
+                        .map(describe_entry)
                         .unwrap_or_else(|| "New entry".into());
                     ui.weak(
                         egui::RichText::new(format!(
@@ -2393,7 +2500,7 @@ impl App {
                 auth.save(&path)?;
                 self.accounts
                     .users
-                    .insert(provider, Connected::loaded(auth.user, 0, at));
+                    .insert(provider, Connected::loaded(auth.user, 0, at, auth.totals));
             }
             return Err("The local library changed. Refresh to compare again.".into());
         }
@@ -2422,7 +2529,8 @@ impl App {
             .accounts
             .users
             .entry(provider)
-            .or_insert_with(|| Connected::loaded(auth.user, auth.synced, at));
+            .or_insert_with(|| Connected::loaded(auth.user, auth.synced, at, auth.totals));
+        account.totals = auth.totals;
         if !matches!(result, Outcome::Favorites(_)) {
             account.completed(at, auth.synced);
         }
@@ -3012,7 +3120,6 @@ impl App {
     }
 
     pub(super) fn account_settings(&mut self, ui: &mut Ui) {
-        let ctx = &ui.ctx().clone();
         ui.spacing_mut().button_padding = egui::vec2(14., 9.);
         ui.spacing_mut().interact_size.y = 36.;
         ui.spacing_mut().item_spacing.y = 0.;
@@ -3097,45 +3204,6 @@ impl App {
                     Err(e) => self.notice = e.to_string(),
                 }
             }
-        });
-        ui.add_space(8.);
-        ui.spacing_mut().item_spacing.y = 8.;
-        ui.collapsing("Public list and friends", |ui| {
-            ui.label("Public AniList username");
-            if ui
-                .add(chrome::input(egui::TextEdit::singleline(
-                    &mut self.lib.public_user,
-                )))
-                .changed()
-            {
-                self.friends = Default::default();
-                self.dirty = true
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !self.friend_busy && !self.lib.public_user.trim().is_empty(),
-                        egui::Button::new("Refresh friends"),
-                    )
-                    .clicked()
-                {
-                    self.refresh_friends(ctx);
-                }
-                if ui
-                    .add_enabled(
-                        !self.list_busy && !self.lib.public_user.trim().is_empty(),
-                        egui::Button::new("Import missing titles"),
-                    )
-                    .clicked()
-                {
-                    self.list_busy = true;
-                    let user = self.lib.public_user.trim().to_owned();
-                    self.work(ctx, move || {
-                        let r = crate::social::list(&user);
-                        Msg::PublicList(user, r)
-                    });
-                }
-            });
         });
     }
     fn account_panel(&mut self, ui: &mut Ui, provider: &'static str) {

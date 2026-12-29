@@ -1,6 +1,6 @@
 use crate::{
     catalog::{Result, fetch, parse},
-    library::{Anime, Entry},
+    library::Anime,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,35 +26,6 @@ fn query(query: &str, vars: Value) -> Result<Value> {
             .into());
     }
     Ok(v["data"].clone())
-}
-pub fn list(user: &str) -> Result<Vec<Entry>> {
-    let v = query(
-        "query($user:String!){MediaListCollection(userName:$user,type:ANIME){lists{entries{status progress updatedAt media{id idMal title{romaji english} status coverImage{large} episodes format genres averageScore seasonYear description(asHtml:false)}}}}}",
-        json!({"user":user}),
-    )?;
-    let mut entries = BTreeMap::new();
-    for group in v["MediaListCollection"]["lists"]
-        .as_array()
-        .ok_or("No public list available")?
-    {
-        for row in group["entries"].as_array().into_iter().flatten() {
-            if let Some(a) = parse(&row["media"]) {
-                let count = row["progress"].as_u64().unwrap_or(0) as u32;
-                entries.insert(
-                    a.id,
-                    Entry {
-                        anime: a,
-                        status: row["status"].as_str().unwrap_or("").into(),
-                        progress: count,
-                        episode: count.saturating_add(1),
-                        updated: row["updatedAt"].as_u64().unwrap_or(0),
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-    }
-    Ok(entries.into_values().collect())
 }
 pub fn friends(user: &str) -> Result<Friends> {
     let id = query(

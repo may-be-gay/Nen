@@ -99,7 +99,7 @@ pub(crate) fn episode_alert(hwnd: isize) {
     for (dst, ch) in icon
         .szInfo
         .iter_mut()
-        .zip("A series you follow has a new release. See Lists > This week.".encode_utf16())
+        .zip("A series you follow has a new release. See Lists > Calendar.".encode_utf16())
     {
         *dst = ch;
     }

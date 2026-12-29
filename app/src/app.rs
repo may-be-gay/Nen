@@ -82,7 +82,6 @@ enum Msg {
     Account(&'static str, Result<accounts::AccountsResult>),
     DiscordInvite(String),
     SessionMedia(u64, Result<Anime>),
-    PublicList(String, Result<Vec<crate::library::Entry>>),
     Friends(String, Result<crate::social::Friends>),
     Home(u64, Result<Vec<Anime>>),
     Shelf(u64, String, u32, Result<Vec<Anime>>),
@@ -280,7 +279,6 @@ pub struct App {
     recovery: recovery::Recovery,
     friends: crate::social::Friends,
     friend_busy: bool,
-    list_busy: bool,
     dirty: bool,
     save_at: Instant,
 }
@@ -398,7 +396,6 @@ impl App {
             recovery: Default::default(),
             friends: Default::default(),
             friend_busy: false,
-            list_busy: false,
             dirty: false,
             save_at: Instant::now(),
         }
@@ -522,7 +519,7 @@ impl App {
     }
     // Reload data in place. Keep the window, filters, unsaved changes and video session.
     fn reload(&mut self, ctx: &Context) {
-        self.local_shelves.clear();
+        self.invalidate_lists();
         self.checked_titles.clear();
         self.failed.clear();
         if self.playing.is_none() && self.source_switch.is_none() && !chrome::reduced_motion() {
@@ -1286,14 +1283,22 @@ impl App {
         if !shelf.is_empty() {
             let dice_visible = !grid && !items.is_empty() && (shelf != "New episodes" || list);
             let custom = list && self.lib.lists.iter().any(|l| l == shelf);
+            let page_controls = !list || items.len() > page_size;
             let actions_width = if grid {
                 0.
             } else if list {
-                74. + if items.len() > page_size { 93. } else { 0. }
-                    + if custom { 175. } else { 0. }
+                (if page_controls { 161. } else { 0. }) + if custom { 41. } else { 0. }
             } else {
                 170.
             };
+            let count = (list && !items.is_empty()).then(|| {
+                ui.painter().layout_no_wrap(
+                    items.len().to_string(),
+                    egui::FontId::proportional(13.),
+                    ui.visuals().weak_text_color(),
+                )
+            });
+            let count_width = count.as_ref().map_or(0., |n| n.size().x + 9.);
             let mut job = egui::text::LayoutJob::simple_singleline(
                 if shelf == "Trending" && items.first().is_some_and(|a| a.catalog_only) {
                     "Top rated"
@@ -1305,11 +1310,12 @@ impl App {
                 ui.visuals().text_color(),
             );
             job.wrap = egui::text::TextWrapping::truncate_at_width(
-                (available - if dice_visible { 32. } else { 0. }).max(1.),
+                (available - count_width - if dice_visible { 32. } else { 0. }).max(1.),
             );
             let label = ui.fonts_mut(|f| f.layout_job(job));
             let stack =
-                label.size().x + actions_width + if dice_visible { 36. } else { 8. } > available;
+                label.size().x + count_width + actions_width + if dice_visible { 36. } else { 8. }
+                    > available;
             let (mut header, _) = ui.allocate_exact_size(
                 egui::vec2(available, if list { 38. } else { 34. }),
                 egui::Sense::hover(),
@@ -1328,6 +1334,13 @@ impl App {
             }
             ui.painter()
                 .galley(title.min, label, ui.visuals().text_color());
+            if let Some(n) = count {
+                ui.painter().galley(
+                    title.right_center() + egui::vec2(9., -n.size().y / 2.),
+                    n,
+                    ui.visuals().weak_text_color(),
+                );
+            }
             if stack && !grid {
                 header = ui
                     .allocate_exact_size(egui::vec2(available, 38.), egui::Sense::hover())
@@ -1335,7 +1348,7 @@ impl App {
             }
             if dice_visible {
                 let dice_rect = egui::Rect::from_center_size(
-                    title.right_center() + egui::vec2(16., 0.),
+                    title.right_center() + egui::vec2(16. + count_width, 0.),
                     egui::vec2(26., 30.),
                 );
                 let dice = ui
@@ -1402,41 +1415,30 @@ impl App {
                             } else {
                                 "Previous titles"
                             };
-                            if regular_list {
-                                ui.add_enabled(
-                                    enabled,
-                                    egui::Button::new(if next { "›" } else { "‹" })
-                                        .min_size(egui::vec2(33., 37.)),
-                                )
-                                .on_hover_text(label)
-                            } else {
-                                chrome::square(
-                                    ui,
-                                    if next { "Next" } else { "Previous" },
-                                    label,
-                                    enabled,
-                                )
-                            }
+                            chrome::square(
+                                ui,
+                                if next { "Next" } else { "Previous" },
+                                label,
+                                enabled,
+                            )
                         };
-                        if step(ui, true, !all && start + page_size < items.len()).clicked() {
+                        if page_controls
+                            && !all
+                            && step(ui, true, start + page_size < items.len()).clicked()
+                        {
                             start = (start + page_size)
                                 .min(items.len().saturating_sub(1) / page_size * page_size);
                         }
-                        if step(ui, false, !all && start > 0).clicked() {
+                        if page_controls && !all && step(ui, false, start > 0).clicked() {
                             start = start.saturating_sub(page_size);
                         }
                         if list {
-                            if items.len() > page_size
-                                && ui
-                                    .add_sized(
-                                        [if all { 85. } else { 72. }, 37.],
-                                        egui::Button::new(if all {
-                                            "Show less"
-                                        } else {
-                                            "View all"
-                                        }),
-                                    )
-                                    .clicked()
+                            if page_controls
+                                && chrome::quiet_button(
+                                    ui,
+                                    if all { "Show less" } else { "View all" },
+                                    false,
+                                )
                             {
                                 if all {
                                     self.expanded_lists.remove(shelf);
@@ -1444,12 +1446,12 @@ impl App {
                                     self.expanded_lists.insert(shelf.into());
                                 }
                             }
-                            if actions_width <= available {
+                            if custom {
                                 self.list_actions(ui, shelf);
                             }
                         } else if shelf == "New episodes" {
-                            if chrome::quiet_button(ui, "This week", true) {
-                                self.open_week();
+                            if chrome::quiet_button(ui, "Calendar", true) {
+                                self.open_calendar();
                             }
                         } else if chrome::quiet_button(ui, "View more", true) {
                             if remote {
@@ -1472,18 +1474,13 @@ impl App {
                         }
                     },
                 );
-                if custom && actions_width > available {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            self.list_actions(ui, shelf)
-                        });
-                    });
-                }
                 self.offsets.insert(key, start);
             }
             ui.add_space(10.);
-            ui.separator();
-            ui.add_space(11.);
+            if !list {
+                ui.separator();
+                ui.add_space(11.);
+            }
         }
         if items.is_empty() {
             if shelf == "Continue watching" && self.page == "Home" {
@@ -1711,7 +1708,9 @@ impl App {
                 self.select(a);
             }
         }
-        ui.add_space(if shelf == "Continue watching" {
+        ui.add_space(if list {
+            28.
+        } else if shelf == "Continue watching" {
             62.
         } else {
             35.
@@ -1954,26 +1953,6 @@ impl App {
                         }
                     }
                 }
-                Msg::PublicList(user, res) => {
-                    self.list_busy = false;
-                    if self.lib.public_user.trim() == user {
-                        match res {
-                            Ok(entries) => {
-                                self.accounts.library_imported();
-                                let before = self.lib.entries.len();
-                                for e in entries {
-                                    self.lib.entries.entry(e.anime.id).or_insert(e);
-                                }
-                                self.dirty = true;
-                                self.notice = format!(
-                                    "Imported {} new titles.",
-                                    self.lib.entries.len() - before
-                                );
-                            }
-                            Err(e) => self.notice = e,
-                        }
-                    }
-                }
                 Msg::Home(revision, result) if revision == self.shelf_revision => match result {
                     Ok(items) => {
                         if items.first().is_none_or(|a| !a.catalog_only)
@@ -1988,7 +1967,7 @@ impl App {
                                 bytes,
                             );
                         }
-                        self.local_shelves.remove("New episodes");
+                        self.invalidate_lists();
                         self.trending = Arc::new(items);
                     }
                     Err(e) if self.trending.is_empty() && crate::network::status().is_ok() => {
@@ -2003,6 +1982,7 @@ impl App {
                             self.shelf_end.insert(name.clone());
                         }
                         let dst = if name == "Trending" {
+                            self.invalidate_lists();
                             &mut self.trending
                         } else {
                             self.shelves.entry(name).or_default()
@@ -2453,7 +2433,7 @@ impl App {
         }
     }
     fn save(&mut self) {
-        self.local_shelves.clear();
+        self.invalidate_lists();
         match self.lib.save(&crate::library::Profiles::path(
             &self.root,
             self.profiles.active,
@@ -2852,7 +2832,6 @@ impl App {
         self.pageno = 1;
         self.loading = false;
         self.friend_busy = false;
-        self.list_busy = false;
         self.local = Default::default();
         self.watch = Default::default();
         self.rename_list = None;
@@ -3049,7 +3028,7 @@ impl eframe::App for App {
         }
         // Keep sorted shelves across hover frames and invalidate on edits or profile switches.
         if self.dirty {
-            self.local_shelves.clear();
+            self.invalidate_lists();
         }
         if self.from_shelf && self.dialog.is_none() {
             self.selected = None;
@@ -3084,6 +3063,7 @@ impl eframe::App for App {
                     .id_salt((
                         &self.page,
                         &self.expanded,
+                        (self.page == "Lists").then(|| self.lists_scroll_id()),
                         (self.page == "Browse").then_some((
                             &self.search,
                             self.pageno,
@@ -3101,6 +3081,8 @@ impl eframe::App for App {
                         self.network_alert(ui);
                         ui.add_space(if self.page == "Browse" && self.selected.is_none() {
                             63.
+                        } else if self.page == "Lists" && self.visible_series().is_none() {
+                            23.
                         } else if narrow && self.visible_series().is_some() {
                             45.
                         } else {
@@ -3120,6 +3102,7 @@ impl eframe::App for App {
                                 if self.library_toolbar(ui) {
                                     return;
                                 }
+                                let mut any = false;
                                 for name in self.list_order() {
                                     if self.lib.hidden_lists.contains(&name)
                                         && self.expanded.as_ref() != Some(&name)
@@ -3127,10 +3110,19 @@ impl eframe::App for App {
                                         continue;
                                     }
                                     let items = self.shelf_items(&name);
-                                    if name == "Friends watching" && items.is_empty() {
+                                    if items.is_empty() && !self.lib.lists.contains(&name) {
                                         continue;
                                     }
+                                    any = true;
                                     self.cards(ui, &items, &name, false);
+                                }
+                                if !any {
+                                    library_tools::empty(
+                                        ui,
+                                        "Bookmark",
+                                        "No titles here yet",
+                                        "Save a title or choose which lists to show.",
+                                    );
                                 }
                             }
                             "Home" => {

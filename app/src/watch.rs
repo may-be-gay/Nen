@@ -172,11 +172,7 @@ impl Anime {
 }
 
 fn progress_limit(anime: &Anime) -> u32 {
-    if (anime.total_known || anime.airing_status == "FINISHED") && anime.episodes > 0 {
-        anime.episodes.min(100_000)
-    } else {
-        100_000
-    }
+    anime.episode_total().unwrap_or(100_000).min(100_000)
 }
 
 impl App {
@@ -184,20 +180,25 @@ impl App {
         if self.page != "Lists" || !self.lib.lists.iter().any(|n| n == shelf) {
             return;
         }
-        if ui
-            .add_sized([85., 36.], egui::Button::new("Delete list"))
-            .clicked()
-        {
-            self.watch = Action::DeleteList(shelf.into());
-            self.open_dialog(Dialog::Watch);
+        let button = chrome::square(ui, "More", "List options", true);
+        if !button.clicked() && !button.context_menu_opened() {
+            return;
         }
-        if ui
-            .add_sized([74., 36.], egui::Button::new("Rename"))
-            .clicked()
-        {
-            self.rename_list = Some(shelf.into());
-            self.new_list = shelf.into();
-            self.open_dialog(Dialog::NewList);
+        let mut menu = Menu::new();
+        menu.add("rename", "Edit", "Rename");
+        menu.add("delete", "Remove", "Delete list");
+        let popup = egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM_END);
+        match menu.show(popup, None) {
+            Some("rename") => {
+                self.rename_list = Some(shelf.into());
+                self.new_list = shelf.into();
+                self.open_dialog(Dialog::NewList);
+            }
+            Some("delete") => {
+                self.watch = Action::DeleteList(shelf.into());
+                self.open_dialog(Dialog::Watch);
+            }
+            _ => {}
         }
     }
 

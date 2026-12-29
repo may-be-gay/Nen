@@ -1,7 +1,9 @@
 //! Profile-local views for Lists. Smart lists never edit the user's watch status.
 use super::*;
+#[path = "watch_statistics.rs"]
+mod watch_statistics;
 use crate::library::{Entry, PersonalNote};
-use egui::{Align2, FontId, RichText, Sense, pos2, vec2};
+use egui::{Align2, FontId, RichText, Sense, vec2};
 
 // The number shown beside an edit can change with a catalog update.
 // Only its release ID belongs in the saved key. Keep the old TV keys intact.
@@ -56,7 +58,7 @@ enum Tab {
     #[default]
     Lists,
     Queue,
-    Week,
+    Calendar,
     Smart,
     Stats,
     Notes,
@@ -79,7 +81,7 @@ const SMART: [(Smart, &str, &str); 4] = [
     ),
     (
         Smart::Waiting,
-        "Waiting for new episodes",
+        "Caught up",
         "Caught up with a series that is still airing.",
     ),
     (
@@ -98,14 +100,84 @@ const SMART: [(Smart, &str, &str); 4] = [
 pub(super) struct State {
     tab: Tab,
     smart: Smart,
+    year: Option<u32>,
+    summary: Option<watch_statistics::Stats>,
     // Player start time separates consecutive videos from the same title.
     sample: Option<(Instant, Instant)>,
     smart_minute: u64,
     sequel_titles: HashMap<u64, bool>,
 }
 
+pub(super) fn filter(
+    ui: &mut Ui,
+    label: &str,
+    count: Option<usize>,
+    active: bool,
+) -> egui::Response {
+    let fg = ui.visuals().text_color();
+    let weak = ui.visuals().weak_text_color();
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), chrome::bold(12.), fg);
+    let n = count.map(|n| {
+        ui.painter()
+            .layout_no_wrap(n.to_string(), FontId::proportional(11.5), weak)
+    });
+    let width = text.size().x + 24. + n.as_ref().map_or(0., |n| n.size().x + 9.);
+    let (r, response) = ui.allocate_exact_size(vec2(width, 32.), Sense::click());
+    let t = chrome::transition(
+        ui.ctx(),
+        response.id.with("filter"),
+        active || response.hovered() || response.has_focus(),
+        0.12,
+    );
+    let fill = ui.visuals().widgets.hovered.bg_fill;
+    ui.painter().rect_filled(r, 5., fill.gamma_multiply(t));
+    ui.painter().galley_with_override_text_color(
+        r.left_center() + vec2(12., -text.size().y * 0.5),
+        text,
+        weak.lerp_to_gamma(fg, t),
+    );
+    if let Some(n) = n {
+        ui.painter().galley(
+            r.right_center() - vec2(12. + n.size().x, n.size().y * 0.5),
+            n,
+            weak,
+        );
+    }
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub(super) fn section(ui: &mut Ui, label: &str, count: usize) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(34.);
+        ui.label(RichText::new(label).font(chrome::bold(18.)));
+        ui.label(RichText::new(count.to_string()).weak().size(13.));
+    });
+}
+
+pub(super) fn empty(ui: &mut Ui, icon: &str, title: &str, hint: &str) {
+    ui.add_space(40.);
+    ui.vertical_centered(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(42., 42.), Sense::hover());
+        ui.painter()
+            .circle_filled(r.center(), 21., ui.visuals().widgets.hovered.bg_fill);
+        chrome::icon(ui, icon, r.center(), ui.visuals().hyperlink_color);
+        ui.add_space(7.);
+        ui.label(RichText::new(title).font(chrome::bold(16.)));
+        ui.label(RichText::new(hint).weak().size(12.5));
+    });
+}
+
 fn watched(e: &Entry) -> u64 {
-    u64::from(e.progress) + e.watched.iter().filter(|&&n| n > e.progress).count() as u64
+    let limit = e.anime.episode_total().unwrap_or(u32::MAX);
+    u64::from(e.progress.min(limit))
+        + e.watched
+            .iter()
+            .filter(|&&n| n > e.progress && n <= limit)
+            .count() as u64
 }
 
 fn started(e: &Entry) -> bool {
@@ -245,6 +317,12 @@ impl App {
         self.open_dialog(Dialog::Watch);
     }
 
+    pub(super) fn invalidate_lists(&mut self) {
+        self.local_shelves.clear();
+        self.library_tools.summary = None;
+        self.schedule.invalidate();
+    }
+
     pub(super) fn sample_watch_time(&mut self) {
         // No timers or additional saves. The player already repaints on
         // pause, during playback and when it stops. Progress saves include the totals.
@@ -272,10 +350,24 @@ impl App {
         }
     }
 
-    pub(super) fn open_week(&mut self) {
+    pub(super) fn open_calendar(&mut self) {
         self.page = "Lists".into();
         self.expanded = None;
-        self.library_tools.tab = Tab::Week;
+        self.library_tools.tab = Tab::Calendar;
+        self.schedule.today();
+    }
+
+    pub(super) fn lists_scroll_id(&self) -> (u8, bool, bool) {
+        let (year, reminders) = if self.library_tools.tab == Tab::Calendar {
+            self.schedule.view_kind()
+        } else {
+            (false, false)
+        };
+        (self.library_tools.tab as u8, year, reminders)
+    }
+
+    pub(super) fn on_my_lists(&self) -> bool {
+        self.page == "Lists" && self.library_tools.tab == Tab::Lists
     }
 
     pub(super) fn library_toolbar(&mut self, ui: &mut Ui) -> bool {
@@ -284,47 +376,60 @@ impl App {
         {
             self.library_tools.tab = Tab::Lists;
         }
+        let tabs = [
+            (Tab::Lists, "My lists", "Lists"),
+            (Tab::Queue, "Queue", "Player"),
+            (Tab::Calendar, "Calendar", "Calendar"),
+            (Tab::Smart, "Smart lists", "Smart lists"),
+            (Tab::Stats, "Watch time", "Statistics"),
+            (Tab::Notes, "Notes", "Note"),
+        ];
+        let roomy = ui.available_width() > 600.;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(24., 6.);
-            for (tab, label) in [
-                (Tab::Lists, "My lists"),
-                (Tab::Queue, "Queue"),
-                (Tab::Week, "This week"),
-                (Tab::Smart, "Smart lists"),
-                (Tab::Stats, "Watch statistics"),
-                (Tab::Notes, "Notes"),
-            ] {
+            ui.spacing_mut().item_spacing = vec2(if roomy { 23. } else { 12. }, 4.);
+            for (tab, label, icon) in tabs {
                 if tab == Tab::Notes && self.lib.private
                     || tab == Tab::Queue && !self.can_use_queue()
                 {
                     continue;
                 }
                 let active = self.library_tools.tab == tab;
-                let (galley, muted) = (
-                    ui.painter().layout_no_wrap(
-                        label.into(),
-                        FontId::proportional(12.),
-                        ui.visuals().text_color(),
-                    ),
-                    ui.visuals().weak_text_color(),
+                let text = ui.painter().layout_no_wrap(
+                    label.into(),
+                    chrome::bold(13.),
+                    ui.visuals().text_color(),
                 );
-                let (rect, response) =
-                    ui.allocate_exact_size(vec2(galley.size().x, 29.), Sense::click());
-                let t = chrome::transition(
+                let inset = if roomy { 23. } else { 0. };
+                let (r, response) =
+                    ui.allocate_exact_size(vec2(text.size().x + inset + 4., 39.), Sense::click());
+                let hover = chrome::transition(
                     ui.ctx(),
-                    response.id.with("tab"),
+                    response.id.with(tab as u8),
                     active || response.hovered() || response.has_focus(),
                     0.12,
                 );
-                let color = muted.lerp_to_gamma(ui.visuals().text_color(), t);
-                ui.painter()
-                    .galley_with_override_text_color(rect.min, galley, color);
-                if active {
-                    ui.painter().hline(
-                        rect.x_range(),
-                        rect.bottom() - 1.,
-                        (1.8, ui.visuals().text_color()),
+                let fg = ui
+                    .visuals()
+                    .weak_text_color()
+                    .lerp_to_gamma(ui.visuals().text_color(), hover);
+                let accent = ui.visuals().hyperlink_color;
+                let origin = r.left_center() + vec2(2., -2.);
+                if roomy {
+                    chrome::icon(
+                        ui,
+                        icon,
+                        origin + vec2(8., 0.),
+                        if active { accent } else { fg },
                     );
+                }
+                ui.painter().galley_with_override_text_color(
+                    origin + vec2(inset, -text.size().y * 0.5),
+                    text,
+                    fg,
+                );
+                if active {
+                    ui.painter()
+                        .hline(r.x_range(), r.bottom() - 1., (2., accent));
                 }
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label)
@@ -339,16 +444,16 @@ impl App {
         });
         ui.painter().hline(
             ui.available_rect_before_wrap().x_range(),
-            ui.cursor().top(),
+            ui.cursor().top() - ui.spacing().item_spacing.y,
             ui.visuals().window_stroke,
         );
-        ui.add_space(21.);
+        ui.add_space(17.);
         match self.library_tools.tab {
             Tab::Lists => return false,
             Tab::Queue => self.queue_page(ui),
-            Tab::Week => self.this_week(ui),
+            Tab::Calendar => self.release_calendar(ui),
             Tab::Smart => self.smart_lists(ui),
-            Tab::Stats => statistics(ui, &self.lib),
+            Tab::Stats => self.statistics(ui),
             Tab::Notes => self.notes_page(ui),
         }
         true
@@ -395,130 +500,176 @@ impl App {
     }
 
     fn smart_lists(&mut self, ui: &mut Ui) {
+        let time = now();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8., 6.);
+            for (kind, label, hint) in SMART {
+                let count = self.smart_items(kind, time).len();
+                let active = self.library_tools.smart == kind;
+                if filter(ui, label, Some(count), active)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    self.library_tools.smart = kind;
+                }
+            }
+        });
+        ui.add_space(19.);
         let current = self.library_tools.smart;
-        let (_, label, hint) = SMART[current as usize];
-        let width = ui.available_width().min(244.);
-        let next = ui
-            .allocate_ui_with_layout(
-                vec2(width, 36.),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    chrome::select_value(
-                        ui,
-                        "Smart list",
-                        label,
-                        chrome::bold(12.),
-                        36.,
-                        SMART.map(|(kind, label, _)| (kind, label)),
-                        current,
-                    )
-                },
-            )
-            .inner;
-        if let Some(kind) = next {
-            self.library_tools.smart = kind;
-            ui.ctx().request_repaint();
-            return;
-        }
-        ui.add_space(7.);
-        ui.label(RichText::new(hint).weak().size(12.));
-        ui.add_space(16.);
-        let items = self.smart_items(current, now());
+        let items = self.smart_items(current, time);
         if items.is_empty() {
-            ui.weak("No titles match this list yet.");
+            empty(
+                ui,
+                "Smart lists",
+                "No matches yet",
+                SMART[current as usize].2,
+            );
         } else {
             self.cards(ui, &items, "", true);
         }
     }
 
     fn notes_page(&mut self, ui: &mut Ui) {
-        let moments = self.moments_page(ui);
+        let moments = self.visible_moments();
         let mut rows = self
             .lib
             .notes
             .iter()
-            .filter(|(_, note)| !note.adult || self.lib.show_adult)
             .filter_map(|(key, note)| {
                 let (id, scope) = NoteScope::parse(key)?;
-                Some((id, scope, note, key))
+                if !self.lib.show_adult
+                    && (note.adult || self.lib.entries.get(&id).is_some_and(|e| e.anime.adult))
+                {
+                    return None;
+                }
+                Some((id, scope, key.clone()))
             })
             .collect::<Vec<_>>();
-        rows.sort_by(|a, b| (&a.2.title, a.0, a.1).cmp(&(&b.2.title, b.0, b.1)));
-        if rows.is_empty() {
-            if !moments {
-                ui.weak("Add a personal note from an episode or save a moment in the player.");
-            }
+        rows.sort_by(|a, b| {
+            (&self.lib.notes[&a.2].title, a.0, a.1).cmp(&(&self.lib.notes[&b.2].title, b.0, b.1))
+        });
+        if rows.is_empty() && moments == 0 {
+            empty(
+                ui,
+                "Note",
+                "No notes yet",
+                "Add a note to a title or save a moment in the player.",
+            );
             return;
         }
-        if moments {
-            ui.add_space(18.);
-            ui.label(RichText::new("Personal notes").font(chrome::bold(16.)));
+        if !rows.is_empty() && moments > 0 && ui.available_width() >= 785. {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 36.;
+                ui.columns(2, |columns| {
+                    for column in &mut *columns {
+                        column.spacing_mut().item_spacing.x = 8.;
+                    }
+                    self.note_rows(&mut columns[0], &rows);
+                    self.moments_page(&mut columns[1], moments);
+                });
+            });
+        } else {
+            if !rows.is_empty() {
+                self.note_rows(ui, &rows);
+                ui.add_space(18.);
+            }
+            if moments > 0 {
+                self.moments_page(ui, moments);
+            }
         }
-        let mut selected = None;
-        ui.set_max_width(ui.available_width().min(760.));
-        for (id, scope, note, key) in rows {
+    }
+
+    fn note_rows(&mut self, ui: &mut Ui, rows: &[(u64, NoteScope, String)]) {
+        section(ui, "Personal notes", rows.len());
+        ui.add_space(6.);
+        for (id, scope, key) in rows {
             let (r, response) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 66.), Sense::click());
+                ui.allocate_exact_size(vec2(ui.available_width(), 73.), Sense::click());
             if !ui.is_rect_visible(r) {
                 continue;
             }
             let weak = ui.visuals().weak_text_color();
-            if response.hovered() || response.has_focus() {
-                ui.painter().rect_filled(
-                    r.shrink2(vec2(0., 3.)),
-                    4,
-                    ui.visuals().widgets.hovered.bg_fill,
-                );
-            }
-            let area = r.shrink2(vec2(12., 11.));
-            let clip = ui
-                .painter()
-                .with_clip_rect(area.shrink2(vec2(12., 0.)).translate(vec2(-12., 0.)));
-            let caption = if let Some(label) = scope.label(id) {
-                format!("{} · {label}", note.title)
-            } else {
-                note.title.clone()
-            };
-            clip.text(
-                area.min,
-                Align2::LEFT_TOP,
-                &caption,
-                chrome::bold(13.),
-                ui.visuals().text_color(),
+            let fg = ui.visuals().text_color();
+            let t = chrome::transition(
+                ui.ctx(),
+                response.id.with("note"),
+                response.hovered() || response.has_focus(),
+                0.12,
             );
-            let preview = if scope.hidden(self, id) {
+            ui.painter().rect_filled(
+                r.shrink2(vec2(0., 2.)),
+                4,
+                ui.visuals().widgets.hovered.bg_fill.gamma_multiply(t),
+            );
+            let art = self
+                .lib
+                .entries
+                .get(id)
+                .map(|e| &e.anime)
+                .filter(|a| !a.cover.is_empty());
+            let cover =
+                egui::Rect::from_center_size(r.left_center() + vec2(25., 0.), vec2(36., 54.));
+            if let Some(a) = art {
+                let a = Anime {
+                    id: *id,
+                    cover: a.cover.clone(),
+                    title: a.title.clone(),
+                    ..Default::default()
+                };
+                self.poster(ui, &a, cover, 1.);
+            } else {
+                ui.painter()
+                    .rect_filled(cover, 4., ui.visuals().window_fill);
+                chrome::icon(ui, "Note", cover.center(), weak);
+            }
+            let note = &self.lib.notes[key];
+            let caption = match scope.label(*id) {
+                Some(label) => format!("{} · {label}", note.title),
+                None => note.title.clone(),
+            };
+            let preview = if scope.hidden(self, *id) {
                 "Open to read this episode note"
             } else {
                 note.text.lines().next().unwrap_or_default()
             };
-            clip.text(
-                area.min + vec2(0., 22.),
-                Align2::LEFT_TOP,
+            let top = egui::Rect::from_min_max(
+                r.left_center() + vec2(56., -21.),
+                r.right_center() - vec2(31., 0.),
+            );
+            let clipped = chrome::text_line(ui, top, &caption, chrome::bold(13.), fg);
+            let cut = chrome::text_line(
+                ui,
+                top.translate(vec2(0., 22.)),
                 preview,
                 FontId::proportional(12.),
                 weak,
             );
-            chrome::icon(ui, "Next", area.right_center(), weak);
+            chrome::icon(
+                ui,
+                "Next",
+                r.right_center() - vec2(14., 0.),
+                weak.lerp_to_gamma(fg, t),
+            );
             ui.painter()
                 .hline(r.x_range(), r.bottom(), ui.visuals().window_stroke);
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &caption)
             });
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                selected = Some(watch::Action::Note {
-                    id,
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let response = if clipped || cut {
+                response.on_hover_text(format!("{caption}\n{preview}"))
+            } else {
+                response
+            };
+            if response.clicked() {
+                self.watch = watch::Action::Note {
+                    id: *id,
                     key: key.clone(),
-                    scope,
+                    scope: *scope,
                     note: note.clone(),
-                });
+                };
+                self.open_dialog(Dialog::Watch);
             }
-        }
-        if let Some(action) = selected {
-            self.watch = action;
-            self.open_dialog(Dialog::Watch);
         }
     }
 }
@@ -548,165 +699,4 @@ fn month() -> u32 {
         windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut date);
     }
     u32::from(date.wYear) * 100 + u32::from(date.wMonth)
-}
-
-fn duration(ms: u64) -> String {
-    let mins = ms / 60_000;
-    if mins > 59 {
-        format!("{} h {} min", mins / 60, mins % 60)
-    } else if ms > 0 && mins == 0 {
-        "<1 min".into()
-    } else {
-        format!("{mins} min")
-    }
-}
-
-#[derive(Default)]
-struct Stats {
-    episodes: u64,
-    finished: usize,
-    genres: Vec<(String, usize)>,
-}
-
-fn stats(lib: &Library) -> Stats {
-    let mut result = Stats::default();
-    let mut genres = HashMap::new();
-    for e in lib.entries.values() {
-        let completed = e.status == "COMPLETED" || !e.history.is_empty() || e.completed.is_some();
-        if !completed && !started(e) {
-            continue;
-        }
-        result.finished += usize::from(completed);
-        // Include manual completions and out-of-order episodes once each.
-        result.episodes += watched(e);
-        for run in &e.history {
-            result.episodes += u64::from(run.count)
-                + run
-                    .episodes
-                    .iter()
-                    .filter(|(n, ep)| **n > run.count && ep.watched)
-                    .count() as u64;
-        }
-        for name in &e.anime.genres {
-            if !name.trim().is_empty() {
-                *genres.entry(name).or_insert(0) += 1;
-            }
-        }
-    }
-    result.genres = genres
-        .into_iter()
-        .map(|(name, n)| (name.clone(), n))
-        .collect();
-    result
-        .genres
-        .sort_by(|(a, n), (b, m)| m.cmp(n).then(a.cmp(b)));
-    result.genres.truncate(5);
-    result
-}
-
-fn stat_row(ui: &mut Ui, label: &str, value: &str, fraction: f32) {
-    let width = ui.available_width();
-    let (row, _) = ui.allocate_exact_size(vec2(width, 30.), Sense::hover());
-    let fg = ui.visuals().text_color();
-    ui.painter().text(
-        row.left_center(),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(12.),
-        fg,
-    );
-    ui.painter().text(
-        row.right_center(),
-        Align2::RIGHT_CENTER,
-        value,
-        chrome::bold(12.),
-        fg,
-    );
-    let r = egui::Rect::from_min_max(
-        pos2(row.left() + 114., row.center().y - 2.),
-        pos2(row.right() - 96., row.center().y + 2.),
-    );
-    if r.width() > 4. {
-        ui.painter()
-            .rect_filled(r, 2, ui.visuals().window_stroke.color);
-        if fraction > 0. {
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(r.min, vec2((r.width() * fraction).max(2.), 4.)),
-                2,
-                ui.visuals().hyperlink_color,
-            );
-        }
-    }
-}
-
-fn statistics(ui: &mut Ui, lib: &Library) {
-    let stats = stats(lib);
-    let current = month();
-    let overall = lib
-        .watch_millis
-        .values()
-        .copied()
-        .fold(0u64, u64::saturating_add);
-    let month_time = lib.watch_millis.get(&current).copied().unwrap_or_default();
-    ui.set_max_width(ui.available_width().min(760.));
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(30., 18.);
-        for (label, value) in [
-            ("Watch time", duration(overall)),
-            ("This month", duration(month_time)),
-            ("Episodes completed", stats.episodes.to_string()),
-            ("Titles finished", stats.finished.to_string()),
-        ] {
-            let (cell, _) = ui.allocate_exact_size(vec2(135., 49.), Sense::hover());
-            ui.painter().text(
-                cell.min,
-                Align2::LEFT_TOP,
-                value,
-                chrome::bold(21.),
-                ui.visuals().text_color(),
-            );
-            ui.painter().text(
-                cell.left_bottom(),
-                Align2::LEFT_BOTTOM,
-                label,
-                FontId::proportional(12.),
-                ui.visuals().weak_text_color(),
-            );
-        }
-    });
-    ui.add_space(22.);
-    ui.separator();
-    ui.add_space(18.);
-    ui.label(RichText::new("Monthly watch time").font(chrome::bold(17.)));
-    ui.add_space(8.);
-    let months = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let index = (current / 100) * 12 + current % 100 - 1;
-    let rows = (index - 5..=index)
-        .map(|i| {
-            let key = i / 12 * 100 + i % 12 + 1;
-            (
-                format!("{} {}", months[(i % 12) as usize], i / 12),
-                lib.watch_millis.get(&key).copied().unwrap_or_default(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let max = rows.iter().map(|r| r.1).max().unwrap_or(0).max(1);
-    for (label, ms) in rows {
-        stat_row(ui, &label, &duration(ms), ms as f32 / max as f32);
-    }
-    ui.add_space(12.);
-    ui.label(RichText::new("Time counts active playback in Nen since tracking began. Private sessions do not count. Episode totals include earlier records and rewatches.").size(11.5).weak());
-    ui.add_space(26.);
-    ui.label(RichText::new("Top genres").font(chrome::bold(17.)));
-    ui.add_space(8.);
-    if let Some((_, max)) = stats.genres.first() {
-        for (label, n) in &stats.genres {
-            let unit = if *n == 1 { "title" } else { "titles" };
-            stat_row(ui, label, &format!("{n} {unit}"), *n as f32 / *max as f32);
-        }
-    } else {
-        ui.weak("Your most watched genres will appear here.");
-    }
 }

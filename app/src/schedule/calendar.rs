@@ -4,7 +4,7 @@ use super::*;
 use serde_json::{Value, json};
 
 const QUERY: &str = r#"
-query NenWeek($ids: [Int], $from: Int, $until: Int, $page: Int) {
+query NenReleases($ids: [Int], $from: Int, $until: Int, $page: Int) {
   Page(page: $page, perPage: 50) {
     pageInfo { hasNextPage }
     airingSchedules(mediaId_in: $ids, airingAt_greater: $from,
@@ -35,12 +35,10 @@ fn parse_page(data: &[u8]) -> Result<(Vec<Airing>, bool)> {
     Ok((rows, more))
 }
 
-fn fetch(ids: &[u64], time: u64, canceled: &AtomicBool) -> Result<Vec<Airing>> {
+fn fetch(ids: &[u64], from: u64, until: u64, canceled: &AtomicBool) -> Result<Vec<Airing>> {
     let mut rows = BTreeMap::new();
-    // Include a day at either end for users close to the date line.
-    let from = time.saturating_sub(8 * DAY);
-    let until = time + 8 * DAY;
-    for page in 1..=4 {
+    let until = until.min(i32::MAX as u64);
+    for page in 1..=24 {
         if canceled.load(Ordering::Relaxed) {
             return Err("Calendar closed.".into());
         }
@@ -80,11 +78,17 @@ impl State {
         result.ok()
     }
 
-    fn start(&mut self, ctx: &Context, task: impl FnOnce(&AtomicBool) -> Reply + Send + 'static) {
+    fn start(
+        &mut self,
+        ctx: &Context,
+        browse: Option<Span>,
+        task: impl FnOnce(&AtomicBool) -> Reply + Send + 'static,
+    ) {
         let ctx = ctx.clone();
         let (send, receive) = mpsc::channel();
         let canceled = Arc::new(AtomicBool::new(false));
         self.worker = Some(Worker {
+            browse,
             receive,
             canceled: canceled.clone(),
         });
@@ -95,9 +99,14 @@ impl State {
         });
     }
 
-    pub(super) fn cache_rows(&mut self, ids: &[u64], rows: Result<Vec<Airing>>, time: u64) {
+    fn store_rows(
+        cache: &mut BTreeMap<u64, Cached>,
+        ids: &[u64],
+        rows: Result<Vec<Airing>>,
+        time: u64,
+    ) {
         for &id in ids {
-            let state = self.cache.entry(id).or_default();
+            let state = cache.entry(id).or_default();
             state.attempted = time;
             state.failed = rows.is_err();
             if let Ok(rows) = &rows {
@@ -109,11 +118,82 @@ impl State {
             }
         }
     }
+
+    fn save_page(&mut self, span: Span, ids: &[u64], rows: Result<Vec<Airing>>, time: u64) {
+        self.invalidate();
+        // Keep a few visited months, evicting the least recently refreshed first.
+        if self.pages.len() >= 6
+            && !self.pages.contains_key(&span)
+            && let Some(old) = self
+                .pages
+                .iter()
+                .min_by_key(|(_, page)| page.values().map(|c| c.attempted).max())
+                .map(|(span, _)| *span)
+        {
+            self.pages.remove(&old);
+        }
+        Self::store_rows(self.pages.entry(span).or_default(), ids, rows, time);
+    }
+}
+
+// Date-only metadata has no time zone. Include one extra day on each side.
+fn may_air(a: &Anime, span: Span) -> bool {
+    let day = |[y, m, d]: [u16; 3]| view::civil_day(y, m, d);
+    if a.premiere.and_then(day).is_some_and(|d| d > span.end) {
+        return false;
+    }
+    if a.airing_status != "FINISHED" {
+        return true;
+    }
+    a.end_date
+        .and_then(day)
+        .or_else(|| {
+            a.last_airing
+                .and_then(|(_, at)| view::local(at))
+                .map(|(d, _)| d)
+        })
+        .is_none_or(|end| end + 1 >= span.first)
 }
 
 impl App {
+    fn load_period(&mut self, ctx: &Context, time: u64, span: Span) {
+        let year = span.end - span.first > 31;
+        let mut shows = self
+            .followed(true)
+            .into_iter()
+            .filter(|(_, a)| may_air(a, span))
+            .filter(|(id, _)| {
+                self.schedule
+                    .covering(span, *id)
+                    .all(|c| time.saturating_sub(c.attempted) >= if c.failed { 300 } else { 1800 })
+            })
+            .collect::<Vec<_>>();
+        // Give active releases the first batch in large imported libraries.
+        shows.sort_by_key(|(_, a)| match a.airing_status.as_str() {
+            "RELEASING" => 0,
+            "NOT_YET_RELEASED" => 1,
+            _ => 2,
+        });
+        let ids = shows
+            .into_iter()
+            .map(|(id, _)| id)
+            .take(if year { 12 } else { 24 })
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return;
+        }
+        // Allow for all local offsets. Use the local civil date of each individual
+        // airing to place it, including days when clocks change.
+        let from = ((span.first - 1) * DAY).saturating_sub(view::EPOCH);
+        let until = ((span.end + 1) * DAY).saturating_sub(view::EPOCH);
+        self.schedule.start(ctx, Some(span), move |canceled| {
+            let rows = fetch(&ids, from, until, canceled);
+            Reply::Browse(span, ids, rows)
+        });
+    }
+
     fn schedule_tasks(&mut self, ctx: &Context, time: u64, visible: bool) {
-        let shows = self.followed(visible);
+        let shows = self.followed(false);
         let mut ids = Vec::new();
         let mut updates = Vec::new();
         for (&id, &anime) in &shows {
@@ -122,20 +202,14 @@ impl App {
             if reminder.is_some() {
                 updates.push((id, airings(anime, cached, reminder)));
             }
-            if (reminder.is_none()
-                && anime.airing_status == "FINISHED"
-                && anime
-                    .last_airing
-                    .is_none_or(|(_, at)| time.saturating_sub(at) > 8 * DAY))
-                || cached.is_some_and(|cache| {
-                    let ttl = match (visible, cache.failed) {
-                        (true, true) => 5 * 60,
-                        (false, false) => 6 * 3600,
-                        _ => 30 * 60,
-                    };
-                    time.saturating_sub(cache.attempted) < ttl
-                })
-            {
+            if cached.is_some_and(|cache| {
+                let ttl = match (visible, cache.failed) {
+                    (true, true) => 5 * 60,
+                    (false, false) => 6 * 3600,
+                    _ => 30 * 60,
+                };
+                time.saturating_sub(cache.attempted) < ttl
+            }) {
                 continue;
             }
             ids.push(id);
@@ -159,16 +233,15 @@ impl App {
         }
         if !ids.is_empty() {
             ids.truncate(24);
-            self.schedule.start(ctx, move |canceled| {
-                let rows = fetch(&ids, time, canceled);
+            self.schedule.start(ctx, None, move |canceled| {
+                let rows = fetch(&ids, time.saturating_sub(8 * DAY), time + 8 * DAY, canceled);
                 Reply::Calendar(ids, rows)
             });
             return;
         }
-        if time < self.schedule.next_check {
-            return;
-        }
-        if let Some((_, airing_at, media_id, episode)) = next {
+        if let Some((_, airing_at, media_id, episode)) = next
+            && time >= self.schedule.next_check
+        {
             let airing = Airing {
                 media_id,
                 episode,
@@ -178,13 +251,15 @@ impl App {
             let provider = self.lib.source_policy(media_id, episode).provider;
             let adult = self.lib.show_adult;
             self.schedule.next_check = time + 60;
-            self.schedule.start(ctx, move |_| {
+            self.schedule.start(ctx, None, move |_| {
                 // Use the normal season matcher and release listings only.
                 // No torrent metadata, media, or playback engine is opened.
                 let q = catalog::sources::query(&a, episode);
                 let rows = catalog::sources::search(a, episode, &q, "", adult, &provider);
                 Reply::Release(airing, rows)
             });
+        } else if visible && let Some(span) = self.schedule.visible_span {
+            self.load_period(ctx, time, span);
         }
     }
 
@@ -193,6 +268,7 @@ impl App {
             if self.schedule.worker.is_some()
                 || !self.schedule.alerts.is_empty()
                 || !self.schedule.cache.is_empty()
+                || !self.schedule.pages.is_empty()
             {
                 self.schedule = State::default();
             }
@@ -202,13 +278,34 @@ impl App {
             && self.page == "Lists"
             && self.selected.is_none()
             && !self.in_tray();
+        if !visible {
+            self.schedule.invalidate();
+        }
+        // Stop paginating an obsolete calendar without affecting reminders.
+        if let Some(span) = self.schedule.worker.as_ref().and_then(|w| w.browse)
+            && (!visible || self.schedule.visible_span != Some(span))
+        {
+            self.schedule.worker = None;
+            self.schedule.next_poll = 0;
+        }
         if !visible && self.lib.reminders.is_empty() && self.schedule.worker.is_none() {
             return;
         }
         let time = now();
         if let Some(reply) = self.schedule.receive(time) {
+            if visible {
+                self.schedule.next_poll = time;
+            }
             match reply {
-                Reply::Calendar(ids, result) => self.schedule.cache_rows(&ids, result, time),
+                Reply::Calendar(ids, result) => {
+                    self.schedule.invalidate();
+                    State::store_rows(&mut self.schedule.cache, &ids, result, time)
+                }
+                Reply::Browse(span, ids, result) => {
+                    // Back off if the service is busy. Allow other app requests between batches.
+                    self.schedule.next_poll = time + if result.is_err() { 60 } else { 3 };
+                    self.schedule.save_page(span, &ids, result, time);
+                }
                 Reply::Release(airing, result) => self.accept_release(airing, result, time),
             }
         }

@@ -122,12 +122,28 @@ struct Alert {
     dub: bool,
 }
 
+// Half-open interval of local days. Calendar queries and background
+// reminders use separate caches so browsing last year cannot trigger an alert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Span {
+    first: u64,
+    end: u64,
+}
+
+impl Span {
+    fn contains(self, day: u64) -> bool {
+        (self.first..self.end).contains(&day)
+    }
+}
+
 enum Reply {
     Calendar(Vec<u64>, Result<Vec<Airing>>),
+    Browse(Span, Vec<u64>, Result<Vec<Airing>>),
     Release(Airing, Result<Vec<Release>>),
 }
 
 struct Worker {
+    browse: Option<Span>,
     receive: mpsc::Receiver<Reply>,
     canceled: Arc<AtomicBool>,
 }
@@ -141,6 +157,11 @@ impl Drop for Worker {
 #[derive(Default)]
 pub(super) struct State {
     cache: BTreeMap<u64, Cached>,
+    pages: BTreeMap<Span, BTreeMap<u64, Cached>>,
+    visible_span: Option<Span>,
+    display: Option<Arc<view::CalendarData>>,
+    anchor: Option<u64>,
+    annual: bool,
     selected: Option<u64>,
     reminders: bool,
     alerts: VecDeque<Alert>,
@@ -150,6 +171,35 @@ pub(super) struct State {
     refresh_at: u64,
     visible: bool,
     last_frame: Option<u64>,
+}
+
+impl State {
+    pub(super) fn view_kind(&self) -> (bool, bool) {
+        (self.annual, self.reminders)
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.display = None;
+    }
+
+    pub(super) fn today(&mut self) {
+        self.anchor = None;
+        self.selected = None;
+        self.annual = false;
+        self.reminders = false;
+    }
+
+    fn covering(&self, span: Span, id: u64) -> impl Iterator<Item = &Cached> {
+        self.pages
+            .iter()
+            .filter(move |(s, _)| s.first <= span.first && s.end >= span.end)
+            .filter_map(move |(_, page)| page.get(&id))
+    }
+
+    fn for_span(&self, span: Span, id: u64) -> Option<&Cached> {
+        self.covering(span, id)
+            .max_by_key(|c| (!c.failed, c.attempted, !c.rows.is_empty()))
+    }
 }
 
 fn public(lib: &Library, a: &Anime) -> bool {
@@ -257,7 +307,7 @@ impl App {
                 }
             });
             reminder.kind = kind;
-            self.notice = format!("{} · Manage reminders in Lists > This week.", kind.label());
+            self.notice = format!("{} · Manage reminders in Lists > Calendar.", kind.label());
         } else {
             self.lib.reminders.remove(&a.id);
             self.notice = "Reminders off.".into();
