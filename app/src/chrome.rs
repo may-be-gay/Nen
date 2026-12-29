@@ -150,6 +150,12 @@ impl App {
         let mut close = false;
         let mut jump = false;
         let extras = !self.lib.private && message == credits::OFFER;
+        let actionable = self
+            .schedule
+            .notice_target
+            .as_ref()
+            .is_some_and(|(s, ..)| s == message)
+            && !self.lib.private;
         egui::Area::new(egui::Id::new("notification"))
             .order(egui::Order::Foreground)
             .anchor(Align2::CENTER_BOTTOM, vec2(0., -22. - update_height))
@@ -188,13 +194,17 @@ impl App {
                             r.right_center() - vec2(11., 0.),
                             vec2(22., 22.),
                         );
-                        if extras {
+                        if actionable || extras {
                             let area =
                                 Rect::from_min_max(r.min, egui::pos2(hit.left(), r.bottom()));
                             jump = ui
                                 .interact(area, response.id.with("open"), egui::Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("View extras")
+                                .on_hover_text(if extras {
+                                    "View extras"
+                                } else {
+                                    "Go to first unwatched episode"
+                                })
                                 .clicked();
                         }
                         icon(ui, "Close", hit.center(), ui.visuals().text_color());
@@ -205,7 +215,11 @@ impl App {
                     });
             });
         if jump {
-            self.open_extras(ctx)
+            if extras {
+                self.open_extras(ctx)
+            } else {
+                self.open_alert();
+            }
         }
         if close || jump {
             self.toast = None;

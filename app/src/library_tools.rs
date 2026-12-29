@@ -375,13 +375,11 @@ impl App {
         self.schedule.today();
     }
 
-    pub(super) fn lists_scroll_id(&self) -> (u8, bool, bool) {
-        let (year, reminders) = if self.library_tools.tab == Tab::Calendar {
-            self.schedule.view_kind()
-        } else {
-            (false, false)
-        };
-        (self.library_tools.tab as u8, year, reminders)
+    pub(super) fn lists_scroll_id(&self) -> (u8, Option<(bool, bool, bool)>) {
+        (
+            self.library_tools.tab as u8,
+            (self.library_tools.tab == Tab::Calendar).then(|| self.schedule.view_kind()),
+        )
     }
 
     pub(super) fn on_my_lists(&self) -> bool {

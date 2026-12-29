@@ -194,6 +194,7 @@ struct Playing {
     buffering: bool,
 }
 pub struct App {
+    access: availability::Controls,
     credits: credits::State,
     discord: discord::Discord,
     together: together::Together,
@@ -321,6 +322,7 @@ impl App {
         Self {
             discord: Default::default(),
             credits: Default::default(),
+            access: Default::default(),
             together: Default::default(),
             offline: catalog::offline::Store::new(&root),
             next_catalog_check: Instant::now(),
@@ -722,6 +724,7 @@ impl App {
         self.files.clear();
         self.results_rel.clear();
         self.source_language.clear();
+        self.access.source = 0;
         self.source_view = Default::default();
         self.matched_releases = 0;
         self.auto_source = false;
@@ -2442,6 +2445,7 @@ impl App {
             self.confirm_personal_video();
         }
         self.sleep_tick(ctx);
+        self.check_season_alerts();
         if let Some(item) = completed {
             self.playback_finished(ctx, item);
         }
@@ -2562,6 +2566,23 @@ impl App {
             || self.dialog == Some(Dialog::Watch) && matches!(self.watch, watch::Action::Rewatch)
             || self.together.waiting_for_episode()
     }
+    fn offer_story(&mut self, item: &Item) -> bool {
+        if self.sleep == play_plan::Sleep::End || !self.story_stop(item) {
+            return false;
+        }
+        let Item::Series(a, n) = item else {
+            return false;
+        };
+        self.stop();
+        self.torrent = None;
+        if self.selected.as_ref().is_none_or(|s| s.id != a.id) {
+            self.select(a.clone())
+        }
+        self.ep = *n;
+        self.from_shelf = false;
+        self.open_dialog(Dialog::Panel(Panel::Story));
+        true
+    }
     fn playback_finished(&mut self, ctx: &Context, item: Item) {
         // Replaying a scene must not complete the episode, replace the saved
         // position or retire a smart download at the end of the file.
@@ -2576,14 +2597,23 @@ impl App {
         self.notice.clear();
         let auto = !replay
             && (self.lib.auto_next || (self.personal.active && self.first_queued().is_some()));
+        if !replay && self.offer_story(&item) {
+            return;
+        }
         if self.sleep.autoplay(auto, Instant::now()) && self.together.can_advance() {
             self.next_episode(ctx, item);
         } else {
             if !replay {
                 self.offer_extras(&item);
             }
+            let offer = !replay
+                && self.sleep != play_plan::Sleep::End
+                && self.playing.as_ref().is_some_and(|p| !p.private && p.end);
             self.stop();
             self.torrent = None;
+            if offer {
+                self.offer_original(&item);
+            }
         }
     }
     fn next_episode(&mut self, ctx: &Context, item: Item) {
@@ -2612,7 +2642,11 @@ impl App {
             return;
         }
         if let Some((a, next)) = self.next_series(&item) {
+            let path = self.watch_order.path;
+            let story = self.watch_order.story;
             self.select(a.clone());
+            self.watch_order.path = path;
+            self.watch_order.story = story;
             self.ep = next;
             self.show_all_episodes = self.ep > 50;
             self.episode_data.scroll_to = Some(self.ep);
@@ -2627,6 +2661,7 @@ impl App {
         }
         match action {
             "bookmark" => self.save_moment(),
+            msg if msg.starts_with("track-info:") => self.receive_tracks(&msg[11..]),
             msg if self.credit_action(ctx, msg) => {}
             a if a.starts_with("queue:") => self.queue_action(ctx, &a[6..]),
             a if a.starts_with("sleep:") => self.set_sleep(&a[6..]),
@@ -2656,6 +2691,12 @@ impl App {
                 },
             ),
             "video-ready" => {
+                if let Some(p) = &self.playing {
+                    // A local file may have loaded before the IPC pipes connected.
+                    let _ = p
+                        .player
+                        .control(serde_json::json!(["script-message", "nen-track-report"]));
+                }
                 self.send_window_state();
                 self.send_play_plan();
                 self.send_video_heading();
@@ -2716,11 +2757,17 @@ impl App {
                     self.choose_episode(ctx, n);
                 }
             }
-            "next" => {
+            "next" | "story-next" => {
                 if let Some(p) = &self.playing
                     && self.has_next_video(&p.item)
                 {
                     let item = p.item.clone();
+                    if action == "story-next"
+                        && !self.personal.replaying(p)
+                        && self.offer_story(&item)
+                    {
+                        return;
+                    }
                     self.next_episode(ctx, item);
                 }
             }
@@ -2856,6 +2903,7 @@ impl App {
         self.profiles = profiles;
         self.accounts = Default::default();
         self.credits = Default::default();
+        self.access = Default::default();
         self.lib = lib;
         self.downloads = Default::default();
         self.closing = Default::default();

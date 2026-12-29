@@ -5,7 +5,7 @@ use egui::{Align2, FontId, Rect, RichText, Sense, vec2};
 #[path = "watch_guide.rs"]
 mod guide;
 #[path = "tv_arcs.rs"]
-mod tv_arcs;
+pub(super) mod tv_arcs;
 use guide::{Guide, Role, Row, TRAIN_FILM, TRAIN_TV};
 
 #[derive(Default)]
@@ -15,6 +15,9 @@ pub(super) struct View {
     pub(super) path: Option<usize>,
     // A jump within the same title is a navigation target, never progress.
     pub(super) target: Option<u32>,
+    series_filter: String,
+    expanded_arcs: Option<u64>,
+    revealed: HashSet<u64>,
     picker: tv_arcs::Picker,
     key: Option<(u64, bool, bool)>,
     guide: Arc<Guide>,
@@ -462,9 +465,27 @@ impl App {
     pub(super) fn jump_to_story(&mut self, n: u32) {
         self.watch_order.target = Some(n);
         self.edition.shown = false;
+        self.episodes_open = true;
+        if let Some(a) = self.selected.as_ref() {
+            if self
+                .tv_arc_bounds(a)
+                .is_some_and(|(start, last)| !(start..=last).contains(&n))
+            {
+                self.watch_order.arc = None;
+            }
+            if self.hide_filler
+                && self.episode_data.badge(
+                    n,
+                    self.lib.episode_offsets.get(&a.id).copied(),
+                    a.original,
+                ) == "Filler"
+            {
+                self.hide_filler = false;
+            }
+        }
         self.ep = n;
         self.set_query();
-        self.show_all_episodes = n > 50;
+        self.show_all_episodes = self.descending || n > 50;
         self.episode_data.scroll_to = Some(n);
     }
 
@@ -660,4 +681,355 @@ fn path_picker(ui: &mut Ui, view: &mut View, data: &Guide) {
             }
         },
     );
+}
+
+impl App {
+    pub(super) fn series_link(&mut self, ui: &mut Ui, a: &Anime) {
+        if !guide::available(a, self.lib.show_adult) {
+            if a.is_series() && !a.catalog_only {
+                self.follow_series(ui, a);
+            }
+            return;
+        }
+        if chrome::quiet_button(ui, "Series", true) {
+            self.watch_order.series_filter.clear();
+            self.watch_order.revealed.clear();
+            self.watch_order.expanded_arcs = None;
+            self.open_dialog(Dialog::Panel(Panel::Series));
+        }
+    }
+    pub(super) fn series_panel(&mut self, ui: &mut Ui) -> bool {
+        let Some(a) = self.visible_series().cloned() else {
+            return true;
+        };
+        if !self.prepare_order(ui.ctx()) {
+            return true;
+        }
+        let guide = self.watch_order.guide.clone();
+        let width = ui.available_width();
+        ui.horizontal_wrapped(|ui| {
+            panels::filter(
+                ui,
+                &mut self.watch_order.series_filter,
+                "Season, film, special or arc",
+                if self.lib.private || width < 330. {
+                    width
+                } else {
+                    width - 154.
+                },
+            );
+            self.follow_series(ui, &a);
+        });
+        let q = self.watch_order.series_filter.trim().to_lowercase();
+        ui.separator();
+        panels::body(ui, ("series", a.id, egui::Id::new(&q)), |ui| {
+            ui.spacing_mut().item_spacing.y = 3.;
+            if self.watch_order.pending.is_some() && guide.titles.is_empty() {
+                panels::caption(
+                    ui,
+                    format!("{} Loading series", dialogs::loading_marker(ui.ctx())),
+                );
+            }
+            let recent = guide
+                .titles
+                .iter()
+                .filter_map(|r| self.lib.entries.get(&r.anime.id))
+                .filter(|e| {
+                    e.anime.id != a.id
+                        && !e.hidden_continue
+                        && (e.last_played().is_some() || e.last_edit().is_some())
+                })
+                .max_by_key(|e| e.updated);
+            if let Some(e) = recent
+                && !self.lib.private
+                && q.is_empty()
+            {
+                let edit = e.last_edit();
+                let n = e.continue_episode();
+                let next = match edit {
+                    Some(edit) => format!(
+                        "{} · {}",
+                        edits::name(e.anime.id).unwrap_or("Edit"),
+                        edit.label(false)
+                    ),
+                    None if e.anime.format == "MOVIE" => "Film".into(),
+                    None => format!("Episode {n}"),
+                };
+                let anime = e.anime.clone();
+                if self.title_choice(ui, &anime, &format!("Last watched · {next}")) {
+                    self.select(anime);
+                    if let Some(edit) = edit {
+                        self.focus_edit(edit)
+                    } else {
+                        self.jump_to_story(n)
+                    }
+                    return true;
+                }
+                ui.separator();
+            }
+            let mut count = 0;
+            for row in &guide.titles {
+                let title = &row.anime;
+                let here = title.id == a.id;
+                let label = match title.format.as_str() {
+                    "TV" | "TV_SHORT" => "Series",
+                    "MOVIE" => "Film",
+                    "SPECIAL" => "Special",
+                    other => discover::format_name(other),
+                };
+                let year = if title.year == 0 {
+                    String::new()
+                } else {
+                    format!(" · {}", title.year)
+                };
+                let hidden = !here
+                    && !self.order_art_visible(title.id)
+                    && !self.watch_order.revealed.contains(&title.id);
+                let name = if hidden { "Reveal title" } else { &title.title };
+                let matches = |s: &str| s.to_lowercase().contains(&q);
+                let arcs = tv_arcs::ranges(
+                    title.id,
+                    if here {
+                        a.row_count()
+                    } else {
+                        title.row_count()
+                    },
+                )
+                .filter(|(first, _, arc)| {
+                    !hidden && !self.hide_episode(title.id, *first) && matches(arc)
+                })
+                .collect::<Vec<_>>();
+                if arcs.is_empty() && !matches(name) && !matches(label) && !matches(&year) {
+                    continue;
+                }
+                count += 1;
+                let mut detail = format!("{label}{year}");
+                if here {
+                    detail.push_str(" · Current");
+                } else if let Some(e) = self.lib.entries.get(&title.id)
+                    && e.progress > 0
+                {
+                    detail.push_str(&format!(" · {} watched", e.progress));
+                }
+                if hidden {
+                    if panels::choice(ui, name, &detail) {
+                        self.watch_order.revealed.insert(title.id);
+                    }
+                    continue;
+                }
+                let mut expanded = self.watch_order.expanded_arcs == Some(title.id);
+                let expandable = q.is_empty() && !arcs.is_empty();
+                let mut toggle = false;
+                if self.title_row(
+                    ui,
+                    title,
+                    &detail,
+                    here,
+                    (here && expandable).then_some(expanded),
+                ) {
+                    if here && expandable {
+                        toggle = true;
+                    } else {
+                        if !here {
+                            self.select(title.clone())
+                        }
+                        return true;
+                    }
+                }
+                if expandable && !here {
+                    toggle = ui
+                        .horizontal(|ui| {
+                            ui.add_space(52.);
+                            chrome::disclosure(ui, "Show arcs", "Hide arcs", expanded)
+                        })
+                        .inner;
+                }
+                if toggle {
+                    expanded = !expanded;
+                    self.watch_order.expanded_arcs = expanded.then_some(title.id);
+                }
+                if expandable && !expanded {
+                    continue;
+                }
+                for (first, last, arc) in arcs {
+                    if arc_option(ui, first, last, arc) {
+                        if !here {
+                            self.select(title.clone())
+                        }
+                        self.watch_order.arc = Some(first);
+                        self.jump_to_story(first);
+                        return true;
+                    }
+                }
+            }
+            if count == 0 && self.watch_order.pending.is_none() {
+                panels::caption(ui, "No matching entries.")
+            }
+            if self.watch_order.pending.is_none()
+                && guide.has_more()
+                && ui.button("Load more").clicked()
+            {
+                self.watch_order.load(
+                    ui.ctx(),
+                    self.root.clone(),
+                    self.lib.private,
+                    self.lib.show_adult,
+                    self.offline.clone(),
+                )
+            }
+            false
+        })
+    }
+
+    fn story_boundary(&self, a: &Anime, n: u32) -> (std::ops::RangeInclusive<u32>, bool) {
+        let mut last = n;
+        while last < a.episodes && !a.upcoming(last + 1, now()) && self.skip_as_filler(a, last + 1)
+        {
+            last += 1;
+        }
+        (
+            n..=last,
+            a.airing_status == "FINISHED" && last == a.episodes,
+        )
+    }
+    pub(super) fn story_stop(&self, item: &Item) -> bool {
+        if !self.lib.player.story_prompt
+            || self.together.connected()
+            || self.first_queued().is_some()
+        {
+            return false;
+        }
+        let Item::Series(a, n) = item else {
+            return false;
+        };
+        let (covered, end) = self.story_boundary(a, *n);
+        !guide::following(a.id, covered, end, self.watch_order.path).is_empty()
+            || end
+                && a.related
+                    .iter()
+                    .any(|(kind, b)| kind == "SEQUEL" && b.id != 0 && !b.adult)
+    }
+    pub(super) fn story_panel(&mut self, ui: &mut Ui) -> bool {
+        let Some(a) = self.selected.clone() else {
+            return true;
+        };
+        let n = self.ep;
+        let (covered, end) = self.story_boundary(&a, n);
+        let steps = guide::following(a.id, covered, end, self.watch_order.path);
+        panels::caption(ui, format!("{} · Episode {n}", a.title));
+        ui.separator();
+        if !self.prepare_order(ui.ctx()) {
+            return true;
+        }
+        let data = self.watch_order.guide.clone();
+        let mut picks = vec![];
+        if steps.is_empty() {
+            for (kind, b) in &a.related {
+                if kind == "SEQUEL" && !b.adult && !b.upcoming(1, now()) {
+                    picks.push((b, 1, "Sequel"))
+                }
+            }
+        } else {
+            for step in &steps {
+                if let Some(next) = data.titles.iter().find(|e| e.anime.id == step.id) {
+                    let desc = if step.optional {
+                        "Optional"
+                    } else if step.alternate {
+                        "Alternate version"
+                    } else {
+                        "Continue"
+                    };
+                    picks.push((&next.anime, step.first.max(1), desc));
+                }
+            }
+        }
+        if self.watch_order.pending.is_some() {
+            panels::caption(ui, "Checking story order…");
+        }
+        if picks.is_empty() && self.watch_order.pending.is_none() {
+            panels::caption(ui, "The next entry is unavailable.")
+        }
+        for (b, ep, role) in picks {
+            if self.lib.spoiler_protection
+                && b.id != a.id
+                && !self.order_art_visible(b.id)
+                && !self.watch_order.revealed.contains(&b.id)
+            {
+                if panels::choice(ui, "Reveal title", role) {
+                    self.watch_order.revealed.insert(b.id);
+                }
+                continue;
+            }
+            let mut subtitle = format!("{role} · {}", discover::format_name(&b.format));
+            if b.format == "MOVIE" || b.episode_total() == Some(1) {
+                if b.year > 0 {
+                    subtitle.push_str(&format!(" · {}", b.year));
+                }
+            } else {
+                subtitle.push_str(&format!(" · Episode {ep}"));
+            }
+            if self.title_choice(ui, b, &subtitle) {
+                let path = self.watch_order.path;
+                if b.id != a.id {
+                    self.select(b.clone())
+                }
+                self.watch_order.path = path;
+                self.watch_order.story = true;
+                self.jump_to_story(ep);
+                return true;
+            }
+        }
+        ui.separator();
+        if chrome::quiet_button(ui, "Full watch order", true) {
+            self.watch_order.story = true;
+            self.open_dialog(Dialog::WatchOrder);
+        }
+        false
+    }
+}
+
+fn arc_option(ui: &mut Ui, first: u32, last: u32, name: &str) -> bool {
+    let w = ui.available_width();
+    let (r, response) = ui.allocate_exact_size(vec2(w, 32.), Sense::click());
+    let numbers = format!("{first}–{last}");
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("{name} · Episodes {numbers}"),
+        )
+    });
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    if ui.is_rect_visible(r) {
+        let hot = response.hovered() || response.has_focus();
+        if hot {
+            ui.painter()
+                .rect_filled(r, 4., ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        let fg = ui.visuals().text_color();
+        let muted = ui.visuals().weak_text_color();
+        let start = r.left_center() + vec2(if w >= 380. { 52. } else { 10. }, 0.);
+        ui.painter().text(
+            start,
+            Align2::LEFT_CENTER,
+            numbers,
+            FontId::proportional(12.),
+            muted,
+        );
+        let label = r.with_min_x(start.x + 80.).with_max_x(r.right() - 31.);
+        if chrome::text_line(ui, label, name, FontId::proportional(13.), fg) {
+            response.clone().on_hover_text(name);
+        }
+        chrome::icon(
+            ui,
+            "Next",
+            r.right_center() - vec2(17., 0.),
+            if hot { fg } else { muted },
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }

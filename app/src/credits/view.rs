@@ -4,7 +4,14 @@ use egui::{Align2, FontId, Rect, Sense, vec2};
 // Stack each pair when the two names no longer fit side by side.
 const CAST_COLUMNS: f32 = 448.;
 const ACTOR_COLUMN: f32 = 0.48;
-const TABS: [&str; 5] = ["Voice cast", "Staff", "Music", "Extras", "Following"];
+const TABS: [&str; 6] = [
+    "Voice cast",
+    "Staff",
+    "Music",
+    "Extras",
+    "Audio & subs",
+    "Following",
+];
 
 impl State {
     pub(in crate::app) fn episode_tab(&self) -> bool {
@@ -18,7 +25,7 @@ impl App {
             return true;
         };
         let tabs = if self.lib.private {
-            &TABS[..4]
+            &TABS[..5]
         } else {
             &TABS[..]
         };
@@ -38,7 +45,7 @@ impl App {
         let data = self.credits.media.clone();
         match tab {
             0 => self.cast_controls(ui, &a),
-            1 | 4 if tab == 1 || !self.lib.interests.creators.is_empty() => {
+            1 | 5 if tab == 1 || !self.lib.interests.creators.is_empty() => {
                 panels::filter(
                     ui,
                     &mut self.credits.filter,
@@ -55,10 +62,14 @@ impl App {
             egui::Id::new(&self.credits.filter),
         );
         panels::body(ui, key, |ui| {
+            if tab == 4 {
+                self.tracks_tab(ui, &a);
+                return false;
+            }
             if tab == 3 {
                 self.watched_extras(ui, &a);
             }
-            if tab != 4 {
+            if tab != 5 {
                 if self.credits.loading {
                     caption(
                         ui,
@@ -87,7 +98,7 @@ impl App {
             ui.spacing_mut().item_spacing.y = 3.;
             match tab {
                 0 => self.cast_rows(ui, &a),
-                1 | 4 => self.creator_rows(ui, &a, tab == 4),
+                1 | 5 => self.creator_rows(ui, &a, tab == 5),
                 2 => self.theme_rows(ui),
                 _ => self.extra_links(ui, &a, &data),
             }

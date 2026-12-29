@@ -11,7 +11,7 @@ mod view;
 pub(super) use view::year_of;
 
 const DAY: u64 = 86_400;
-const MAX_AGE: u64 = 42 * DAY;
+const MAX_AGE: u64 = 180 * DAY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +46,7 @@ struct Observation {
     checked: u64,
     episode: bool,
     dub: bool,
+    dub_at: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -95,6 +96,8 @@ impl Reminder {
             30 * 60
         } else if age < DAY {
             6 * 3600
+        } else if age > 42 * DAY {
+            7 * DAY
         } else {
             DAY
         };
@@ -116,10 +119,10 @@ struct Cached {
     rows: Vec<Airing>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Alert {
     id: u64,
-    ep: u32,
+    episodes: Vec<u32>,
     dub: bool,
 }
 
@@ -141,6 +144,8 @@ enum Reply {
     Calendar(Vec<u64>, Result<Vec<Airing>>),
     Browse(Span, Vec<u64>, Result<Vec<Airing>>),
     Release(Airing, Result<Vec<Release>>),
+    Sequel(FollowCheck, Result<Anime>),
+    Season(availability::Check, Result<(Anime, Vec<Release>)>),
 }
 
 struct Worker {
@@ -163,6 +168,13 @@ pub(super) struct State {
     display: Option<Arc<view::CalendarData>>,
     anchor: Option<u64>,
     annual: bool,
+    weekly: bool,
+    export: HashSet<(u64, u32, bool)>,
+    follows_loaded: bool,
+    pending_follow: Option<FollowCheck>,
+    next_follow: u64,
+    last_follow: BTreeMap<(u64, u64), u64>,
+    pub(super) notice_target: Option<(String, u64, u32)>,
     selected: Option<u64>,
     reminders: bool,
     alerts: VecDeque<Alert>,
@@ -175,8 +187,8 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn view_kind(&self) -> (bool, bool) {
-        (self.annual, self.reminders)
+    pub(super) fn view_kind(&self) -> (bool, bool, bool) {
+        (self.annual, self.weekly, self.reminders)
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -187,6 +199,7 @@ impl State {
         self.anchor = None;
         self.selected = None;
         self.annual = false;
+        self.weekly = false;
         self.reminders = false;
     }
 
@@ -244,10 +257,20 @@ fn confirmed(lib: &Library, airing: Airing, mut rows: Vec<Release>) -> (bool, bo
     policy.filter(&mut rows);
     let mut available = false;
     for row in rows {
-        if row.usable(&lib.qualities) && row.advertises_episode(airing.episode) {
+        if row.usable(&lib.qualities)
+            && policy.allows(&row.hash)
+            && row.advertises_episode(airing.episode)
+        {
             available = true;
             // Rank 1 includes "dual audio", which does not specify the languages.
-            if row.audio.rank("eng") == 0 {
+            if row.audio.rank("eng") == 0
+                && lib.availability.compatible_audio(
+                    airing.media_id,
+                    airing.episode,
+                    &row.hash,
+                    "English",
+                )
+            {
                 return (true, true);
             }
         }
@@ -336,6 +359,13 @@ impl App {
                 }
             }
         }
+        if !self.lib.private && include_lists {
+            for a in self.lib.interests.announcements.values() {
+                if public(&self.lib, a) {
+                    shows.entry(a.id).or_insert(a);
+                }
+            }
+        }
         for a in self.trending.iter() {
             if let std::collections::btree_map::Entry::Occupied(mut show) = shows.entry(a.id) {
                 if !public(&self.lib, a) {
@@ -346,6 +376,10 @@ impl App {
             }
         }
         shows
+    }
+
+    pub(super) fn refresh_season(&mut self) {
+        self.schedule.next_poll = 0;
     }
 
     fn accept_release(&mut self, airing: Airing, rows: Result<Vec<Release>>, time: u64) {
@@ -364,26 +398,88 @@ impl App {
         {
             return;
         }
-        let (available, dubbed) = rows
-            .map(|r| confirmed(&self.lib, airing, r))
-            .unwrap_or_default();
-        let episode = reminder.kind != Kind::Dub && available && !item.episode;
-        let dub = reminder.kind != Kind::Episode && dubbed && !item.dub;
-        self.lib.reminders.get_mut(&id).unwrap().recent.insert(
-            ep,
-            Observation {
-                checked: time,
-                episode: item.episode || available,
-                dub: item.dub || dubbed,
-                ..item
-            },
-        );
+        let rows = rows.unwrap_or_default();
+        let mut released = vec![];
+        let mut dubs = vec![];
+        let mut changed = vec![];
+        for (&n, &old) in &reminder.recent {
+            if n != ep
+                && (old.aired > time
+                    || old.aired < reminder.since
+                    || self.lib.entries.get(&id).is_some_and(|e| e.is_watched(n)))
+            {
+                continue;
+            }
+            let (episode, dub) = if n == ep {
+                confirmed(&self.lib, airing, rows.clone())
+            } else {
+                (false, false)
+            };
+            let mut listing = episode;
+            let mut english = dub;
+            let policy = self.lib.source_policy(id, n);
+            for r in &rows {
+                if r.usable(&self.lib.qualities)
+                    && policy.accepts(r)
+                    && policy.allows(&r.hash)
+                    && r.advertised_pack().is_some_and(|range| range.contains(&n))
+                {
+                    listing = true;
+                    english |= r.audio.rank("eng") == 0
+                        && self
+                            .lib
+                            .availability
+                            .compatible_audio(id, n, &r.hash, "English");
+                }
+            }
+            if n != ep && !listing {
+                continue;
+            }
+            if reminder.kind != Kind::Episode && english && !old.dub {
+                dubs.push(n)
+            } else if reminder.kind != Kind::Dub && listing && !old.episode {
+                released.push(n)
+            }
+            changed.push((
+                n,
+                Observation {
+                    checked: if n == ep { time } else { old.checked },
+                    episode: old.episode || listing,
+                    dub: old.dub || english,
+                    dub_at: if english && !old.dub {
+                        time
+                    } else {
+                        old.dub_at
+                    },
+                    ..old
+                },
+            ));
+        }
+        if let Some(r) = self.lib.reminders.get_mut(&id) {
+            r.recent.extend(changed);
+        }
         self.dirty = true;
-        if episode || dub {
-            self.schedule.alerts.push_back(Alert { id, ep, dub });
+        self.schedule.invalidate();
+        for (episodes, dub) in [(released, false), (dubs, true)] {
+            if episodes.is_empty() {
+                continue;
+            }
+            self.schedule.alerts.push_back(Alert { id, episodes, dub });
             if self.in_tray() && self.schedule.alerts.len() == 1 {
                 crate::tray::episode_alert(self.parent);
             }
+        }
+    }
+
+    pub(super) fn open_alert(&mut self) {
+        if let Some((_, id, n)) = self.schedule.notice_target.take()
+            && !self.lib.private
+            && let Some(r) = self.lib.reminders.get(&id)
+            && public(&self.lib, &r.anime)
+        {
+            self.select(r.anime.clone());
+            self.from_shelf = false;
+            self.jump_to_story(n);
         }
     }
 
@@ -397,22 +493,327 @@ impl App {
             return;
         }
         while let Some(alert) = self.schedule.alerts.pop_front() {
-            if let Some(r) = self.lib.reminders.get(&alert.id)
-                && public(&self.lib, &r.anime)
-                && !self
-                    .lib
-                    .entries
-                    .get(&alert.id)
-                    .is_some_and(|e| e.is_watched(alert.ep))
-            {
-                let message = if alert.dub {
-                    "English dub available"
-                } else {
-                    "New release"
-                };
-                self.notice = format!("{} · Episode {} · {message}", r.anime.title, alert.ep);
-                break;
-            }
+            let Some(r) = self
+                .lib
+                .reminders
+                .get(&alert.id)
+                .filter(|r| public(&self.lib, &r.anime))
+            else {
+                continue;
+            };
+            let eps = alert
+                .episodes
+                .into_iter()
+                .filter(|n| {
+                    !self
+                        .lib
+                        .entries
+                        .get(&alert.id)
+                        .is_some_and(|e| e.is_watched(*n))
+                })
+                .collect::<Vec<_>>();
+            let Some(&first) = eps.first() else { continue };
+            let kind = if alert.dub {
+                "English dub listed"
+            } else {
+                "New release"
+            };
+            let label = if eps.len() == 1 {
+                "Episode"
+            } else {
+                "Episodes"
+            };
+            self.notice = format!(
+                "{} · {label} {} · {kind}",
+                r.anime.title,
+                availability::ranges(eps)
+            );
+            self.schedule.notice_target = Some((self.notice.clone(), alert.id, first));
+            break;
         }
     }
+
+    pub(super) fn follow_series(&mut self, ui: &mut Ui, a: &Anime) {
+        if self.lib.private || !followable(&self.lib, a) {
+            return;
+        }
+        let following = self.lib.interests.sequels.contains_key(&a.id);
+        let label = if following {
+            "Unfollow sequels"
+        } else {
+            "Follow sequels"
+        };
+        let changed = if self.dialog == Some(Dialog::Panel(Panel::Series)) {
+            panels::action(
+                ui,
+                if following { "Mute bell" } else { "Bell" },
+                label,
+                false,
+            )
+            .clicked()
+        } else {
+            chrome::quiet_button(ui, label, false)
+        };
+        if changed {
+            self.set_following(a, !following);
+        }
+    }
+
+    fn set_following(&mut self, a: &Anime, enabled: bool) {
+        if self.lib.private || enabled && !followable(&self.lib, a) {
+            return;
+        }
+        if self
+            .schedule
+            .pending_follow
+            .is_some_and(|check| check.root == a.id)
+        {
+            self.schedule.pending_follow = None;
+        }
+        self.schedule
+            .last_follow
+            .retain(|&(root, _), _| root != a.id);
+        if enabled {
+            let mut series = a.clone();
+            series.related.retain(|(k, _)| k != FOLLOW_LINK);
+            update_chain(&mut series, None);
+            if chain(&series).next().is_some() {
+                self.schedule.last_follow.insert((a.id, a.id), now());
+            }
+            self.lib.interests.sequels.insert(a.id, series);
+        } else {
+            self.lib.interests.sequels.remove(&a.id);
+        }
+        self.rebuild_announcements();
+        self.dirty = true;
+        self.schedule.next_poll = 0;
+    }
+
+    // Older profiles mixed direct AniList relations and later seasons under
+    // SEQUEL. Multiple such links are ambiguous. Verify the root again before
+    // following any of them. Never remove the user's follow preference.
+    fn restore_follows(&mut self, time: u64) {
+        if self.schedule.follows_loaded || self.lib.private {
+            return;
+        }
+        self.schedule.follows_loaded = true;
+        for (&root, series) in &mut self.lib.interests.sequels {
+            if root != series.id {
+                continue;
+            }
+            self.dirty |= update_chain(series, None);
+            // A stored path needs only its latest season checked on startup.
+            if let Some(last) = chain(series).next_back() {
+                for id in std::iter::once(root).chain(chain(series).map(|a| a.id)) {
+                    if id != last.id {
+                        self.schedule.last_follow.insert((root, id), time);
+                    }
+                }
+            }
+        }
+        self.rebuild_announcements();
+    }
+
+    fn rebuild_announcements(&mut self) {
+        let mut titles = BTreeMap::new();
+        for (&root, series) in &self.lib.interests.sequels {
+            if root != series.id || !followable(&self.lib, series) {
+                continue;
+            }
+            for a in chain(series).take_while(|a| followable(&self.lib, a)) {
+                if matches!(
+                    a.airing_status.as_str(),
+                    "RELEASING" | "NOT_YET_RELEASED" | "HIATUS"
+                ) {
+                    titles.entry(a.id).or_insert_with(|| a.clone());
+                }
+            }
+        }
+        self.dirty |= self.lib.interests.announcements.keys().ne(titles.keys());
+        self.lib.interests.announcements = titles;
+        self.schedule.invalidate();
+    }
+
+    fn next_follow(&mut self, time: u64) -> Option<FollowCheck> {
+        if self.lib.private || time < self.schedule.next_follow {
+            return None;
+        }
+        for (&root, series) in &self.lib.interests.sequels {
+            if root != series.id || !followable(&self.lib, series) {
+                continue;
+            }
+            // Check the newest season first. Older links only need an
+            // occasional refresh in case AniList corrected a relation.
+            let last = chain(series)
+                .take_while(|a| followable(&self.lib, a))
+                .last()
+                .unwrap_or(series);
+            let candidates = std::iter::once(last)
+                .chain(std::iter::once(series))
+                .chain(chain(series).take_while(|a| followable(&self.lib, a)));
+            for a in candidates {
+                let key = (root, a.id);
+                let ttl = if a.id == last.id || a.airing_status != "FINISHED" {
+                    6 * 3600
+                } else {
+                    DAY
+                };
+                if self
+                    .schedule
+                    .last_follow
+                    .get(&key)
+                    .is_some_and(|&t| time.saturating_sub(t) < ttl)
+                {
+                    continue;
+                }
+                self.schedule.last_follow.insert(key, time);
+                self.schedule.next_follow = time.saturating_add(60);
+                let check = FollowCheck {
+                    root,
+                    id: a.id,
+                    started: time,
+                };
+                self.schedule.pending_follow = Some(check);
+                return Some(check);
+            }
+        }
+        None
+    }
+
+    fn receive_sequel(&mut self, check: FollowCheck, result: Result<Anime>) {
+        if self.schedule.pending_follow != Some(check) {
+            return;
+        }
+        self.schedule.pending_follow = None;
+        if let Ok(title) = result
+            && title.id == check.id
+        {
+            self.accept_sequel(check.root, title);
+        }
+    }
+
+    fn accept_sequel(&mut self, root: u64, title: Anime) {
+        if self.lib.private || !followable(&self.lib, &title) {
+            return;
+        }
+        let contains = |series: &Anime| {
+            std::iter::once(series)
+                .chain(chain(series))
+                .any(|a| a.id == title.id && (a.mal == 0 || title.mal == 0 || a.mal == title.mal))
+        };
+        let Some(series) = self.lib.interests.sequels.get(&root) else {
+            return;
+        };
+        if series.id != root || !contains(series) {
+            return;
+        }
+        // A season can belong to several followed paths. Apply corrections to
+        // all of them together so a stale path cannot restore an old notice.
+        let checked = self.schedule.last_follow.get(&(root, title.id)).copied();
+        for (&other, series) in &mut self.lib.interests.sequels {
+            if other != series.id || !contains(series) {
+                continue;
+            }
+            update_chain(series, Some(title.clone()));
+            if let Some(time) = checked {
+                self.schedule.last_follow.insert((other, title.id), time);
+            }
+        }
+        self.rebuild_announcements();
+        self.dirty = true;
+    }
+}
+
+// Only the follow preference holds these links. Catalog titles and the
+// calendar keep their ordinary AniList relationships.
+const FOLLOW_LINK: &str = "NEN_SEASON";
+const MAX_SEASONS: usize = 60;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FollowCheck {
+    root: u64,
+    id: u64,
+    started: u64,
+}
+
+fn followable(lib: &Library, a: &Anime) -> bool {
+    (1..=i32::MAX as u64).contains(&a.id)
+        && !a.adult
+        && !a.catalog_only
+        && !lib.entries.get(&a.id).is_some_and(|e| e.anime.adult)
+}
+
+fn chain(series: &Anime) -> impl DoubleEndedIterator<Item = &Anime> {
+    series
+        .related
+        .iter()
+        .filter(|(k, _)| k == FOLLOW_LINK)
+        .map(|(_, a)| a)
+}
+
+fn valid_season(a: &Anime) -> bool {
+    (1..=i32::MAX as u64).contains(&a.id)
+        && !a.adult
+        && !a.catalog_only
+        && matches!(a.format.as_str(), "TV" | "ONA" | "TV_SHORT")
+}
+
+fn unique_sequel(a: &Anime) -> Option<&Anime> {
+    let mut choices = a
+        .related
+        .iter()
+        .filter(|(kind, b)| kind == "SEQUEL" && valid_season(b))
+        .map(|(_, b)| b);
+    let next = choices.next()?;
+    (next.id != a.id && choices.all(|b| b.id == next.id)).then_some(next)
+}
+
+fn season_snapshot(a: &Anime) -> Anime {
+    let mut title = a.clone();
+    title.related.clear();
+    title.description.clear();
+    title
+}
+
+// Retain a verified suffix only while its previous link still points to
+// the same title. An absent, ambiguous or circular link ends the path.
+fn update_chain(series: &mut Anime, fresh: Option<Anime>) -> bool {
+    let mut path: Vec<_> = series
+        .related
+        .extract_if(.., |(k, _)| k == FOLLOW_LINK)
+        .map(|(_, a)| a)
+        .collect();
+    let old_ids = path.iter().map(|a| a.id).collect::<Vec<_>>();
+    let mut prefix = 0;
+    let next = unique_sequel(fresh.as_ref().unwrap_or(series)).map(season_snapshot);
+    let refreshed = fresh.is_some();
+    if let Some(mut a) = fresh {
+        if a.id == series.id {
+            a.related.retain(|(k, _)| k != FOLLOW_LINK);
+            *series = a;
+        } else if let Some(i) = path.iter().position(|old| old.id == a.id) {
+            a.related.clear();
+            a.description.clear();
+            path[i] = a;
+            prefix = i + 1;
+        }
+    }
+    if path.get(prefix).map(|a| a.id) != next.as_ref().map(|a| a.id) {
+        path.truncate(prefix);
+        path.extend(next);
+    } else if refreshed
+        && let Some(next) = next
+        && !next.airing_status.is_empty()
+    {
+        // A relation has status but lacks a full season's release dates.
+        path[prefix].airing_status = next.airing_status;
+    }
+    let mut seen = HashSet::from([series.id]);
+    let links = path
+        .into_iter()
+        .take(MAX_SEASONS)
+        .take_while(|a| valid_season(a) && seen.insert(a.id))
+        .map(|a| (FOLLOW_LINK.to_owned(), a));
+    series.related.extend(links);
+    old_ids.into_iter().ne(chain(series).map(|a| a.id))
 }

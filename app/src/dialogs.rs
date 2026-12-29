@@ -110,13 +110,16 @@ impl App {
         let tabbed = matches!(dialog, Dialog::Settings | Dialog::Help);
         let editor = dialog == Dialog::Shelves;
         let cast = dialog == Dialog::Panel(Panel::Credits);
-        let fixed_header =
-            matches!(dialog, Dialog::Panel(Panel::Credits)) && panels::fixed_header(ctx);
+        let fixed_header = matches!(dialog, Dialog::Panel(Panel::Credits | Panel::Series))
+            && panels::fixed_header(ctx);
         let batch = matches!(dialog, Dialog::Batch | Dialog::Download);
         let record = batch || matches!(dialog, Dialog::Watch | Dialog::NewList);
         let library = editor || record;
         let finding = dialog.is_source();
-        let fit_panel = matches!(dialog, Dialog::Panel(Panel::Range | Panel::Advisory));
+        let fit_panel = matches!(
+            dialog,
+            Dialog::Panel(Panel::Cuts | Panel::Story | Panel::Range | Panel::Advisory)
+        );
         let source_size = egui::Id::new((
             "source-height",
             dialog,

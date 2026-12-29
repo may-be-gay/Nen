@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(default)]
 pub struct Options {
     pub resume_seconds: u16,
+    pub story_prompt: bool,
     pub per_anime: Option<bool>,
     pub global: Choices,
     pub series: BTreeMap<u64, Choices>,
@@ -197,6 +198,7 @@ impl Library {
             .entry(episode)
             .or_default()
             .insert(hash.to_ascii_lowercase());
+        self.availability.forget_source(id, episode, hash);
         if let Some(e) = self.entries.get_mut(&id)
             && e.sources
                 .get(&episode)
@@ -257,13 +259,13 @@ impl Policy {
             group_rank(&self.preferred, &r.title).unwrap_or(usize::MAX),
         )
     }
+    pub fn accepts(&self, r: &Release) -> bool {
+        (!matches!(self.provider.as_str(), "Nyaa" | "Bangumi Moe") || r.provider == self.provider)
+            && !self.blocked.contains(&r.hash.to_ascii_lowercase())
+            && group_rank(&self.exclude, &r.title).is_none()
+    }
     pub fn filter(&self, rows: &mut Vec<Release>) {
-        rows.retain(|r| {
-            (!matches!(self.provider.as_str(), "Nyaa" | "Bangumi Moe")
-                || r.provider == self.provider)
-                && !self.blocked.contains(&r.hash.to_ascii_lowercase())
-                && group_rank(&self.exclude, &r.title).is_none()
-        });
+        rows.retain(|r| self.accepts(r));
         if !self.preferred.is_empty() {
             // Never promote an unrelated search result into the exact matches.
             rows.sort_by_cached_key(|r| (r.target.is_none(), self.rank(r)));

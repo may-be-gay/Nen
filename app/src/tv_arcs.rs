@@ -87,7 +87,10 @@ const BLEACH: &[(u32, &str)] = &[
     (343, "Lost Substitute Soul Reaper"),
 ];
 
-fn ranges(id: u64, count: u32) -> impl Iterator<Item = (u32, u32, &'static str)> {
+pub(in crate::app) fn ranges(
+    id: u64,
+    count: u32,
+) -> impl Iterator<Item = (u32, u32, &'static str)> {
     let (arcs, count) = match id {
         edits::ONE_PIECE => (ONE_PIECE, count),
         edits::BLEACH => (BLEACH, count.min(366)),

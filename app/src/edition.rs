@@ -2,6 +2,14 @@
 use super::*;
 use egui::{FontId, Rect, Sense, vec2};
 
+#[derive(Default, Clone, Copy)]
+enum Comparison {
+    #[default]
+    First,
+    Original(u32),
+    Edit(&'static Edit),
+}
+
 #[derive(Default)]
 pub(super) struct View {
     pub(super) shown: bool,
@@ -9,6 +17,7 @@ pub(super) struct View {
     pub(super) stream: Option<Box<Torrent>>,
     pub(super) attempts: Attempts,
     pub(super) arc: Option<&'static str>,
+    comparison: Comparison,
     private_cuts: Option<edits::Cuts>,
     scroll_to: Option<&'static str>,
 }
@@ -57,6 +66,7 @@ pub(super) fn download_label(id: u64, source: usize) -> String {
 
 #[derive(Clone, Copy)]
 enum RowAction {
+    Compare,
     Note,
     Download(usize),
     Queue(personal::QueueAction),
@@ -98,16 +108,25 @@ fn download_menu(
         };
         downloads.add(RowAction::Download(i), icon, download_label(a.id, i));
     }
-    if on_row && !app.lib.private {
+    if on_row && (!app.lib.private || !edit.episodes.is_empty()) {
         let mut menu = Menu::new();
-        app.queue_options(
-            &mut menu,
-            &personal::Video::edited(a, edit),
-            RowAction::Queue,
-        );
+        if !app.lib.private {
+            app.queue_options(
+                &mut menu,
+                &personal::Video::edited(a, edit),
+                RowAction::Queue,
+            );
+        }
         menu.panel("Download", "Download episode", downloads);
+        let mut more = Menu::new();
+        if !edit.episodes.is_empty() {
+            more.add(RowAction::Compare, "Compare", "Compare versions");
+        }
+        if !app.lib.private {
+            more.add(RowAction::Note, "Note", "Personal note");
+        }
         menu.divide();
-        menu.add(RowAction::Note, "Note", "Personal note");
+        menu.panel("More", "More", more);
         menu.show(popup, None)
     } else {
         downloads.show(popup, Some("Download episode"))
@@ -526,6 +545,12 @@ impl App {
             }
         }
     }
+
+    pub(super) fn compare_episode(&mut self, episode: u32) {
+        self.edition.comparison = Comparison::Original(episode);
+        self.open_dialog(Dialog::Panel(Panel::Cuts));
+    }
+
     pub(super) fn arc_selector(&mut self, ui: &mut Ui, id: u64, reserve: f32) {
         let arcs =
             std::iter::once((None, "All arcs")).chain(edits::arcs(id).map(|arc| (Some(arc), arc)));
@@ -676,6 +701,10 @@ impl App {
                 }
                 chrome::download_icon(&painter, download.center(), if active { fg } else { weak });
                 match download_menu(&response, &button, self, a, edit) {
+                    Some(RowAction::Compare) => {
+                        self.edition.comparison = Comparison::Edit(listing);
+                        self.open_dialog(Dialog::Panel(Panel::Cuts));
+                    }
                     Some(RowAction::Note) => self.open_edit_note(a, edit),
                     Some(RowAction::Download(source)) => self.download_edit(a.id, edit, source),
                     Some(RowAction::Queue(place)) => {
@@ -772,5 +801,305 @@ impl App {
                 self.start_edit(ui.ctx(), edit);
             }
         }
+    }
+}
+
+impl App {
+    pub(super) fn focus_edit(&mut self, edit: &'static Edit) {
+        self.episodes_open = true;
+        self.edition.shown = true;
+        self.edition.arc = None;
+        self.edition.scroll_to = Some(edit.episode_id());
+        self.episode_data.scroll_to = None;
+    }
+    // Once the edit runs out, offer the first missing TV episode. Never seek
+    // into a different version by converting the elapsed fraction.
+    pub(super) fn offer_original(&mut self, item: &Item) {
+        let Item::Edit(a, edit, _) = item else { return };
+        if self.lib.private
+            || self.together.connected()
+            || edit.next(a.id).is_some()
+            || edit.episodes.is_empty()
+            || self.selected.as_ref().is_none_or(|title| title.id != a.id)
+        {
+            return;
+        }
+        let Some(entry) = self
+            .lib
+            .entries
+            .get(&a.id)
+            .filter(|e| e.edits.finished(edit))
+        else {
+            return;
+        };
+        let first = entry.required_tv_episode();
+        if first == 0 || first > a.row_count() || a.upcoming(first, now()) {
+            return;
+        }
+        self.from_shelf = false;
+        self.compare_episode(first);
+    }
+    pub(super) fn compare_cuts(&mut self, ui: &mut Ui) -> bool {
+        let Some(a) = self.selected.clone() else {
+            return true;
+        };
+        let Some(series) = edits::name(a.id) else {
+            return true;
+        };
+        let last = a.row_count().max(1);
+        let first = self
+            .lib
+            .entries
+            .get(&a.id)
+            .map_or(1, |e| e.required_tv_episode());
+        let focus = self.edition.comparison;
+        let mut n = match focus {
+            Comparison::Edit(row) => {
+                for &episode in &row.episodes {
+                    if self.original_cut(ui, &a, episode) {
+                        return true;
+                    }
+                }
+                ui.separator();
+                return self.alternate_cut(ui, &a, row, series);
+            }
+            Comparison::Original(n) => n,
+            Comparison::First => first,
+        }
+        .clamp(1, last);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_sized(
+                [73., 31.],
+                egui::Label::new(egui::RichText::new("TV episode").font(chrome::bold(14.))),
+            );
+            if chrome::square_sized(ui, "Previous", "Previous episode", n > 1, 31.).clicked() {
+                n -= 1;
+            }
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size = vec2(53., 31.);
+                ui.add(egui::DragValue::new(&mut n).range(1..=last));
+            });
+            if chrome::square_sized(ui, "Next", "Next episode", n < last, 31.).clicked() {
+                n += 1;
+            }
+            if first <= last
+                && first != n
+                && chrome::quiet_button(ui, &format!("First unfinished · {first}"), false)
+            {
+                n = first;
+            }
+        });
+        self.edition.comparison = Comparison::Original(n);
+        ui.separator();
+        if self.original_cut(ui, &a, n) {
+            return true;
+        }
+        let mut found = false;
+        for row in edits::catalog(a.id)
+            .iter()
+            .filter(|r| r.episodes.contains(&n))
+        {
+            if !found {
+                ui.separator();
+                found = true;
+            }
+            if self.alternate_cut(ui, &a, row, series) {
+                return true;
+            }
+        }
+        if !found {
+            panels::caption(ui, format!("No {series} version for episode {n}."))
+        }
+        false
+    }
+
+    fn original_cut(&mut self, ui: &mut Ui, a: &Anime, n: u32) -> bool {
+        let e = self.lib.entries.get(&a.id);
+        let known = e
+            .and_then(|e| e.durations.get(&n))
+            .copied()
+            .filter(|s| *s > 0.);
+        let duration = match known {
+            Some(t) => stamp(t),
+            None if a.minutes > 0 => format!("About {} min", a.minutes),
+            None => "Runtime unknown".into(),
+        };
+        let watched = e.is_some_and(|e| e.is_watched(n));
+        let at = e
+            .and_then(|e| e.positions.get(&n))
+            .copied()
+            .unwrap_or_default();
+        let status = if watched {
+            "Watched".into()
+        } else if at > 0. {
+            format!("Resume at {}", stamp(at))
+        } else {
+            String::new()
+        };
+        let title = format!("Original · Episode {n}");
+        let mut meta = Vec::new();
+        if self.lib.episode_names
+            && let Some(name) = self.episode_title(a.id, n)
+            && !name.is_empty()
+        {
+            meta.push(name.to_owned());
+        }
+        if let Some(tracks) = self.lib.availability.summary(a.id, n)
+            && !tracks.is_empty()
+        {
+            meta.push(tracks);
+        }
+        if !status.is_empty() {
+            meta.push(status);
+        }
+        let (response, rect) = panels::episode_row(
+            ui,
+            &title,
+            &meta.join(" · "),
+            panels::RowEnd::Time {
+                text: &duration,
+                estimate: known.is_none(),
+            },
+        );
+        if ui.is_rect_visible(rect) {
+            self.episode_page(ui.ctx(), a, crate::episodes::metadata::page(n));
+            self.tv_preview(ui, rect, a, n, watched);
+        }
+        if response.clicked() {
+            self.jump_to_story(n);
+            return true;
+        }
+        false
+    }
+
+    fn cut_details(&self, id: u64, version: &Edit) -> (String, String, bool) {
+        let pos = self
+            .lib
+            .entries
+            .get(&id)
+            .and_then(|e| e.edits.records.get(&version.id));
+        let watched = pos.is_some_and(|p| p.watched);
+        let status = if watched {
+            "Watched".to_owned()
+        } else if let Some(pos) = pos.filter(|p| p.position > 0.) {
+            format!("Resume at {}", stamp(pos.position))
+        } else {
+            String::new()
+        };
+        let tracks = self
+            .lib
+            .availability
+            .edit_summary(id, &version.id)
+            .unwrap_or_else(|| {
+                let mut audio = version
+                    .sources
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.is_empty())
+                    .map(|(i, _)| source_name(id, i))
+                    .filter(|s| matches!(*s, "English subtitles" | "English dub"))
+                    .collect::<Vec<_>>();
+                audio.dedup();
+                if audio.len() == 2 {
+                    "English subs and dub".into()
+                } else {
+                    audio.join(" · ")
+                }
+            });
+        (tracks, status, watched)
+    }
+
+    fn alternate_cut(&mut self, ui: &mut Ui, a: &Anime, row: &'static Edit, series: &str) -> bool {
+        let (tracks, status, watched) = self.cut_details(a.id, row);
+        let title = format!("{series} · {}", row.label(self.edit_titles(a.id, row)));
+        let mut meta = row.coverage();
+        let Some(extended) = row.extended.as_deref() else {
+            for label in [&tracks, &status] {
+                if !label.is_empty() {
+                    meta.push_str(" · ");
+                    meta.push_str(label);
+                }
+            }
+            let (response, rect) = panels::episode_row(
+                ui,
+                &title,
+                &meta,
+                panels::RowEnd::Time {
+                    text: &stamp(row.seconds as f64),
+                    estimate: false,
+                },
+            );
+            if ui.is_rect_visible(rect) {
+                self.edit_preview(ui, rect, a, row, watched);
+            }
+            if response.clicked() {
+                self.focus_edit(row);
+                return true;
+            }
+            return false;
+        };
+        // An extended release inherits its TV mapping, but not the runtime,
+        // language evidence or saved position of the standard release.
+        let (other_tracks, other_status, other_watched) = self.cut_details(a.id, extended);
+        let shared = tracks == other_tracks;
+        if shared && !tracks.is_empty() {
+            meta.push_str(" · ");
+            meta.push_str(&tracks);
+        }
+        let mut selected = None;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.;
+            let (area, _) = ui.allocate_exact_size(vec2(90., 56.), Sense::hover());
+            let rect = Rect::from_center_size(area.left_center() + vec2(50., 0.), vec2(80., 45.));
+            if ui.is_rect_visible(rect) {
+                ui.painter().rect_filled(rect, 4., ui.visuals().window_fill);
+                self.edit_preview(ui, rect, a, row, watched || other_watched);
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.;
+                ui.add_space(6.);
+                ui.label(egui::RichText::new(&title).font(chrome::bold(13.)));
+                panels::caption(ui, &meta);
+                ui.add_space(3.);
+                for (cut, label, langs, progress) in [
+                    (row, "Standard", tracks, status),
+                    (extended, "Extended", other_tracks, other_status),
+                ] {
+                    let mut detail = if shared { String::new() } else { langs };
+                    if !progress.is_empty() {
+                        if !detail.is_empty() {
+                            detail.push_str(" · ");
+                        }
+                        detail.push_str(&progress);
+                    }
+                    let time = stamp(cut.seconds as f64);
+                    if panels::item_row(
+                        ui,
+                        "",
+                        label,
+                        0.,
+                        false,
+                        panels::RowEnd::Time {
+                            text: &time,
+                            estimate: false,
+                        },
+                    )
+                    .on_hover_text(format!("{title} · {label}"))
+                    .clicked()
+                    {
+                        selected = Some(cut.id == extended.id);
+                    }
+                    if !detail.is_empty() {
+                        panels::caption(ui, &detail);
+                    }
+                }
+            });
+        });
+        if let Some(extended) = selected {
+            self.select_cut(row, extended);
+            self.focus_edit(row);
+            return true;
+        }
+        false
     }
 }

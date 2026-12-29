@@ -1,7 +1,18 @@
 use super::*;
 
-fn day_button(ui: &mut Ui, r: Rect, day: u64, data: &CalendarData, active: bool) -> egui::Response {
+fn day_button(
+    app: &mut App,
+    ui: &mut Ui,
+    r: Rect,
+    day: u64,
+    today: u64,
+    data: &CalendarData,
+    active: bool,
+) -> egui::Response {
     let response = ui.interact(r, ui.id().with(("calendar-day", day)), Sense::click());
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     let slots = data.days.get(&day).map_or(&[][..], Vec::as_slice);
     let caption = || match slots.len() {
         0 => label(day),
@@ -14,22 +25,42 @@ fn day_button(ui: &mut Ui, r: Rect, day: u64, data: &CalendarData, active: bool)
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_ui(|ui| {
-            ui.set_max_width(315.);
             ui.label(RichText::new(caption()).font(chrome::bold(12.5)));
+            if slots.is_empty() {
+                return;
+            }
+            ui.set_width((ui.ctx().content_rect().width() - 40.).clamp(150., 292.));
+            ui.spacing_mut().item_spacing.y = 6.;
             for slot in slots.iter().take(4) {
-                let title = &data.titles[&slot.id].title;
-                if let Some(air) = slot.airing {
-                    ui.horizontal_top(|ui| {
-                        ui.label(RichText::new(&slot.clock).weak().size(12.));
-                        let detail = format!("{title} · Ep. {}", air.episode);
-                        ui.add(egui::Label::new(RichText::new(detail).size(12.)).wrap());
-                    });
+                let a = &data.titles[&slot.id];
+                let detail = if let Some(air) = slot.airing {
+                    format!("{} · Episode {}", slot.clock, air.episode)
+                } else if a.format == "MOVIE" {
+                    "Film release".to_owned()
                 } else {
-                    ui.label(RichText::new(title).size(12.));
-                }
+                    "Premiere".to_owned()
+                };
+                ui.horizontal(|ui| {
+                    if !app.lib.private && !(app.lib.spoiler_protection && day > today) {
+                        let (art, _) = ui.allocate_exact_size(vec2(28., 42.), Sense::hover());
+                        ui.painter().rect_filled(art, 3., ui.visuals().panel_fill);
+                        chrome::icon(ui, "Player", art.center(), ui.visuals().weak_text_color());
+                        if !a.cover.is_empty() {
+                            app.poster(ui, a, art, 1.);
+                        }
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        ui.add(
+                            egui::Label::new(RichText::new(&a.title).font(chrome::bold(12.)))
+                                .wrap(),
+                        );
+                        panels::caption(ui, detail);
+                    });
+                });
             }
             if slots.len() > 4 {
-                ui.weak(format!("+{} more", slots.len() - 4));
+                panels::caption(ui, format!("{} more", slots.len() - 4));
             }
         })
 }
@@ -37,6 +68,7 @@ fn day_button(ui: &mut Ui, r: Rect, day: u64, data: &CalendarData, active: bool)
 // The year view uses the same local day keys as the detailed grid. Only the
 // visible months need to lay out text, even when the window is narrow.
 pub(super) fn year_view(
+    app: &mut App,
     ui: &mut Ui,
     year: u16,
     today: u64,
@@ -59,10 +91,14 @@ pub(super) fn year_view(
     // Fit all three rows at desktop sizes, but keep days easy to hit on a short window.
     let visible = ui.ctx().content_rect().height() - 208.;
     let fit = (visible / (12 / cols) as f32 - 74.) / 6.;
-    let cell_h = (cell_w * 0.71).min(fit).clamp(20., 30.).floor();
+    let min_h = if cols == 4 { 18. } else { 20. };
+    let cell_h = (cell_w * 0.71).min(fit).clamp(min_h, 30.).floor();
     let h = 56. + 6. * cell_h;
-    let (bounds, _) =
-        ui.allocate_exact_size(vec2(width, (12 / cols) as f32 * (h + 18.)), Sense::hover());
+    let rows = (12 / cols) as f32;
+    let (bounds, _) = ui.allocate_exact_size(
+        vec2(width, rows * h + (rows - 1.) * 18. + 1.),
+        Sense::hover(),
+    );
     let mut choice = None;
     let fg = ui.visuals().text_color();
     let weak = ui.visuals().weak_text_color();
@@ -84,6 +120,9 @@ pub(super) fn year_view(
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let name = month_name(month);
         r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+        if r.gained_focus() {
+            r.scroll_to_me(None);
+        }
         if r.clicked() {
             choice = Some((span.first, false));
         }
@@ -104,7 +143,11 @@ pub(super) fn year_view(
             p.text(
                 title.right_center() - vec2(23., 0.),
                 Align2::RIGHT_CENTER,
-                count,
+                if count == 1 {
+                    "1 release".into()
+                } else {
+                    format!("{count} releases")
+                },
                 FontId::proportional(11.5),
                 weak,
             );
@@ -129,7 +172,7 @@ pub(super) fn year_view(
                 );
             let amount = days.get(&day).map_or(0, Vec::len);
             let rect = Rect::from_center_size(center, vec2(cell_w, cell_h));
-            let r = day_button(ui, rect, day, data, false);
+            let r = day_button(app, ui, rect, day, today, data, false);
             let p = ui.painter();
             let highlighted = r.hovered() || r.has_focus();
             if highlighted || amount > 0 {
@@ -206,7 +249,7 @@ impl App {
             let selected = self.schedule.selected == Some(day);
             let slots = data.days.get(&day).map_or(&[][..], Vec::as_slice);
             let count = slots.len();
-            let button = day_button(ui, r, day, data, selected);
+            let button = day_button(self, ui, r, day, today, data, selected);
             let t = chrome::transition(
                 ui.ctx(),
                 button.id.with("calendar"),

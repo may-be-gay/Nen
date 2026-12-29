@@ -231,6 +231,19 @@ impl App {
         if self.playing.is_some() || self.waiting.is_some() || crate::network::status().is_err() {
             return;
         }
+        if let Some(check) = self.next_season_check(time) {
+            self.schedule.start(ctx, None, move |_| {
+                let result = check.fetch();
+                Reply::Season(check, result)
+            });
+            return;
+        }
+        if let Some(check) = self.next_follow(time) {
+            self.schedule.start(ctx, None, move |_| {
+                Reply::Sequel(check, catalog::by_id(check.id, false))
+            });
+            return;
+        }
         if !ids.is_empty() {
             ids.truncate(24);
             self.schedule.start(ctx, None, move |canceled| {
@@ -265,6 +278,7 @@ impl App {
 
     pub(in crate::app) fn schedule_tick(&mut self, ctx: &Context) {
         if self.lib.private {
+            self.access.stop_checks();
             if self.schedule.worker.is_some()
                 || !self.schedule.alerts.is_empty()
                 || !self.schedule.cache.is_empty()
@@ -273,6 +287,9 @@ impl App {
                 self.schedule = State::default();
             }
             return;
+        }
+        if !self.schedule.follows_loaded {
+            self.restore_follows(now());
         }
         let visible = std::mem::take(&mut self.schedule.visible)
             && self.page == "Lists"
@@ -288,7 +305,12 @@ impl App {
             self.schedule.worker = None;
             self.schedule.next_poll = 0;
         }
-        if !visible && self.lib.reminders.is_empty() && self.schedule.worker.is_none() {
+        if !visible
+            && self.lib.reminders.is_empty()
+            && self.lib.interests.sequels.is_empty()
+            && !self.has_season_checks()
+            && self.schedule.worker.is_none()
+        {
             return;
         }
         let time = now();
@@ -306,6 +328,8 @@ impl App {
                     self.schedule.next_poll = time + if result.is_err() { 60 } else { 3 };
                     self.schedule.save_page(span, &ids, result, time);
                 }
+                Reply::Season(check, result) => self.receive_season_check(check, result, time),
+                Reply::Sequel(check, answer) => self.receive_sequel(check, answer),
                 Reply::Release(airing, result) => self.accept_release(airing, result, time),
             }
         }

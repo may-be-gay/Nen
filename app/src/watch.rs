@@ -354,6 +354,7 @@ impl App {
         enum Item {
             Complete,
             Reset,
+            Compare,
             Range,
             Source,
             Note,
@@ -392,9 +393,18 @@ impl App {
         if solo {
             menu.add(Item::Source, "Source", "Choose a source");
         }
-        if !self.lib.private {
-            menu.add(Item::Note, "Note", "Personal note");
+        let mut more = Menu::new();
+        if aired
+            && edits::catalog(a.id)
+                .iter()
+                .any(|row| row.episodes.contains(&n))
+        {
+            more.add(Item::Compare, "Compare", "Compare versions");
         }
+        if !self.lib.private {
+            more.add(Item::Note, "Note", "Personal note");
+        }
+        menu.panel("More", "More", more);
         let Some(action) = menu.context(target) else {
             return;
         };
@@ -404,6 +414,7 @@ impl App {
                 self.dirty = true;
             }
             Item::Range => self.edit_range(a, n),
+            Item::Compare => self.compare_episode(n),
             Item::Reset => {
                 self.lib.entry(a).reset_time(n);
                 self.dirty = true;

@@ -3,22 +3,30 @@ use egui::{RichText, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Panel {
+    Series,
+    Story,
     Range,
     Year,
+    Cuts,
     Credits,
     Advisory,
 }
 impl Panel {
     pub(super) fn title(self) -> &'static str {
         match self {
+            Self::Series => "Series",
             Self::Year => "My year in anime",
             Self::Range => "Edit episodes",
+            Self::Story => "Continue in story order",
+            Self::Cuts => "Compare versions",
             Self::Credits => "Cast and extras",
             Self::Advisory => "Content notes",
         }
     }
     pub(super) fn size(self) -> Vec2 {
         match self {
+            Self::Cuts => vec2(646., 460.),
+            Self::Story | Self::Advisory => vec2(510., 355.),
             _ => vec2(680., 555.),
         }
     }
@@ -182,6 +190,40 @@ pub(super) fn select(
     .inner
 }
 
+pub(super) fn dropdown<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    label: &str,
+    current: &mut T,
+    options: &[(T, &str)],
+    width: f32,
+) {
+    let text = options
+        .iter()
+        .find(|(value, _)| value == current)
+        .or(options.first())
+        .map_or("", |(_, s)| *s);
+    if let Some(value) = ui
+        .allocate_ui_with_layout(
+            vec2(width, 33.),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                chrome::select_value(
+                    ui,
+                    label,
+                    text,
+                    egui::FontId::proportional(12.),
+                    33.,
+                    options.iter().copied(),
+                    *current,
+                )
+            },
+        )
+        .inner
+    {
+        *current = value;
+    }
+}
+
 pub(super) fn row(
     ui: &mut Ui,
     label: &str,
@@ -195,6 +237,20 @@ pub(super) fn row(
 pub(super) enum RowEnd<'a> {
     Icon(&'a str),
     Disclosure(&'a str, bool),
+    Time { text: &'a str, estimate: bool },
+}
+
+pub(super) fn episode_row(
+    ui: &mut Ui,
+    title: &str,
+    detail: &str,
+    end: RowEnd<'_>,
+) -> (egui::Response, egui::Rect) {
+    let response = item_row(ui, title, detail, 92., false, end);
+    let rect =
+        egui::Rect::from_center_size(response.rect.left_center() + vec2(50., 0.), vec2(80., 45.));
+    ui.painter().rect_filled(rect, 4., ui.visuals().window_fill);
+    (response, rect)
 }
 
 pub(super) fn item_row(
@@ -237,6 +293,13 @@ pub(super) fn item_row(
     let extra = match end {
         RowEnd::Icon(_) => 0.,
         RowEnd::Disclosure(_, _) => 65.,
+        RowEnd::Time { text, .. } => {
+            ui.painter()
+                .layout_no_wrap(text.into(), chrome::bold(12.), fg)
+                .size()
+                .x
+                + 6.
+        }
     };
     job.wrap.max_width = (w - 45. - reserve - extra).max(12.);
     job.wrap.max_rows = 4;
@@ -255,7 +318,7 @@ pub(super) fn item_row(
     response.widget_info(|| {
         let action = match end {
             RowEnd::Icon(_) => "",
-            RowEnd::Disclosure(label, _) => label,
+            RowEnd::Disclosure(label, _) | RowEnd::Time { text: label, .. } => label,
         };
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -284,6 +347,19 @@ pub(super) fn item_row(
         let center = r.right_center() - vec2(17., 0.);
         match end {
             RowEnd::Icon(icon) => chrome::icon(ui, icon, center, shade),
+            RowEnd::Time {
+                text: time,
+                estimate,
+            } => {
+                ui.painter().text(
+                    center - vec2(15., 0.),
+                    egui::Align2::RIGHT_CENTER,
+                    time,
+                    chrome::bold(12.),
+                    if estimate { muted } else { fg },
+                );
+                chrome::icon(ui, "Next", center, shade);
+            }
             RowEnd::Disclosure(text, open) => {
                 ui.painter().text(
                     center - vec2(12., 0.),
@@ -301,6 +377,10 @@ pub(super) fn item_row(
         }
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub(super) fn choice(ui: &mut Ui, label: &str, detail: &str) -> bool {
+    row(ui, label, detail, 0., false).clicked()
 }
 
 impl App {
@@ -331,8 +411,11 @@ impl App {
     }
     pub(super) fn panel_contents(&mut self, ui: &mut Ui, panel: Panel) -> bool {
         match panel {
+            Panel::Series => self.series_panel(ui),
             Panel::Year => self.year_panel(ui),
             Panel::Range => self.range_panel(ui),
+            Panel::Story => self.story_panel(ui),
+            Panel::Cuts => self.compare_cuts(ui),
             Panel::Credits => self.credits_panel(ui),
             Panel::Advisory => self.advisory_panel(ui),
         }
@@ -340,6 +423,7 @@ impl App {
     pub(super) fn title_links(&mut self, ui: &mut Ui, a: &Anime) {
         let mut row = |ui: &mut Ui| {
             ui.spacing_mut().item_spacing.x = 15.;
+            self.series_link(ui, a);
             self.order_link(ui, a);
             if a.id != 0 && !a.adult && chrome::quiet_button(ui, "Cast and extras", true) {
                 self.show_credits(ui.ctx(), a);

@@ -1019,6 +1019,36 @@ impl Audio {
 impl Release {
     // Reminders only have the provider listing. Unlike playback, they cannot
     // inspect a pack's files or assume that an A/B segment is a full episode.
+    pub(crate) fn advertised_pack(&self) -> Option<std::ops::RangeInclusive<u32>> {
+        let target = self.target.as_ref()?;
+        if target.single || target.feature || target.collection {
+            return None;
+        }
+        let title = normalized(&self.title);
+        let title = strip_group(&title);
+        if fractional_episode(title)
+            || season_range().is_match(title)
+            || supplemental(title)
+            || re!(r"\b(?:preview|trailer|sample|specials?)\b").is_match(title)
+        {
+            return None;
+        }
+        let (first, last) = episode(title)?;
+        let start = first.checked_sub(target.offset)?;
+        let end = last.checked_sub(target.offset)?;
+        if start == 0 || end <= start || end - start > 500 || !(start..=end).contains(&target.ep) {
+            return None;
+        }
+        Some(start..=end)
+    }
+    pub(crate) fn listed_range(&self) -> Option<std::ops::RangeInclusive<u32>> {
+        let ep = self.target.as_ref()?.ep;
+        if self.advertises_episode(ep) {
+            Some(ep..=ep)
+        } else {
+            self.advertised_pack()
+        }
+    }
     pub(crate) fn advertises_episode(&self, ep: u32) -> bool {
         self.target
             .as_ref()
@@ -1084,6 +1114,29 @@ impl Series {
         ))
     }
 
+    fn listing_target(&self, title: &str) -> Option<Target> {
+        let s = strip_group(title);
+        if self.feature || season_range().is_match(s) || supplemental(s) || fractional_episode(s) {
+            return None;
+        }
+        let (first, last) = episode(s)?;
+        if first == 0 || last < first {
+            return None;
+        }
+        for offset in [0, self.stage, self.split, self.identity.continuous] {
+            if first <= offset || last - offset > self.episodes.max(1) {
+                continue;
+            }
+            if let Some(t) = self.target(title, first - offset)
+                && t.offset == offset
+                && !t.collection
+            {
+                return Some(t);
+            }
+        }
+        None
+    }
+
     fn different_episode(&self, title: &str, ep: u32) -> bool {
         let s = strip_group(title);
         if self.feature {
@@ -1102,13 +1155,37 @@ impl Series {
     }
 }
 
+// Coverage checks share the existing queries and season matcher. They keep
+// separately numbered releases in the result without starting a torrent.
+pub(crate) fn audio_listings(
+    a: Anime,
+    ep: u32,
+    code: &str,
+    provider: &str,
+) -> Result<Vec<Release>> {
+    let q = query(&a, ep);
+    search_rows(a, ep, &q, code, false, provider, true)
+}
+
 pub fn search(
+    a: Anime,
+    ep: u32,
+    q: &str,
+    lang: &str,
+    adult: bool,
+    provider: &str,
+) -> Result<Vec<Release>> {
+    search_rows(a, ep, q, lang, adult, provider, false)
+}
+
+fn search_rows(
     mut a: Anime,
     ep: u32,
     q: &str,
     lang: &str,
     adult: bool,
     provider: &str,
+    coverage: bool,
 ) -> Result<Vec<Release>> {
     let custom = q != query(&a, ep);
     // Imported watch entries can have only an ID and a display title.
@@ -1180,7 +1257,17 @@ pub fn search(
                     for mut r in list {
                         if seen.insert(r.hash.to_ascii_lowercase()) {
                             let title = series.identity.normalize(&r.title);
-                            r.target = series.target(&title, ep);
+                            if coverage {
+                                if r.audio.rank(lang) != 0 {
+                                    continue;
+                                }
+                                r.target = series.listing_target(&title);
+                                if r.target.is_none() {
+                                    continue;
+                                }
+                            } else {
+                                r.target = series.target(&title, ep);
+                            }
                             // Keep manual searches open, but do not offer a different
                             // numbered episode as an alternative to a missing dub.
                             if r.target.is_none()

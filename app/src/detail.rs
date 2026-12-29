@@ -402,9 +402,11 @@ impl App {
         // Keep the edition tabs in the same place when switching versions.
         // Move downloads up first so the arc, sort and filler controls stay together.
         let separate_batch = batch && width < if edition.is_some() { 615. } else { 510. };
-        let stack_controls =
-            separate_batch || (edition.is_some() && width < 930.) || (show_filter && width < 355.);
-        let compact_selector = edition.is_some() && width < 490.;
+        let edition_width = if a.id == edits::BLEACH { 895. } else { 825. };
+        let stack_controls = separate_batch
+            || (edition.is_some() && width < edition_width)
+            || (show_filter && width < 355.);
+        let compact_selector = edition.is_some() && width < 466.;
         let split_filters = show_filter && tv_arcs && width < 355.;
         if a.row_count() == 0 && edition.is_none() {
             ui.weak(if a.format.is_empty() {
@@ -1237,14 +1239,42 @@ impl App {
     }
 
     fn release_list(&mut self, ui: &mut Ui) {
-        if source_tools(ui, &mut self.source_language, &mut self.source_query) {
+        if source_tools(
+            ui,
+            &mut self.source_language,
+            &mut self.source_query,
+            &mut self.access.source,
+        ) {
             self.sources(ui.ctx());
             return;
         }
         let language = self.source_language.as_str();
+        let checked = |r: &Release| {
+            self.selected
+                .as_ref()
+                .and_then(|a| self.lib.availability.source_tracks(a.id, self.ep, &r.hash))
+        };
         let applies = |r: &&Release| {
-            language.is_empty()
-                || language == "Not specified" && r.audio.names.is_empty()
+            if self.access.source > 0 {
+                return self.selected.as_ref().is_some_and(|a| {
+                    self.lib.availability.allowed(
+                        a.id,
+                        self.ep,
+                        &r.hash,
+                        self.access.source,
+                        language,
+                    )
+                });
+            }
+            if language.is_empty() {
+                return true;
+            }
+            if let Some(t) = checked(r)
+                && (!t.audio.is_empty() || !t.ad.is_empty())
+            {
+                return t.audio.contains(language) || t.ad.contains(language);
+            }
+            language == "Not specified" && r.audio.names.is_empty()
                 || r.audio.names.contains(&language)
         };
         let current = self.switching_hash();
@@ -1260,7 +1290,9 @@ impl App {
             ui.label(RichText::new("No matching sources").font(chrome::bold(15.)));
             ui.add_space(5.);
             ui.label(
-                RichText::new(if language.is_empty() {
+                RichText::new(if self.access.source > 0 {
+                    "Choose All sources to include unverified tracks."
+                } else if language.is_empty() {
                     "Use Search manually to try another title or episode number."
                 } else {
                     "Select All languages to see more sources."
@@ -1272,7 +1304,7 @@ impl App {
         }
         let mut choice = None;
         for r in visible {
-            if release_row(ui, r, current) {
+            if release_row(ui, r, current, checked(r)) {
                 choice = Some(r);
             }
         }
@@ -1285,7 +1317,7 @@ impl App {
             .id_salt(("other sources", self.generation))
             .show_unindented(ui, |ui| {
                 for r in other.iter().filter(applies) {
-                    if release_row(ui, r, current) {
+                    if release_row(ui, r, current, checked(r)) {
                         choice = Some(r);
                     }
                 }
@@ -1300,7 +1332,12 @@ impl App {
     }
 }
 
-fn source_tools(ui: &mut Ui, language: &mut String, query: &mut String) -> bool {
+fn source_tools(
+    ui: &mut Ui,
+    language: &mut String,
+    query: &mut String,
+    tracks: &mut usize,
+) -> bool {
     let width = ui.available_width();
     let mut search = egui::collapsing_header::CollapsingState::load_with_default_open(
         ui.ctx(),
@@ -1308,17 +1345,27 @@ fn source_tools(ui: &mut Ui, language: &mut String, query: &mut String) -> bool 
         false,
     );
     let mut focus = false;
+    let track_options = &[
+        (0, "All sources"),
+        (1, "Verified audio"),
+        (2, "Audio description"),
+        (3, "Descriptive captions"),
+    ];
     let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
     ui.allocate_ui_with_layout(vec2(width, 34.), layout, |ui| {
         ui.label(
-            RichText::new(if width < 415. {
+            RichText::new(if width < 575. {
                 "Audio"
             } else {
                 "Audio language"
             })
             .font(chrome::bold(12.)),
         );
-        let field_width = (width - 158.).clamp(134., 172.);
+        let field_width = if (485.0..575.).contains(&width) {
+            (width - 375.).clamp(132., 160.)
+        } else {
+            (width - 158.).clamp(134., 172.)
+        };
         ui.allocate_ui_with_layout(
             vec2(field_width, 34.),
             egui::Layout::top_down(egui::Align::Min),
@@ -1337,7 +1384,7 @@ fn source_tools(ui: &mut Ui, language: &mut String, query: &mut String) -> bool 
                     .chain(std::iter::once(("Not specified", "Not specified")));
                 if let Some(new) = chrome::select(
                     ui,
-                    "source-language",
+                    "Audio language",
                     label,
                     FontId::proportional(12.),
                     34.,
@@ -1348,6 +1395,9 @@ fn source_tools(ui: &mut Ui, language: &mut String, query: &mut String) -> bool 
                 }
             },
         );
+        if width >= 500. {
+            panels::dropdown(ui, "Source tracks", tracks, track_options, 176.);
+        }
         let label = if search.is_open() {
             "Hide search"
         } else {
@@ -1363,6 +1413,10 @@ fn source_tools(ui: &mut Ui, language: &mut String, query: &mut String) -> bool 
             focus = search.is_open();
         }
     });
+    if width < 500. {
+        ui.add_space(6.);
+        panels::dropdown(ui, "Source tracks", tracks, track_options, width.min(205.));
+    }
     let mut submit = false;
     search.show_body_unindented(ui, |ui| {
         ui.add_space(10.);
@@ -1474,7 +1528,12 @@ fn source_button(ui: &mut Ui, text: &str) -> bool {
     .clicked()
 }
 
-fn release_row(ui: &mut Ui, r: &Release, current: Option<&str>) -> bool {
+fn release_row(
+    ui: &mut Ui,
+    r: &Release,
+    current: Option<&str>,
+    checked: Option<&availability::Tracks>,
+) -> bool {
     let active = current.is_some_and(|hash| r.hash.eq_ignore_ascii_case(hash));
     let wide = ui.available_width() >= 400.;
     let inset = if wide { 65. } else { 9. };
@@ -1497,7 +1556,8 @@ fn release_row(ui: &mut Ui, r: &Release, current: Option<&str>) -> bool {
         meta.push_str(&r.size);
     }
     let unit = if r.seeds == 1 { "seed" } else { "seeds" };
-    meta.push_str(&format!(" · {} {unit} · {}", r.seeds, r.audio.label()));
+    let label = checked.map_or_else(|| r.audio.label(), availability::Tracks::summary);
+    meta.push_str(&format!(" · {} {unit} · {label}", r.seeds));
     let mut meta = egui::text::LayoutJob::simple(meta, FontId::proportional(11.), muted, width);
     meta.sections[0].format.line_height = Some(15.);
     let (title, meta) = ui.fonts_mut(|fonts| (fonts.layout_job(title), fonts.layout_job(meta)));

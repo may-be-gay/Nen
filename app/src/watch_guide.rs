@@ -434,3 +434,45 @@ impl Row<'_> {
         })
     }
 }
+
+pub(super) fn following(
+    id: u64,
+    covered: std::ops::RangeInclusive<u32>,
+    final_ep: bool,
+    path: Option<usize>,
+) -> Vec<Part> {
+    let Some(story) = story_for(id) else {
+        return vec![];
+    };
+    let story = path
+        .and_then(|p| paths_for(story).get(p))
+        .map_or(story, |(_, s)| s);
+    let Some(current) = story.iter().position(|p| {
+        p.id == id
+            && *covered.start() >= p.first
+            && (covered.contains(&p.last) || p.last == 0 && final_ep)
+    }) else {
+        return vec![];
+    };
+    let mut steps = vec![];
+    for group in story[current + 1..].chunk_by(|_, p| p.alternate) {
+        if steps.is_empty() && group[0].alternate {
+            continue;
+        }
+        let mut next = group[0];
+        // A run of confirmed fillers can cross more than one film placement.
+        // Keep the films optional and resume the main series after the gap.
+        if next.id == id && next.first > 0 && next.first <= *covered.end() {
+            if next.last != 0 && next.last <= *covered.end() || final_ep {
+                continue;
+            }
+            next.first = covered.end().saturating_add(1);
+        }
+        steps.push(next);
+        steps.extend_from_slice(&group[1..]);
+        if !next.optional {
+            break;
+        }
+    }
+    steps
+}
