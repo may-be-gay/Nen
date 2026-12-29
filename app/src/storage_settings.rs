@@ -347,6 +347,18 @@ impl App {
                 self.downloads.storage.due = None;
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.;
+            ui.hyperlink_to(
+                RichText::new("Anime Offline Database").size(11.5),
+                "https://github.com/ipkpjersi/anime-offline-database",
+            );
+            ui.weak("·");
+            ui.hyperlink_to(
+                RichText::new("ODbL 1.0").size(11.5),
+                "https://opendatacommons.org/licenses/odbl/1-0/",
+            );
+        });
         if !self.lib.private && !self.lib.saved_downloads.is_empty() {
             divider(ui);
             let total = self

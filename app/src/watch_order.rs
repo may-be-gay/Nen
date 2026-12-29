@@ -29,7 +29,14 @@ impl View {
         *self = Self::default();
     }
 
-    fn load(&mut self, ctx: &Context, root: PathBuf, private: bool, adult: bool) {
+    fn load(
+        &mut self,
+        ctx: &Context,
+        root: PathBuf,
+        private: bool,
+        adult: bool,
+        offline: catalog::offline::Store,
+    ) {
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
@@ -43,7 +50,7 @@ impl View {
                     break;
                 }
                 let page = Arc::make_mut(&mut guide)
-                    .advance(adult, (!private).then_some(root.as_path()))
+                    .advance(adult, (!private).then_some(root.as_path()), &offline)
                     .map(|()| Arc::clone(&guide));
                 let failed = page.is_err();
                 if tx.send(page).is_err() || failed {
@@ -234,7 +241,7 @@ impl App {
             view.key = Some(key);
             view.guide = Arc::new(Guide::new(&a, adult));
             view.jump = true;
-            view.load(ctx, self.root.clone(), private, adult);
+            view.load(ctx, self.root.clone(), private, adult, self.offline.clone());
         }
         view.poll();
         if !view.guide.has_story() {
@@ -365,6 +372,7 @@ impl App {
                 self.root.clone(),
                 self.lib.private,
                 self.lib.show_adult,
+                self.offline.clone(),
             );
         }
         ui.add_space(10.);

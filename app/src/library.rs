@@ -11,12 +11,20 @@ use tempfile::NamedTempFile;
 #[serde(default)]
 pub struct Anime {
     pub id: u64,
+    // The offline catalog is for display. Only a live identity check can
+    // promote a newly watched fallback title to an account sync destination.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub catalog_only: bool,
     pub mal: u64,
     pub related: Vec<(String, Anime)>,
     pub title: String,
     pub aliases: Vec<String>,
     pub adult: bool,
     pub original: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub premiere: Option<[u16; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_date: Option<[u16; 3]>,
     pub next_episode: u32,
     pub next_airing: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -25,6 +33,8 @@ pub struct Anime {
     pub cover: String,
     pub description: String,
     pub episodes: u32,
+    #[serde(default)]
+    pub minutes: u32,
     pub score: u32,
     pub genres: Vec<String>,
     pub year: u32,
@@ -32,6 +42,42 @@ pub struct Anime {
     pub trailer: String,
     pub airing_status: String,
 }
+impl Anime {
+    // A backup search result is never an account mapping. Require the same
+    // public ID and a matching name from the official record before promotion.
+    pub fn matches_official(&self, other: &Self) -> bool {
+        if other.catalog_only || self.id == 0 || self.id != other.id {
+            return false;
+        }
+        if !self.catalog_only {
+            return true;
+        }
+        if (self.mal != 0 && other.mal != 0 && self.mal != other.mal)
+            || (self.format == "MOVIE") != (other.format == "MOVIE")
+        {
+            return false;
+        }
+        let normalize = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        };
+        let names: Vec<_> = std::iter::once(&other.title)
+            .chain(&other.aliases)
+            .map(|s| normalize(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        std::iter::once(&self.title)
+            .chain(&self.aliases)
+            .any(|s| names.contains(&normalize(s)))
+    }
+    pub fn episode_total(&self) -> Option<u32> {
+        (self.episodes > 0 && (self.total_known || self.airing_status == "FINISHED"))
+            .then_some(self.episodes)
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WatchRun {
@@ -188,11 +234,14 @@ impl Entry {
     }
     pub fn set_status(&mut self, status: &str) {
         let ms = self.touch(None);
-        if status == "COMPLETED" && self.completed.is_none() {
-            self.completed = Some(ms);
-            if !self.history.is_empty() {
+        if status == "COMPLETED" && self.status != "COMPLETED" {
+            // A synced completion may have no local timestamp. Playing its
+            // last episode again must not finish a second run.
+            if self.status == "REPEATING" || (self.completed.is_none() && !self.history.is_empty())
+            {
                 self.repeat = self.repeat.saturating_add(1);
             }
+            self.completed.get_or_insert(ms);
         }
         self.status = status.into();
     }
@@ -224,9 +273,10 @@ impl Entry {
         }
     }
     pub(crate) fn check_completion(&mut self) {
-        if self.anime.episodes > 0
-            && self.progress >= self.anime.episodes
-            && (self.anime.total_known || self.anime.airing_status == "FINISHED")
+        if self
+            .anime
+            .episode_total()
+            .is_some_and(|total| self.progress >= total)
         {
             self.set_status("COMPLETED");
         }
@@ -764,7 +814,8 @@ pub fn clear_downloads(root: &Path) -> io::Result<()> {
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
             if entry.file_type()?.is_file()
-                && entry.path().extension().is_some_and(|ext| ext == "json")
+                && (entry.path().extension().is_some_and(|ext| ext == "json")
+                    || entry.file_name() == crate::catalog::offline::FILE)
             {
                 fs::remove_file(entry.path())?;
             }

@@ -84,14 +84,7 @@ pub fn status() -> Result<Option<Route>, &'static str> {
 }
 
 pub fn check_anilist() -> bool {
-    crate::catalog::fetch(
-        "https://graphql.anilist.co",
-        Some(serde_json::json!({"query":"{__typename}"})),
-        &["--max-time", "10"],
-    )
-    .ok()
-    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-    .is_some_and(|v| v["data"]["__typename"].is_string())
+    crate::catalog::check_connection()
 }
 
 /// Stop accepting new requests until outstanding work is done. Switching

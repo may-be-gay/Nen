@@ -559,7 +559,7 @@ impl App {
             }
         }
         if let Some(n) = edit.preview_episode() {
-            self.episode_page(ui.ctx(), a, n.div_ceil(100), false);
+            self.episode_page(ui.ctx(), a, crate::episodes::metadata::page(n));
             self.tv_preview(ui, rect, a, n, watched);
         }
     }

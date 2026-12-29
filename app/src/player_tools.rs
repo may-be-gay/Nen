@@ -333,7 +333,7 @@ impl App {
                             || self.lib.episode_names
                                 && crate::episodes::valid_title(&r.title).is_none()
                     }) {
-                        pages.insert(number.div_ceil(100));
+                        pages.insert(crate::episodes::metadata::page(number));
                     }
                     let url = row?.thumbnail.as_str();
                     Self::picture_url(url)
@@ -455,23 +455,11 @@ impl App {
         if !pages.is_empty()
             && let Some(a) = self.selected.clone()
         {
-            if a.id != 0 && !self.episode_data.artwork_requested {
-                self.episode_data.artwork_requested = true;
-                let (id, mal) = (a.id, a.mal);
-                let root = self.root.clone();
-                self.work(ctx, move || {
-                    Msg::EpisodeArtwork(
-                        id,
-                        crate::episodes::episode_artwork(&root, id, mal).unwrap_or_default(),
-                    )
-                });
-            }
             if a.mal == 0 {
                 self.request_details(ctx, a.id, None);
-            } else {
-                for page in pages {
-                    self.episode_page(ctx, &a, page, false);
-                }
+            }
+            for page in pages {
+                self.episode_page(ctx, &a, page);
             }
         }
     }

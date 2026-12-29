@@ -103,8 +103,11 @@ enum Msg {
         Result<(Anime, Vec<crate::episodes::Episode>)>,
     ),
     Labels(u64, crate::episodes::Labels),
-    Episodes(u64, Vec<crate::episodes::Episode>),
-    EpisodeArtwork(u64, Vec<crate::episodes::Episode>),
+    Episodes(
+        u64,
+        Arc<crate::episodes::metadata::Lookup>,
+        crate::episodes::metadata::Data,
+    ),
     CachedTitle(u64, u32, Option<String>),
     Cover(u64, Option<egui::ColorImage>),
     EpisodeStill(PathBuf, u64, bool),
@@ -192,6 +195,8 @@ pub struct App {
     lib: Library,
     profiles: crate::library::Profiles,
     accounts: accounts::Accounts,
+    offline: catalog::offline::Store,
+    next_catalog_check: Instant,
     updates: updates::Updates,
     network: network_settings::Settings,
     profile_name: Option<String>,
@@ -297,6 +302,8 @@ impl App {
         Self {
             discord: Default::default(),
             together: Default::default(),
+            offline: catalog::offline::Store::new(&root),
+            next_catalog_check: Instant::now(),
             root,
             parent,
             repaint: Context::default(),
@@ -456,7 +463,13 @@ impl App {
     fn refresh_home(&mut self, ctx: &Context) {
         self.load_home(ctx, false);
     }
+    fn refresh_index(&mut self) {
+        self.next_catalog_check = Instant::now() + Duration::from_secs(6 * 3600);
+        let store = self.offline.clone();
+        thread::spawn(move || store.refresh());
+    }
     fn load_home(&mut self, ctx: &Context, force: bool) {
+        self.refresh_index();
         let adult = self.lib.show_adult;
         self.shelf_revision += 1;
         self.reload_shelves = force;
@@ -477,6 +490,7 @@ impl App {
             );
         }
         let root = self.root.clone();
+        let offline = self.offline.clone();
         self.work(ctx, move || {
             Msg::Home(
                 revision,
@@ -485,7 +499,8 @@ impl App {
                     &format!("home-{adult}"),
                     if force { 0 } else { 300 },
                     || catalog::shelf("Trending", 1, adult),
-                ),
+                )
+                .or_else(|_| offline.shelf("Trending", 1, adult)),
             )
         });
     }
@@ -528,7 +543,7 @@ impl App {
             && self.playing.is_none()
         {
             self.episode_data.pages.clear();
-            self.episode_data.artwork_requested = false;
+            self.episode_data.lookup = Default::default();
             self.load_details(ctx, id, None, true);
         }
         ctx.request_repaint();
@@ -554,6 +569,8 @@ impl App {
                     ..Default::default()
                 };
         let refresh = std::mem::take(&mut self.discover.refresh);
+        let offline = self.offline.clone();
+        let library = self.search_library(&q);
         self.work(ctx, move || {
             let load = || catalog::page_data(&filters, &q, p, catalog::BROWSE_SIZE);
             let result = if public {
@@ -572,7 +589,10 @@ impl App {
             } else {
                 load()
             };
-            Msg::Catalog(id, result)
+            Msg::Catalog(
+                id,
+                result.or_else(|_| offline.page(filters, &q, p, catalog::BROWSE_SIZE, &library)),
+            )
         });
     }
     fn visible_series(&self) -> Option<&Arc<Anime>> {
@@ -615,7 +635,19 @@ impl App {
             self.play_episode(ctx);
         }
     }
-    fn select(&mut self, a: Anime) {
+    fn select(&mut self, mut a: Anime) {
+        if let Some(known) = self.lib.entries.get(&a.id).map(|e| &e.anime)
+            && !known.catalog_only
+            && !known.title.is_empty()
+            && (self.lib.show_adult || !known.adult && !known.genres.iter().any(|g| g == "Ecchi"))
+            && (a.catalog_only
+                || a.description.is_empty()
+                    && !known.description.is_empty()
+                    && known.episodes >= a.episodes
+                    && known.next_episode >= a.next_episode)
+        {
+            a = known.clone();
+        }
         self.cancel_source();
         self.edition = edition::View::new(&self.lib, a.id);
         self.ep = self
@@ -1045,20 +1077,41 @@ impl App {
         {
             let url = url.to_owned();
             let dir = self.root.join("covers");
+            let offline = self.offline.clone();
+            let adult = self.lib.show_adult;
             self.pending.insert(id);
             self.work(ui.ctx(), move || {
-                let img = Self::read_picture(&dir, id, &url).map(|img| {
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [img.width() as usize, img.height() as usize],
-                        img.as_raw(),
-                    )
-                });
+                let img = Self::read_picture(&dir, id, &url)
+                    .or_else(|| {
+                        if id > i32::MAX as u64
+                            || !(url.starts_with("https://s4.anilist.co/")
+                                || url.starts_with("https://s5.anilist.co/"))
+                        {
+                            return None;
+                        }
+                        let fallback = offline.title(id, adult)?.cover;
+                        if !Self::picture_url(&fallback) || fallback == url {
+                            return None;
+                        }
+                        Self::read_picture(&dir, id, &fallback)
+                    })
+                    .map(|img| {
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [img.width() as usize, img.height() as usize],
+                            img.as_raw(),
+                        )
+                    });
                 Msg::Cover(id, img)
             });
         }
     }
     fn picture_url(url: &str) -> bool {
         [
+            "https://cdn.myanimelist.net/images/anime/",
+            "https://cdn.anime-planet.com/anime/",
+            "https://cdn.anisearch.com/",
+            "https://images.metahub.space/",
+            "https://episodes.metahub.space/",
             "https://s4.anilist.co/",
             "https://s5.anilist.co/",
             "https://media.kitsu.io/",
@@ -1117,11 +1170,13 @@ impl App {
         };
         let adult = self.lib.show_adult;
         let root = self.root.clone();
+        let offline = self.offline.clone();
         self.work(ctx, move || {
             let result =
                 catalog::cached(&root, &format!("shelf-{name}-{adult}-{page}"), ttl, || {
                     catalog::shelf(&name, page, adult)
-                });
+                })
+                .or_else(|_| offline.shelf(&name, page, adult));
             Msg::Shelf(revision, name, page, result)
         });
     }
@@ -1240,7 +1295,12 @@ impl App {
                 170.
             };
             let mut job = egui::text::LayoutJob::simple_singleline(
-                shelf.into(),
+                if shelf == "Trending" && items.first().is_some_and(|a| a.catalog_only) {
+                    "Top rated"
+                } else {
+                    shelf
+                }
+                .into(),
                 chrome::bold(19.),
                 ui.visuals().text_color(),
             );
@@ -1857,6 +1917,9 @@ impl App {
         self.playing = None;
     }
     fn tick(&mut self, ctx: &Context) {
+        if Instant::now() >= self.next_catalog_check {
+            self.refresh_index();
+        }
         self.transfer_tick(ctx);
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -1866,6 +1929,9 @@ impl App {
                     self.notice = message.into();
                 }
                 Msg::CacheCleared(result) => {
+                    if result.is_ok() {
+                        self.offline = catalog::offline::Store::new(&self.root);
+                    }
                     self.notice = match result {
                         Ok(()) => "Temporary files cleared.".into(),
                         Err(err) => format!("Could not clear the cache: {err}"),
@@ -1910,7 +1976,9 @@ impl App {
                 }
                 Msg::Home(revision, result) if revision == self.shelf_revision => match result {
                     Ok(items) => {
-                        if let Ok(bytes) = serde_json::to_vec(&items) {
+                        if items.first().is_none_or(|a| !a.catalog_only)
+                            && let Ok(bytes) = serde_json::to_vec(&items)
+                        {
                             let _ = fs::write(
                                 self.root.join(if self.lib.show_adult {
                                     "trending-all.json"
@@ -1984,12 +2052,31 @@ impl App {
                         }
                         self.dialog = None;
                     }
-                    if let Ok((details, episodes)) = result {
-                        if !self.lib.private
+                    if let Ok((mut details, episodes)) = result {
+                        if !details.catalog_only
+                            && !self.lib.private
                             && let Some(entry) = self.lib.entries.get_mut(&id)
+                            && entry.anime.matches_official(&details)
                         {
+                            // A cached detail page can improve the display during
+                            // an outage. Only account sync can clear this flag.
+                            let pending = entry.anime.catalog_only;
                             entry.anime = details.clone();
+                            entry.anime.catalog_only = pending;
                             self.dirty = true;
+                        }
+                        if let Some(current) = self.selected.as_ref() {
+                            if details.description.is_empty() {
+                                details.description.clone_from(&current.description);
+                            }
+                            if details.cover.is_empty() {
+                                details.cover.clone_from(&current.cover);
+                            }
+                            if current.mal != details.mal {
+                                self.episode_data.lookup = Default::default();
+                                self.episode_data.pages.clear();
+                                self.episode_data.rows.clear();
+                            }
                         }
                         let valid = crate::episodes::fits_title(&details, &episodes);
                         self.selected = Some(Arc::new(details));
@@ -2002,6 +2089,8 @@ impl App {
                         if self.dialog.is_none() && self.playing.is_none() {
                             self.set_query();
                         }
+                    } else if let Some(a) = self.selected.clone() {
+                        self.episode_page(ctx, &a, crate::episodes::metadata::page(self.ep));
                     }
                     if continuing.is_some() {
                         // A cached title can still be played if its metadata request failed.
@@ -2015,11 +2104,28 @@ impl App {
                     self.refresh_batch();
                     self.refresh_play_plan();
                 }
-                Msg::Episodes(id, rows) => self.receive_episodes(id, rows),
-                Msg::EpisodeArtwork(id, rows)
-                    if self.selected.as_ref().is_some_and(|a| a.id == id) =>
+                Msg::Episodes(id, lookup, data)
+                    if Arc::ptr_eq(&lookup, &self.episode_data.lookup)
+                        && self.selected.as_ref().is_some_and(|a| a.id == id) =>
                 {
-                    self.receive_episode_rows(id, rows, false);
+                    if let Some(a) = self.selected.as_mut() {
+                        let a = Arc::make_mut(a);
+                        if a.description.is_empty() {
+                            a.description = data.description;
+                        }
+                        if a.cover.is_empty() && Self::picture_url(&data.cover) {
+                            a.cover = data.cover;
+                        }
+                        if a.catalog_only
+                            && a.episode_total().is_none()
+                            && a.airing_status == "RELEASING"
+                        {
+                            a.episodes = a.episodes.max(data.aired);
+                        }
+                    }
+                    if !data.rows.is_empty() {
+                        self.receive_episode_rows(id, data.rows, true);
+                    }
                 }
                 Msg::CachedTitle(id, ep, title) => {
                     self.title_jobs = self.title_jobs.saturating_sub(1);
@@ -2036,15 +2142,14 @@ impl App {
                 Msg::Cover(id, img) => {
                     self.pending.remove(&id);
                     if let Some(i) = img {
-                        if self.covers.len() >= 240 {
-                            if let Some(k) = self
+                        if self.covers.len() >= 240
+                            && let Some(k) = self
                                 .covers
                                 .iter()
                                 .min_by_key(|(_, (_, frame))| *frame)
                                 .map(|(&id, _)| id)
-                            {
-                                self.covers.remove(&k);
-                            }
+                        {
+                            self.covers.remove(&k);
                         }
                         self.covers.insert(
                             id,

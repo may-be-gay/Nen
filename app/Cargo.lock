@@ -1462,6 +1462,7 @@ dependencies = [
  "arboard",
  "ed25519-dalek",
  "eframe",
+ "flate2",
  "getrandom",
  "image",
  "raw-window-handle",

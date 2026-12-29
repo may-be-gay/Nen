@@ -264,7 +264,9 @@ fn size(dir: &Path, json_only: bool) -> io::Result<u64> {
             if meta.is_dir() && !json_only {
                 pending.push(item.path());
             } else if meta.is_file()
-                && (!json_only || item.path().extension().is_some_and(|s| s == "json"))
+                && (!json_only
+                    || item.path().extension().is_some_and(|s| s == "json")
+                    || item.file_name() == crate::catalog::offline::FILE)
             {
                 bytes = bytes.saturating_add(on_disk(&item.path(), &meta));
             }

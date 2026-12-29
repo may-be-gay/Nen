@@ -297,7 +297,20 @@ impl App {
             let id = s.media_id;
             let adult = self.lib.show_adult;
             let g = self.generation;
-            self.work(ctx, move || Msg::SessionMedia(g, catalog::by_id(id, adult)));
+            let offline = self.offline.clone();
+            let known = self
+                .lib
+                .entries
+                .get(&id)
+                .map(|e| e.anime.clone())
+                .filter(|a| adult || !a.adult && !a.genres.iter().any(|g| g == "Ecchi"));
+            self.work(ctx, move || {
+                Msg::SessionMedia(
+                    g,
+                    catalog::by_id(id, adult)
+                        .or_else(|err| known.or_else(|| offline.title(id, adult)).ok_or(err)),
+                )
+            });
         }
     }
     pub(super) fn session_media(&mut self, ctx: &Context, anime: Result<Anime>) {

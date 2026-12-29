@@ -34,6 +34,8 @@ pub(crate) struct Video {
     #[serde(default)]
     original: bool,
     #[serde(default)]
+    catalog_only: bool,
+    #[serde(default)]
     mal: u64,
 }
 
@@ -104,6 +106,7 @@ impl Video {
             episodes: a.episodes,
             total_known: a.total_known || a.airing_status == "FINISHED",
             original: a.original,
+            catalog_only: a.catalog_only,
             mal: a.mal,
         }
     }
@@ -159,6 +162,7 @@ impl Video {
             episodes: self.episodes,
             total_known: self.total_known,
             original: self.original,
+            catalog_only: self.catalog_only,
             mal: self.mal,
             ..Default::default()
         }

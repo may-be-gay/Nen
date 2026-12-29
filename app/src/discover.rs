@@ -21,6 +21,36 @@ pub(super) struct Discover {
 }
 
 impl App {
+    pub(super) fn search_library(&self, query: &str) -> Vec<Anime> {
+        if self.lib.private || query.is_empty() {
+            return Vec::new();
+        }
+        self.lib
+            .entries
+            .values()
+            .map(|e| {
+                // Do not copy the relation tree for every keystroke.
+                let a = &e.anime;
+                Anime {
+                    id: a.id,
+                    mal: a.mal,
+                    title: a.title.clone(),
+                    aliases: a.aliases.clone(),
+                    adult: a.adult,
+                    format: a.format.clone(),
+                    year: a.year,
+                    genres: a.genres.clone(),
+                    airing_status: a.airing_status.clone(),
+                    cover: a.cover.clone(),
+                    episodes: a.episodes,
+                    score: a.score,
+                    total_known: a.total_known,
+                    catalog_only: a.catalog_only,
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
     pub(super) fn dismiss_search(&mut self) {
         self.discover.open = false;
         self.discover.recent = false;
@@ -156,8 +186,22 @@ impl App {
                 let query = self.query.trim().to_owned();
                 let id = self.discover.revision;
                 let adult = self.lib.show_adult;
+                let offline = self.offline.clone();
+                let library = self.search_library(&query);
                 self.work(ui.ctx(), move || {
-                    Msg::Suggestions(id, catalog::suggestions(&query, adult))
+                    Msg::Suggestions(
+                        id,
+                        catalog::suggestions(&query, adult).or_else(|_| {
+                            let filters = catalog::Filters {
+                                adult,
+                                ..Default::default()
+                            };
+                            Ok(offline
+                                .page(filters, &query, 1, 6, &library)?
+                                .into_parts(1)
+                                .0)
+                        }),
+                    )
                 });
             } else {
                 ui.ctx()
@@ -319,13 +363,12 @@ impl App {
             self.discover.options_loading = true;
             self.discover.options_attempted = true;
             let root = self.root.clone();
+            let offline = self.offline.clone();
             self.work(ctx, move || {
-                Msg::FilterOptions(catalog::cached(
-                    &root,
-                    "filters",
-                    86400,
-                    catalog::filter_options,
-                ))
+                Msg::FilterOptions(
+                    catalog::cached(&root, "filters", 86400, catalog::filter_options)
+                        .or_else(|_| offline.options()),
+                )
             });
         }
     }

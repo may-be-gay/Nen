@@ -1,4 +1,5 @@
 use crate::library::Anime;
+pub mod offline;
 #[path = "sources.rs"]
 pub mod sources;
 use serde_json::{Value, json};
@@ -6,15 +7,26 @@ use std::{
     io::Write,
     os::windows::process::CommandExt,
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 pub type Result<T> = std::result::Result<T, String>;
+const GRAPH: &str = "https://graphql.anilist.co";
+// Only anonymous catalog requests use this backoff. The account client must
+// always perform its own authenticated read before making a sync decision.
+static RETRY_AT: AtomicU64 = AtomicU64::new(0);
+pub fn unavailable() -> bool {
+    RETRY_AT.load(Ordering::Relaxed) > unix_time()
+}
 pub fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut c = Command::new(exe);
     c.creation_flags(0x08000000);
     c
 }
 pub fn fetch(url: &str, body: Option<Value>, args: &[&str]) -> Result<Vec<u8>> {
+    if url == GRAPH && unavailable() {
+        return Err("AniList is temporarily unavailable.".into());
+    }
     if let Some(value) = body {
         let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
         let mut args = args.to_vec();
@@ -24,6 +36,7 @@ pub fn fetch(url: &str, body: Option<Value>, args: &[&str]) -> Result<Vec<u8>> {
     fetch_bytes(url, None, args)
 }
 pub(crate) fn fetch_bytes(url: &str, body: Option<&[u8]>, args: &[&str]) -> Result<Vec<u8>> {
+    let anilist = url == GRAPH;
     let mut c = command("curl.exe");
     let _access = crate::network::curl(&mut c, url)?;
     c.args([
@@ -39,6 +52,16 @@ pub(crate) fn fetch_bytes(url: &str, body: Option<&[u8]>, args: &[&str]) -> Resu
         "--globoff",
     ])
     .args(args);
+    if anilist {
+        c.args([
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            "4",
+            "--write-out",
+            "\n%{http_code}:%header{retry-after}",
+        ]);
+    }
     if body.is_some() {
         c.args(["--data-binary", "@-"]).stdin(Stdio::piped());
     }
@@ -56,11 +79,40 @@ pub(crate) fn fetch_bytes(url: &str, body: Option<&[u8]>, args: &[&str]) -> Resu
         let _ = child.wait();
         return Err(error.to_string());
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let mut out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if anilist && let Some(pos) = out.stdout.iter().rposition(|b| *b == b'\n') {
+        let summary = String::from_utf8_lossy(&out.stdout[pos + 1..]);
+        let (code, retry) = summary.split_once(':').unwrap_or_default();
+        let delay = match code {
+            "429" => retry.trim().parse::<u64>().unwrap_or(60).clamp(1, 3600),
+            "000" | "408" => 30,
+            _ if code.starts_with('5') => 30,
+            _ => 0,
+        };
+        if delay > 0 {
+            RETRY_AT.fetch_max(unix_time() + delay, Ordering::Relaxed);
+        }
+        out.stdout.truncate(pos);
+    }
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(out.stdout)
+}
+pub fn check_connection() -> bool {
+    // An explicit interface test must be able to check a newly selected route.
+    let ok = fetch_bytes(
+        GRAPH,
+        Some(br#"{"query":"{__typename}"}"#),
+        &["-H", "Content-Type: application/json"],
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    .is_some_and(|v| v["data"]["__typename"].is_string());
+    if ok {
+        RETRY_AT.store(0, Ordering::Relaxed);
+    }
+    ok
 }
 fn unix_time() -> u64 {
     SystemTime::now()
@@ -92,12 +144,24 @@ fn latest_airing(schedule: &Value, now: u64) -> Option<(u32, u64)> {
         .max_by_key(|&(_, at)| at)
 }
 
+fn calendar_date(v: &Value) -> Option<[u16; 3]> {
+    Some([
+        v["year"].as_u64()?.try_into().ok()?,
+        v["month"].as_u64()?.try_into().ok()?,
+        v["day"].as_u64()?.try_into().ok()?,
+    ])
+}
+
 pub fn parse(v: &Value) -> Option<Anime> {
     let s = |v: &Value| v.as_str().unwrap_or("").to_owned();
     Some(Anime {
         id: v["id"].as_u64()?,
+        catalog_only: false,
+        minutes: v["duration"].as_u64().unwrap_or(0).min(1440) as u32,
         adult: v["isAdult"] == true,
         original: v["source"] == "ORIGINAL",
+        premiere: calendar_date(&v["startDate"]),
+        end_date: calendar_date(&v["endDate"]),
         next_episode: v["nextAiringEpisode"]["episode"]
             .as_u64()
             .unwrap_or_default() as u32,
@@ -215,6 +279,9 @@ pub fn filter_options() -> Result<(Vec<String>, Vec<String>)> {
         &[],
     )?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if value["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+        return Err("Incomplete AniList filters.".into());
+    }
     let rows = |key: &str| {
         value["data"][key]
             .as_array()
@@ -231,6 +298,9 @@ pub fn filter_options() -> Result<(Vec<String>, Vec<String>)> {
         .collect();
     genres.sort();
     tags.sort();
+    if genres.is_empty() || tags.is_empty() {
+        return Err("Missing AniList filters.".into());
+    }
     Ok((genres, tags))
 }
 // Cache only public, unpersonalized catalog pages. Search and account data
@@ -240,6 +310,14 @@ pub fn cached<T: serde::Serialize + serde::de::DeserializeOwned>(
     key: &str,
     ttl: u64,
     load: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    cached_with_previous(root, key, ttl, |_| load())
+}
+pub(crate) fn cached_with_previous<T: serde::Serialize + serde::de::DeserializeOwned>(
+    root: &std::path::Path,
+    key: &str,
+    ttl: u64,
+    load: impl FnOnce(Option<&T>) -> Result<T>,
 ) -> Result<T> {
     let dir = root.join("catalog");
     let path = dir.join(format!("{key}.json"));
@@ -256,7 +334,7 @@ pub fn cached<T: serde::Serialize + serde::de::DeserializeOwned>(
     {
         return Ok(value);
     }
-    match load() {
+    match load(previous.as_ref()) {
         Ok(value) => {
             if std::fs::create_dir_all(&dir).is_ok()
                 && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
@@ -332,10 +410,10 @@ impl Page {
 pub fn page_data(filters: &Filters, search: &str, page: u32, size: u32) -> Result<Page> {
     let query = r#"query($q:String,$page:Int,$size:Int,$sort:[MediaSort],$adult:Boolean,$excluded:[String],$genre:[String],$tag:[String],$year:Int,$season:MediaSeason,$format:MediaFormat,$status:MediaStatus){
         Page(page:$page,perPage:$size){pageInfo{lastPage hasNextPage} media(type:ANIME,format_not:MUSIC,isAdult:$adult,genre_not_in:$excluded,search:$q,sort:$sort,genre_in:$genre,tag_in:$tag,seasonYear:$year,season:$season,format:$format,status:$status){
-            id idMal title{english romaji native} synonyms status isAdult source coverImage{large} seasonYear averageScore genres format episodes nextAiringEpisode{episode airingAt}
+            id idMal title{english romaji native} synonyms status isAdult source coverImage{large} seasonYear startDate{year month day} endDate{year month day} averageScore genres format episodes duration nextAiringEpisode{episode airingAt}
             airingSchedule(perPage:25){pageInfo{hasNextPage} nodes{episode airingAt}}
             description(asHtml:false) trailer{id site}
-            relations{edges{relationType node{id idMal type title{english romaji} status isAdult coverImage{large} format episodes seasonYear averageScore}}}
+            relations{edges{relationType node{id idMal type title{english romaji} status isAdult coverImage{large} format episodes duration seasonYear averageScore}}}
         }}}"#;
     let data = fetch(
         "https://graphql.anilist.co",
@@ -343,6 +421,9 @@ pub fn page_data(filters: &Filters, search: &str, page: u32, size: u32) -> Resul
         &[],
     )?;
     let v: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    if v["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+        return Err("Incomplete AniList catalog.".into());
+    }
     let data = &v["data"]["Page"];
     let rows = data["media"]
         .as_array()
@@ -403,10 +484,10 @@ pub fn details(id: u64, adult: bool) -> Result<Details> {
 fn fetch_details(id: u64, adult: bool) -> Result<Details> {
     let query = r#"query($id:Int!,$until:Int!){Media(type:ANIME,id:$id){
         id idMal title{english romaji native} synonyms status isAdult coverImage{large}
-        seasonYear averageScore genres format episodes source nextAiringEpisode{episode airingAt}
+        seasonYear startDate{year month day} endDate{year month day} averageScore genres format episodes duration source nextAiringEpisode{episode airingAt}
         streamingEpisodes{title thumbnail}
         description(asHtml:false) trailer{id site}
-        relations{edges{relationType node{id idMal type title{english romaji} status isAdult genres coverImage{large} format episodes seasonYear averageScore}}}
+        relations{edges{relationType node{id idMal type title{english romaji} status isAdult genres coverImage{large} format episodes duration seasonYear averageScore}}}
     }
     latest:Page(perPage:1){airingSchedules(mediaId:$id,airingAt_lesser:$until,sort:TIME_DESC){episode airingAt}}
     }"#;
@@ -417,6 +498,9 @@ fn fetch_details(id: u64, adult: bool) -> Result<Details> {
         &[],
     )?;
     let response: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if response["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+        return Err("Incomplete AniList details.".into());
+    }
     let row = &response["data"]["Media"];
     if !adult
         && (row["isAdult"] != false

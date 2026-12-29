@@ -1,4 +1,5 @@
 use super::*;
+use crate::episodes::metadata;
 use egui::{Align2, FontId, Rect, RichText, Sense, vec2};
 impl App {
     pub(super) fn episode_title(&self, id: u64, n: u32) -> Option<&str> {
@@ -30,6 +31,7 @@ impl App {
         }
         let (id, mal, adult) = (a.id, a.mal, self.lib.show_adult);
         let root = self.root.clone();
+        let anime = a.clone();
         self.title_jobs += 1;
         self.work(ctx, move || {
             Msg::CachedTitle(
@@ -39,28 +41,14 @@ impl App {
                     if !resume || id == 0 {
                         return None;
                     }
-                    let mal = if mal == 0 {
-                        let (a, rows) =
-                            catalog::cached(&root, &format!("media-{id}-{adult}"), 300, || {
-                                catalog::details(id, adult)
-                            })
-                            .ok()?;
-                        if crate::episodes::fits_title(&a, &rows)
-                            && let Some(title) = crate::episodes::find_title(rows, ep)
-                        {
-                            return Some(title);
-                        }
-                        a.mal
-                    } else {
-                        mal
-                    };
-                    if mal == 0 {
-                        return None;
-                    }
-                    crate::episodes::find_title(
-                        crate::episodes::page(&root, mal, ep.div_ceil(100)).ok()?,
-                        ep,
-                    )
+                    let data = metadata::Lookup::default().load(
+                        &root,
+                        &anime,
+                        metadata::page(ep),
+                        false,
+                        |_| {},
+                    );
+                    crate::episodes::find_title(data.rows, ep)
                 }),
             )
         });
@@ -77,13 +65,8 @@ impl App {
         }
         if a.mal == 0 {
             self.request_details(ctx, a.id, None);
-        } else {
-            self.episode_page(ctx, &a, self.ep.div_ceil(100), true);
         }
-    }
-
-    pub(super) fn receive_episodes(&mut self, id: u64, rows: Vec<crate::episodes::Episode>) {
-        self.receive_episode_rows(id, rows, true);
+        self.episode_page(ctx, &a, metadata::page(self.ep));
     }
 
     pub(super) fn receive_episode_rows(
@@ -144,27 +127,45 @@ impl App {
             let adult = self.lib.show_adult;
             let root = self.root.clone();
             let private = self.lib.private;
+            let offline = self.offline.clone();
+            let card = self.selected.clone().filter(|a| {
+                a.id == id
+                    && (a.related.is_empty()
+                        || a.row_count() == 0
+                        || a.format.is_empty()
+                        || a.title.is_empty())
+            });
             self.work(ctx, move || {
                 let load = || catalog::details(id, adult);
+                let result = if private {
+                    load()
+                } else {
+                    catalog::cached(
+                        &root,
+                        &format!("media-{id}-{adult}"),
+                        if force { 0 } else { 300 },
+                        load,
+                    )
+                };
                 Msg::Details(
                     id,
                     continuing,
-                    if private {
-                        load()
-                    } else {
-                        catalog::cached(
-                            &root,
-                            &format!("media-{id}-{adult}"),
-                            if force { 0 } else { 300 },
-                            load,
-                        )
-                    },
+                    result.or_else(|e| {
+                        if let Some(a) = card.as_deref().and_then(|a| offline.details(a, adult)) {
+                            Ok((a, Vec::new()))
+                        } else {
+                            Err(e)
+                        }
+                    }),
                 )
             });
         }
     }
     pub(super) fn detail(&mut self, ui: &mut Ui, a: Arc<Anime>) {
         self.request_details(ui.ctx(), a.id, None);
+        if a.catalog_only || a.row_count() == 0 {
+            self.episode_page(ui.ctx(), &a, metadata::page(self.ep));
+        }
         let narrow = ui.ctx().content_rect().width() <= 959. || ui.available_width() < 380.;
         let poster_width = if narrow {
             (ui.available_width() - 140.).clamp(113., 146.)
@@ -616,41 +617,24 @@ impl App {
         }
     }
 
-    pub(super) fn episode_page(&mut self, ctx: &Context, a: &Anime, page: u32, compact: bool) {
-        let id = a.id;
-        let mal = a.mal;
-        if mal == 0
-            || self.episode_data.pages.contains(&(mal, page, false))
-            || !self.episode_data.pages.insert((mal, page, compact))
-        {
+    pub(super) fn episode_page(&mut self, ctx: &Context, a: &Anime, page: u32) {
+        let (id, mal) = (a.id, a.mal);
+        if id == 0 || !self.episode_data.pages.insert((mal, page)) {
             return;
         }
         let root = self.root.clone();
         let tx = self.tx.clone();
         let repaint = ctx.clone();
+        let private = self.lib.private;
+        let lookup = self.episode_data.lookup.clone();
+        let anime = a.clone();
         self.work(ctx, move || {
-            // Display a cached page while the providers check for new episodes.
-            for suffix in ["", "-images"] {
-                let path = root
-                    .join("episodes")
-                    .join(format!("{mal}-{page}{suffix}.json"));
-                if let Ok(bytes) = std::fs::read(path)
-                    && let Ok(rows) = serde_json::from_slice(&bytes)
-                {
-                    let _ = tx.send(Msg::Episodes(id, rows));
-                    repaint.request_repaint();
-                }
-            }
-            let rows = crate::episodes::page(&root, mal, page).unwrap_or_default();
-            let missing = rows.is_empty() || rows.iter().any(|e| e.thumbnail.is_empty());
-            let _ = tx.send(Msg::Episodes(id, rows));
-            repaint.request_repaint();
-            let images = if missing && !compact {
-                crate::episodes::thumbnails(&root, mal, page).unwrap_or_default()
-            } else {
-                vec![]
+            let send = |data| {
+                let _ = tx.send(Msg::Episodes(id, lookup.clone(), data));
+                repaint.request_repaint();
             };
-            Msg::Episodes(id, images)
+            let data = lookup.load(&root, &anime, page, private, send);
+            Msg::Episodes(id, lookup, data)
         });
     }
     pub(super) fn episode_size(&self, ui: &Ui) -> (f32, egui::Vec2) {
@@ -837,7 +821,7 @@ impl App {
             let n = filtered
                 .as_ref()
                 .map_or_else(|| number(i as u32), |rows| rows[i]);
-            self.episode_page(ui.ctx(), a, n.div_ceil(100), compact);
+            self.episode_page(ui.ctx(), a, metadata::page(n));
             let r = row(i);
             let future = a.upcoming(n, now);
             let enabled = !future && self.episodes_open;

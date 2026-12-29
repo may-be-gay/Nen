@@ -269,10 +269,45 @@ impl Guide {
         !self.queue.is_empty()
     }
 
-    pub fn advance(&mut self, adult: bool, cache: Option<&Path>) -> Result<()> {
+    pub fn advance(
+        &mut self,
+        adult: bool,
+        cache: Option<&Path>,
+        offline: &catalog::offline::Store,
+    ) -> Result<()> {
         let mut ids = self.queue.iter().copied().take(PAGE).collect::<Vec<_>>();
         ids.sort_unstable();
-        let result = page(&ids, adult, cache)?;
+        let result = match page(&ids, adult, cache) {
+            Ok(result) => result,
+            Err(error) => {
+                // Only fill IDs from Nen's curated guide. Similar names do
+                // not identify a sequel, a film or its place in story order.
+                if self.story.is_none() {
+                    return Err(error);
+                }
+                let mut titles = if self.visited.is_empty() {
+                    self.titles.clone()
+                } else {
+                    Vec::new()
+                };
+                for &id in &ids {
+                    if !self.titles.iter().any(|t| t.anime.id == id)
+                        && let Some(a) = offline.title(id, adult)
+                        && allowed(&a, adult)
+                    {
+                        titles.push(Title::local(&a, Role::Main));
+                    }
+                }
+                if titles.is_empty()
+                    && !ids
+                        .iter()
+                        .any(|id| self.titles.iter().any(|t| t.anime.id == *id))
+                {
+                    return Err(error);
+                }
+                titles
+            }
+        };
         self.apply(&ids, result);
         Ok(())
     }

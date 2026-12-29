@@ -587,6 +587,51 @@ fn anilist_viewer(auth: &mut Credentials) -> Result<u64> {
         .filter(|id| *id > 0)
         .ok_or_else(|| "Missing AniList viewer ID.".into())
 }
+
+// Some MAL entries cover more than one AniList title. A single episode
+// count cannot safely be copied to each part, or written back from one part.
+// Read every page before deciding that a mapping is unique.
+fn mal_catalog(ids: &[u64], cancel: &Cancel) -> Result<BTreeMap<u64, Anime>> {
+    let mut matches = BTreeMap::<u64, Option<Anime>>::new();
+    for group in ids.chunks(50) {
+        let mut page = 1;
+        loop {
+            active(cancel)?;
+            let media = graph(
+                "",
+                "query($ids:[Int],$page:Int){Page(page:$page,perPage:50){pageInfo{hasNextPage} media(idMal_in:$ids,type:ANIME,sort:ID){id idMal isAdult format title{romaji english} episodes seasonYear status genres startDate{year month day} endDate{year month day} coverImage{large}}}}",
+                json!({"ids":group, "page":page}),
+            )?;
+            let results = &media["Page"];
+            for item in results["media"]
+                .as_array()
+                .ok_or("Could not map MyAnimeList IDs.")?
+            {
+                let a = catalog::parse(item)
+                    .filter(|a| a.id != 0 && group.contains(&a.mal))
+                    .ok_or("Invalid MyAnimeList mapping.")?;
+                matches
+                    .entry(a.mal)
+                    .and_modify(|old| {
+                        if old.as_ref().is_some_and(|prev| prev.id != a.id) {
+                            *old = None;
+                        }
+                    })
+                    .or_insert(Some(a));
+            }
+            match results["pageInfo"]["hasNextPage"].as_bool() {
+                Some(false) => break,
+                Some(true) if page < 100 => page += 1,
+                _ => return Err("Incomplete MyAnimeList mappings.".into()),
+            }
+        }
+    }
+    Ok(matches
+        .into_iter()
+        .filter_map(|(id, a)| Some((id, a?)))
+        .collect())
+}
+
 fn read_list(auth: &mut Credentials, provider: &str, cancel: &Cancel) -> Result<Remote> {
     active(cancel)?;
     let mut rows = BTreeMap::new();
@@ -596,7 +641,7 @@ fn read_list(auth: &mut Credentials, provider: &str, cancel: &Cancel) -> Result<
         active(cancel)?;
         let list = graph(
             &auth.token,
-            "query($id:Int!){MediaListCollection(userId:$id,type:ANIME){lists{entries{status progress repeat updatedAt media{id idMal isAdult format title{romaji english} episodes seasonYear coverImage{large}}}}}}",
+            "query($id:Int!){MediaListCollection(userId:$id,type:ANIME){lists{entries{status progress repeat updatedAt media{id idMal isAdult format title{romaji english} episodes seasonYear status genres startDate{year month day} endDate{year month day} coverImage{large}}}}}}",
             json!({"id":id}),
         )?;
         for group in list["MediaListCollection"]["lists"]
@@ -673,21 +718,9 @@ fn read_list(auth: &mut Credentials, provider: &str, cancel: &Cancel) -> Result<
                         "The MyAnimeList response was incomplete. Refresh to compare again.".into(),
                     );
                 }
-                let ids: Vec<_> = map.keys().collect();
-                let media = graph(
-                    "",
-                    "query($ids:[Int]){Page(perPage:50){media(idMal_in:$ids,type:ANIME){id idMal isAdult format title{romaji english} episodes seasonYear coverImage{large}}}}",
-                    json!({"ids":ids}),
-                )?;
-                for a in media["Page"]["media"]
-                    .as_array()
-                    .ok_or("Could not map MyAnimeList IDs.")?
-                    .iter()
-                    .filter_map(catalog::parse)
-                {
-                    let Some(value) = map.get(&a.mal) else {
-                        continue;
-                    };
+                let ids: Vec<_> = map.keys().copied().collect();
+                for (mal, a) in mal_catalog(&ids, cancel)? {
+                    let value = map[&mal];
                     let status = if value["is_rewatching"] == true {
                         "REPEATING"
                     } else {
@@ -756,6 +789,7 @@ fn verify_destinations(
         .filter(|c| c.choice == Choice::Upload && !mappings.contains_key(&c.id()))
         .map(Change::id)
         .collect();
+    let mut new_ids = BTreeMap::new();
     for ids in missing.chunks(50) {
         active(cancel)?;
         let response = graph(
@@ -769,9 +803,21 @@ fn verify_destinations(
         {
             if let (Some(id), Some(mal)) = (row["id"].as_u64(), row["idMal"].as_u64())
                 && ids.contains(&id)
+                && mal != 0
+                && !mal_ids.contains(&mal)
             {
-                mappings.insert(id, mal);
+                new_ids.insert(id, mal);
             }
+        }
+    }
+    // A new local title may also share its MAL destination with another
+    // part. Check the reverse mapping before the first upload.
+    let mut candidates: Vec<_> = new_ids.values().copied().collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    for (mal, anime) in mal_catalog(&candidates, cancel)? {
+        if new_ids.get(&anime.id) == Some(&mal) {
+            mappings.insert(anime.id, mal);
         }
     }
     let mut destinations = HashSet::new();
@@ -784,7 +830,7 @@ fn verify_destinations(
                 continue;
             }
             return Err(format!(
-                "No MyAnimeList ID for {}. Skip this title and try again.",
+                "No unique MyAnimeList match for {}. Skip this title and try again.",
                 item.anime.title
             ));
         }
@@ -872,6 +918,7 @@ fn push_entry(
     active(cancel)?;
     if entry.anime.id == 0
         || !valid_status(&entry.status)
+        || exceeds_total(entry)
         || entry.progress > 100000
         || entry.repeat > 100000
     {
@@ -1114,8 +1161,14 @@ fn describe_entry(e: &Entry) -> String {
 fn state(e: Option<&Entry>) -> Option<(&str, u32, u32)> {
     e.map(|v| (v.status.as_str(), v.progress, v.repeat))
 }
+fn exceeds_total(e: &Entry) -> bool {
+    e.anime
+        .episode_total()
+        .is_some_and(|total| e.progress > total)
+}
 fn can_send(e: &Entry) -> bool {
     valid_status(&e.status)
+        && !exceeds_total(e)
         && e.anime.format != "MUSIC"
         && (e.status != "CURRENT"
             || e.progress > 0
@@ -1183,9 +1236,14 @@ struct SyncInput {
     before_import: Option<Arc<HashSet<u64>>>,
     mode: Mode,
     local: WatchList,
+    // Never send metadata from the public search index to either account.
+    unverified: BTreeMap<u64, Anime>,
     // Local only. Neither provider gets edit IDs, offsets or partial episodes.
     // Only the two series with alternate editions can be present.
     protected_progress: Vec<u64>,
+    // When two services share a profile, a lower count may have come
+    // from the other service. Only a local edit can authorize a reset.
+    linked_edits: Option<HashSet<u64>>,
     favorite_edits: BTreeMap<u64, bool>,
 }
 impl SyncInput {
@@ -1193,7 +1251,14 @@ impl SyncInput {
         Self {
             before_import: None,
             mode,
+            linked_edits: None,
             local: snapshot(lib),
+            unverified: lib
+                .entries
+                .iter()
+                .filter(|(id, e)| e.anime.catalog_only && **id == e.anime.id)
+                .map(|(&id, e)| (id, e.anime.clone()))
+                .collect(),
             protected_progress: lib
                 .entries
                 .iter()
@@ -1209,6 +1274,86 @@ struct Plan {
     uploads: Vec<Change>,
     conflicts: Vec<Entry>,
     skipped: usize,
+    invalid_progress: usize,
+    unverified: usize,
+}
+
+// Use a live list record when available. For a new watch or favorite, check
+// the AniList record directly. Offline search and cached responses are never
+// used here, including when MAL is the only linked account.
+fn verify_catalog(
+    input: &mut SyncInput,
+    remote: &BTreeMap<u64, Entry>,
+    auth: &Credentials,
+    cancel: &Cancel,
+) -> Result<Vec<Anime>> {
+    let mut confirmed = Vec::new();
+    let mut missing = Vec::new();
+    let automatic = input.mode == Mode::Automatic && input.before_import.is_none();
+    // Establish a read-only baseline on sign-in or import. On an ordinary
+    // restart, keep a new offline entry pending for the next automatic sync.
+    if input.before_import.is_some() || auth.baseline.is_none() {
+        input
+            .unverified
+            .retain(|id, _| remote.contains_key(id) || input.favorite_edits.contains_key(id));
+    }
+    let valid = |a: &Anime| {
+        input.unverified.get(&a.id).is_some_and(|local| {
+            local.matches_official(a)
+                && input.local.get(&a.id).is_none_or(|watch| {
+                    // A stale catalog can mark a shorter season complete.
+                    // Never send that status until the official count agrees.
+                    let total = a.episode_total();
+                    if watch.status == "COMPLETED" {
+                        total == Some(watch.progress)
+                    } else {
+                        total.is_none_or(|n| watch.progress <= n)
+                    }
+                })
+        })
+    };
+    for &id in input.unverified.keys() {
+        if let Some(row) = remote.get(&id) {
+            if valid(&row.anime) {
+                confirmed.push(row.anime.clone());
+            }
+        } else if input.favorite_edits.contains_key(&id)
+            || automatic && input.local.contains_key(&id)
+        {
+            missing.push(id);
+        }
+    }
+    for ids in missing.chunks(50) {
+        active(cancel)?;
+        let response = graph(
+            "",
+            "query($ids:[Int]){Page(perPage:50){media(type:ANIME,id_in:$ids){id idMal isAdult format title{romaji english native} synonyms episodes seasonYear status genres coverImage{large}}}}",
+            json!({"ids":ids}),
+        )?;
+        for row in response["Page"]["media"]
+            .as_array()
+            .ok_or("Missing AniList titles.")?
+        {
+            if let Some(a) = catalog::parse(row)
+                && ids.contains(&a.id)
+                && valid(&a)
+            {
+                confirmed.push(a);
+            }
+        }
+    }
+    for a in &confirmed {
+        input.unverified.remove(&a.id);
+    }
+    if input
+        .favorite_edits
+        .keys()
+        .any(|id| input.unverified.contains_key(id))
+    {
+        return Err("AniList could not verify a favorite. Nen will retry later.".into());
+    }
+    confirmed.retain(|a| !remote.contains_key(&a.id));
+    Ok(confirmed)
 }
 
 // Merge fields separately. For example, a status edit in Nen and a progress
@@ -1241,6 +1386,22 @@ fn plan_sync(
         baseline.retain(|id, _| !input.local.contains_key(id) || before.contains(id));
     }
     for (&id, row) in remote {
+        if input.unverified.contains_key(&id) {
+            plan.unverified += 1;
+            continue;
+        }
+        // Older builds could copy the full progress of a combined listing
+        // to every part. Keep valid local data and never echo a correction.
+        if exceeds_total(row) {
+            if !input.local.contains_key(&id) {
+                let mut bounded = row.clone();
+                bounded.progress = row.anime.episodes;
+                bounded.episode = bounded.progress.saturating_add(1);
+                plan.downloads.push(bounded);
+            }
+            plan.invalid_progress += 1;
+            continue;
+        }
         let value = Watch::from_entry(row);
         let Some(local) = input.local.get(&id) else {
             plan.downloads.push(row.clone());
@@ -1251,8 +1412,14 @@ fn plan_sync(
         let Some(base) = baseline.get_mut(&id) else {
             if local == &value {
                 baseline.insert(id, value);
-            } else if !first_pull || (protect && local.progress > value.progress) {
-                // No common ancestor. Never guess which version is newer.
+            } else if !first_pull
+                || local.progress > value.progress
+                || local.repeat > value.repeat
+                || (local.status == "COMPLETED" && value.status != "COMPLETED")
+                || (local.status == "REPEATING" && value.status != "REPEATING")
+            {
+                // A second list can be behind the first. Ask for review before
+                // discarding progress or switching runs without a shared baseline.
                 plan.conflicts.push(row.clone());
             } else {
                 plan.downloads.push(row.clone());
@@ -1266,6 +1433,17 @@ fn plan_sync(
         // already clear the edit guard.
         let new_run = base.status == "COMPLETED"
             && (here.status == "REPEATING" || there.status == "REPEATING");
+        if let Some(edits) = &input.linked_edits
+            && !new_run
+            && ((here.progress != there.progress
+                && (there.progress < base.progress
+                    || (here.progress < base.progress && !edits.contains(&id))))
+                || (here.repeat != there.repeat && here.repeat.min(there.repeat) < base.repeat))
+        {
+            // Keep both versions until the user resolves the discrepancy.
+            plan.conflicts.push(row.clone());
+            continue;
+        }
         let status = merge_field(
             &mut here.status,
             &mut there.status,
@@ -1326,6 +1504,12 @@ fn plan_sync(
         if remote.contains_key(&id) {
             continue;
         }
+        if input.unverified.contains_key(&id) {
+            if automatic {
+                plan.unverified += 1;
+            }
+            continue;
+        }
         if !automatic {
             baseline.entry(id).or_insert_with(|| watch.clone());
         } else if baseline.get(&id) != Some(watch)
@@ -1351,6 +1535,7 @@ struct Pull {
     input: SyncInput,
     plan: Plan,
     favorites: Option<Favorites>,
+    catalog: Vec<Anime>,
 }
 
 #[derive(Default)]
@@ -1451,11 +1636,19 @@ fn apply_favorites(lib: &mut Library, changes: Favorites, pending: &BTreeMap<u64
 }
 // Provider imports only add titles or advance existing progress. A review
 // cannot downgrade a completed title or overwrite an ongoing rewatch.
-fn merge_changes(source: Vec<Entry>, target: Vec<Entry>, provider: &str) -> Vec<Change> {
-    let mut targets: BTreeMap<_, _> = target.into_iter().map(|v| (v.anime.id, v)).collect();
+fn merge_changes(source: Vec<Entry>, target: Remote, provider: &str) -> Vec<Change> {
+    let mut targets: BTreeMap<_, _> = target.rows.into_iter().map(|v| (v.anime.id, v)).collect();
     let mut changes = vec![];
     for mut item in source {
-        if provider == MAL && item.anime.mal == 0 {
+        if exceeds_total(&item) {
+            continue;
+        }
+        // Don't offer to create a second copy of an unresolved MAL entry.
+        if provider == MAL
+            && (item.anime.mal == 0
+                || (target.mal_ids.contains(&item.anime.mal)
+                    && !targets.contains_key(&item.anime.id)))
+        {
             continue;
         }
         let there = targets.remove(&item.anime.id);
@@ -1484,6 +1677,62 @@ fn merge_changes(source: Vec<Entry>, target: Vec<Entry>, provider: &str) -> Vec<
     }
     changes
 }
+// Keep catalog updates independent of profile edits and upload decisions.
+fn update_catalog(local: &mut Anime, remote: Anime) -> bool {
+    if local.catalog_only {
+        if !local.matches_official(&remote) {
+            return false;
+        }
+        let mut remote = remote;
+        if remote.episodes == 0 && !remote.total_known && remote.airing_status == "RELEASING" {
+            remote.episodes = local.episodes;
+        }
+        if remote.description.is_empty() {
+            remote.description = std::mem::take(&mut local.description);
+        }
+        if remote.cover.is_empty() {
+            remote.cover = std::mem::take(&mut local.cover);
+        }
+        *local = remote;
+        return true;
+    }
+    let mut changed = false;
+    if local.mal == 0 && remote.mal > 0 {
+        local.mal = remote.mal;
+        changed = true;
+    }
+    // A cached number of aired episodes is not a complete season length.
+    if remote.total_known
+        && remote.episodes > 0
+        && (local.episodes == 0 || !local.total_known && remote.episodes >= local.episodes)
+    {
+        local.episodes = remote.episodes;
+        local.total_known = true;
+        changed = true;
+    }
+    if local.genres.is_empty() && !remote.genres.is_empty() {
+        local.genres = remote.genres;
+        changed = true;
+    }
+    if !remote.airing_status.is_empty() && remote.airing_status != local.airing_status {
+        local.airing_status = remote.airing_status;
+        changed = true;
+    }
+    if remote.premiere.is_some() && remote.premiere != local.premiere {
+        local.premiere = remote.premiere;
+        changed = true;
+    }
+    if remote.end_date.is_some() && remote.end_date != local.end_date {
+        local.end_date = remote.end_date;
+        changed = true;
+    }
+    if remote.adult && !local.adult {
+        local.adult = true;
+        changed = true;
+    }
+    changed
+}
+
 // Return true if the provider filled a gap and the next sync can report
 // additional episodes already finished in Nen.
 fn import(lib: &mut Library, row: Entry) -> bool {
@@ -1499,16 +1748,10 @@ fn import(lib: &mut Library, row: Entry) -> bool {
     let advanced = row.progress > e.progress;
     e.progress = row.progress;
     e.updated = e.updated.max(row.updated);
-    if e.anime.mal == 0 {
-        e.anime.mal = row.anime.mal
-    }
-    if e.anime.episodes == 0 {
-        e.anime.episodes = row.anime.episodes
-    }
     if e.anime.format.is_empty() {
-        e.anime.format = row.anime.format
+        e.anime.format.clone_from(&row.anime.format);
     }
-    e.anime.adult |= row.anime.adult;
+    update_catalog(&mut e.anime, row.anime);
     e.watched.retain(|n| *n > e.progress);
     if advanced && e.edit_progress_protected() {
         e.advance_pending();
@@ -1525,7 +1768,7 @@ pub(super) struct AccountsResult {
 }
 enum Outcome {
     Favorites(BTreeMap<u64, bool>),
-    Synced(Pull),
+    Synced(Box<Pull>),
     Merge(&'static str, Vec<Change>),
     Applied {
         downloads: Vec<Change>,
@@ -1669,6 +1912,7 @@ fn perform(
                 input.favorite_edits.clear();
             }
             let remote: BTreeMap<_, _> = rows.into_iter().map(|e| (e.anime.id, e)).collect();
+            let confirmed = verify_catalog(&mut input, &remote, &auth, &cancel)?;
             let first_pull = auth.baseline.is_none() && input.mode == Mode::Refresh;
             let mut plan = plan_sync(
                 &input,
@@ -1676,10 +1920,13 @@ fn perform(
                 auth.baseline.get_or_insert_with(WatchList::new),
                 first_pull,
             );
+            if provider == MAL {
+                plan.skipped = mal_ids.len().saturating_sub(remote.len());
+            }
             if input.mode == Mode::Automatic && input.before_import.is_none() {
                 if provider == MAL {
                     verify_destinations(&mut plan.uploads, &remote, &mal_ids, &cancel, true)?;
-                    plan.skipped = plan
+                    plan.skipped += plan
                         .uploads
                         .iter()
                         .filter(|v| v.choice == Choice::Keep)
@@ -1700,17 +1947,24 @@ fn perform(
             } else {
                 None
             };
-            Outcome::Synced(Pull {
+            let catalog = remote
+                .into_values()
+                .filter(|e| !input.unverified.contains_key(&e.anime.id))
+                .map(|e| e.anime)
+                .chain(confirmed)
+                .collect();
+            Outcome::Synced(Box::new(Pull {
                 input,
                 plan,
                 favorites,
-            })
+                catalog,
+            }))
         }
         Task::Merge(source, path) => {
-            let rows = read_list(&mut auth, provider, &cancel)?.rows;
+            let target = read_list(&mut auth, provider, &cancel)?;
             let mut other = authorize(&path, source, None, &cancel)?;
             let list = read_list(&mut other, source, &cancel)?;
-            Outcome::Merge(source, merge_changes(list.rows, rows, provider))
+            Outcome::Merge(source, merge_changes(list.rows, target, provider))
         }
         Task::Apply(changes, desired) => {
             let Remote { rows, mal_ids } = read_list(&mut auth, provider, &cancel)?;
@@ -2012,11 +2266,20 @@ impl App {
                 .get(ANI)
                 .is_some_and(|account| !account.startup && !account.retry)
         {
-            self.account_request(
-                ctx,
-                ANI,
-                Task::Favorites(self.accounts.favorite_edits.clone()),
-            );
+            if self.accounts.favorite_edits.keys().any(|id| {
+                self.lib
+                    .entries
+                    .get(id)
+                    .is_some_and(|e| e.anime.catalog_only)
+            }) {
+                self.sync_request(ctx, ANI, Mode::Automatic);
+            } else {
+                self.account_request(
+                    ctx,
+                    ANI,
+                    Task::Favorites(self.accounts.favorite_edits.clone()),
+                );
+            }
             return;
         }
         let Some((&provider, account)) = self.accounts.users.iter().min_by_key(|(_, a)| a.due)
@@ -2038,22 +2301,33 @@ impl App {
         );
     }
 
-    fn sync_request(&mut self, ctx: &Context, provider: &'static str, mode: Mode) {
+    fn sync_input(&self, provider: &'static str, mode: Mode) -> SyncInput {
+        let account = self.accounts.users.get(provider);
+        let linked_edits = account
+            .filter(|_| self.accounts.users.len() > 1)
+            .map(|account| {
+                self.lib
+                    .entries
+                    .iter()
+                    .filter(|(_, e)| e.count_updated > account.synced.saturating_mul(1000))
+                    .map(|(&id, _)| id)
+                    .collect()
+            });
         let edits = if provider == ANI && mode == Mode::Automatic {
             self.accounts.favorite_edits.clone()
         } else {
             BTreeMap::new()
         };
-        let input = SyncInput {
-            before_import: self
-                .accounts
-                .users
-                .get(provider)
-                .and_then(|account| account.before_import.clone()),
+        SyncInput {
+            before_import: account.and_then(|account| account.before_import.clone()),
+            linked_edits,
             favorite_edits: edits,
             ..SyncInput::for_library(&self.lib, mode)
-        };
-        self.account_request(ctx, provider, Task::Sync(input));
+        }
+    }
+
+    fn sync_request(&mut self, ctx: &Context, provider: &'static str, mode: Mode) {
+        self.account_request(ctx, provider, Task::Sync(self.sync_input(provider, mode)));
     }
 
     fn account_path(&self, provider: &str) -> PathBuf {
@@ -2161,12 +2435,20 @@ impl App {
                     .favorite_edits
                     .retain(|id, value| edits.get(id) != Some(value));
             }
-            Outcome::Synced(Pull {
-                input,
-                plan,
-                favorites,
-            }) => {
+            Outcome::Synced(pull) => {
+                let Pull {
+                    input,
+                    plan,
+                    favorites,
+                    catalog,
+                } = *pull;
                 account.before_import = None;
+                // A matching progress record may still predate genres and release dates.
+                for anime in catalog {
+                    if let Some(entry) = self.lib.entries.get_mut(&anime.id) {
+                        self.dirty |= update_catalog(&mut entry.anime, anime);
+                    }
+                }
                 for row in plan.downloads {
                     if import(&mut self.lib, row) {
                         account.queue(at);
@@ -2204,9 +2486,16 @@ impl App {
                             choices: BTreeMap::new(),
                         });
                     }
+                } else if plan.unverified > 0 {
+                    account.message = format!("{} pending title verification.", plan.unverified);
+                } else if plan.invalid_progress > 0 {
+                    account.message = format!(
+                        "{} skipped. Progress exceeds the episode count.",
+                        plan.invalid_progress
+                    );
                 } else if plan.skipped > 0 {
                     account.message =
-                        format!("{} entries have no MyAnimeList match.", plan.skipped);
+                        format!("{} skipped. No unique MyAnimeList match.", plan.skipped);
                 } else if !background {
                     self.accounts.notice = format!("{provider} refreshed.");
                 }

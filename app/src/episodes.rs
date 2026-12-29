@@ -44,185 +44,14 @@ pub fn fits_title(a: &Anime, rows: &[Episode]) -> bool {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Episode {
-    #[serde(rename = "mal_id")]
+    #[serde(alias = "mal_id")]
     pub number: u32,
     pub title: String,
     pub filler: bool,
     #[serde(default)]
     pub thumbnail: String,
 }
-pub fn page(root: &Path, mal: u64, page: u32) -> Result<Vec<Episode>> {
-    let dir = root.join("episodes");
-    let cache = dir.join(format!("{mal}-{page}.json"));
-    let cached = fs::read(&cache)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<Episode>>(&bytes).ok())
-        .filter(|rows| !rows.is_empty());
-    // Published episode names rarely change. Recheck an incomplete final page
-    // sooner so newly released episodes can appear.
-    if let Some(rows) = &cached
-        && fresh(&cache, if rows.len() >= 100 { 7 * 86400 } else { 3600 })
-    {
-        return Ok(rows.clone());
-    }
-
-    #[derive(Deserialize)]
-    struct Response {
-        data: Vec<Episode>,
-    }
-
-    let jikan = || -> Result<Response> {
-        let raw = fetch(
-            &format!("https://api.jikan.moe/v4/anime/{mal}/episodes?page={page}"),
-            None,
-            &[],
-        )?;
-        serde_json::from_slice(&raw).map_err(|e| e.to_string())
-    };
-    let rows = match jikan() {
-        Ok(r) => r.data,
-        Err(_) => return cached.map_or_else(|| thumbnails(root, mal, page), Ok),
-    };
-    if !rows.is_empty() {
-        let _ = fs::create_dir_all(&dir);
-        if let Ok(bytes) = serde_json::to_vec(&rows) {
-            let _ = fs::write(&cache, bytes);
-        }
-    }
-    Ok(rows)
-}
-// The mapping uses season-local keys even when the TV database has a
-// continuous broadcast number. Ignore specials and cross-series matches.
-pub fn episode_artwork(root: &Path, id: u64, mal: u64) -> Result<Vec<Episode>> {
-    crate::catalog::cached(root, &format!("artwork-{id}-{mal}"), 86400, || {
-        let body = fetch(
-            &format!("https://api.ani.zip/mappings?anilist_id={id}"),
-            None,
-            &[],
-        )?;
-        let data: serde_json::Value =
-            serde_json::from_slice(&body).map_err(|err| err.to_string())?;
-        let map = &data["mappings"];
-        if map["anilist_id"] != id || (mal != 0 && map["mal_id"] != mal) {
-            return Err("Episode list does not match this anime.".into());
-        }
-        let rows = data["episodes"].as_object().ok_or("No episode data.")?;
-        Ok(rows
-            .iter()
-            .filter_map(|(key, e)| {
-                let number: u32 = key.parse().ok()?;
-                if number == 0
-                    || (e["episode"] != key.as_str() && e["episode"] != number)
-                    || (!e["tvdbShowId"].is_null() && e["tvdbShowId"] != map["thetvdb_id"])
-                {
-                    return None;
-                }
-                let thumbnail = e["image"]
-                    .as_str()
-                    .filter(|url| url.starts_with("https://artworks.thetvdb.com/banners/"))
-                    .unwrap_or_default();
-                let title = e["title"]["en"]
-                    .as_str()
-                    .and_then(valid_title)
-                    .unwrap_or_default();
-                Some(Episode {
-                    number,
-                    title: title.replace('`', "'"),
-                    thumbnail: thumbnail.to_owned(),
-                    filler: false,
-                })
-            })
-            .collect())
-    })
-}
-
-pub fn thumbnails(root: &Path, mal: u64, page: u32) -> Result<Vec<Episode>> {
-    let dir = root.join("episodes");
-    let path = dir.join(format!("{mal}-{page}-images.json"));
-    if fresh(&path, 7 * 86400)
-        && let Ok(bytes) = fs::read(&path)
-        && let Ok(rows) = serde_json::from_slice(&bytes)
-    {
-        return Ok(rows);
-    }
-    let rows = kitsu(mal, page).or_else(|e| {
-        fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .ok_or(e)
-    })?;
-    if rows.iter().any(|e| !e.thumbnail.is_empty())
-        && let Ok(bytes) = serde_json::to_vec(&rows)
-    {
-        let _ = fs::create_dir_all(dir);
-        let _ = fs::write(path, bytes);
-    }
-    Ok(rows)
-}
-fn kitsu(mal: u64, page: u32) -> Result<Vec<Episode>> {
-    use serde_json::Value;
-    let get = |url: String| -> Result<Value> {
-        serde_json::from_slice(&fetch(&url, None, &[])?).map_err(|e| e.to_string())
-    };
-    let mappings = get(format!(
-        "https://kitsu.io/api/edge/mappings?filter[externalSite]=myanimelist/anime&filter[externalId]={mal}&include=item"
-    ))?;
-    let mut ids = mappings["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|m| {
-            m["relationships"]["item"]["data"]["type"] == "anime"
-                && m["attributes"]["externalSite"] == "myanimelist/anime"
-                && (m["attributes"]["externalId"] == mal
-                    || m["attributes"]["externalId"]
-                        .as_str()
-                        .and_then(|n| n.parse::<u64>().ok())
-                        == Some(mal))
-        })
-        .filter_map(|m| {
-            m["relationships"]["item"]["data"]["id"]
-                .as_str()?
-                .parse::<u64>()
-                .ok()
-        });
-    let id = ids.next().ok_or("No episode mapping available")?;
-    if ids.next().is_some() {
-        return Err("Ambiguous episode mapping".into());
-    }
-    let mut rows = vec![];
-    for off in (0..100).step_by(20) {
-        let offset = (page - 1) * 100 + off;
-        let data = get(format!(
-            "https://kitsu.io/api/edge/anime/{id}/episodes?page[limit]=20&page[offset]={offset}&sort=number"
-        ))?;
-        for row in data["data"].as_array().ok_or("Missing episode list")? {
-            let a = &row["attributes"];
-            if let (Some(n), title) = (
-                a["number"].as_u64(),
-                a["titles"]["en_us"]
-                    .as_str()
-                    .or_else(|| a["titles"]["en"].as_str())
-                    .or_else(|| a["canonicalTitle"].as_str())
-                    .unwrap_or_default(),
-            ) {
-                rows.push(Episode {
-                    number: n as u32,
-                    title: title.into(),
-                    thumbnail: a["thumbnail"]["original"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string(),
-                    filler: a["filler"].as_bool().unwrap_or(false),
-                });
-            }
-        }
-        if data["links"]["next"].is_null() {
-            break;
-        }
-    }
-    Ok(rows)
-}
+pub mod metadata;
 
 use crate::library::Anime;
 use crate::library::Entry;
@@ -263,6 +92,7 @@ pub fn find_title(rows: Vec<Episode>, ep: u32) -> Option<String> {
 
 // Restore missing names from the same files used by the episode view.
 pub fn cached_title(root: &Path, id: u64, mut mal: u64, ep: u32, adult: bool) -> Option<String> {
+    let mut streaming_name = None;
     let path = root
         .join("catalog")
         .join(format!("media-{id}-{adult}.json"));
@@ -270,33 +100,22 @@ pub fn cached_title(root: &Path, id: u64, mut mal: u64, ep: u32, adult: bool) ->
         && let Ok((anime, rows)) = serde_json::from_slice::<(Anime, Vec<Episode>)>(&bytes)
         && anime.id == id
     {
-        if fits_title(&anime, &rows)
-            && let Some(title) = find_title(rows, ep)
-        {
-            return Some(title);
+        if fits_title(&anime, &rows) {
+            streaming_name = find_title(rows, ep);
         }
         if mal == 0 {
             mal = anime.mal;
         }
     }
-    if mal == 0 {
-        return None;
-    }
-    let page = ep.div_ceil(100);
-    ["", "-images"].into_iter().find_map(|suffix| {
-        let path = root
-            .join("episodes")
-            .join(format!("{mal}-{page}{suffix}.json"));
-        find_title(serde_json::from_slice(&fs::read(path).ok()?).ok()?, ep)
-    })
+    find_title(metadata::cached_rows(root, id, mal, metadata::page(ep)), ep).or(streaming_name)
 }
 
 #[derive(Default)]
 pub struct State {
     pub requested: bool,
     pub labels_requested: bool,
-    pub artwork_requested: bool,
-    pub pages: HashSet<(u64, u32, bool)>,
+    pub lookup: std::sync::Arc<metadata::Lookup>,
+    pub pages: HashSet<(u64, u32)>,
     pub rows: HashMap<u32, Episode>,
     pub labels: Labels,
     pub scroll_to: Option<u32>,
