@@ -1371,17 +1371,21 @@ render=function()
             local cx=x-22+13*s.value
             round(cx-6,y-6,cx+6,y+6,6,s.value>.5 and "2E2024" or "D0BDC9")
         end
-        local function number_field(key,l,y,r,half,value,label,min,max,decimals,apply)
+        local function number_field(key,l,y,r,half,value,label,min,max,decimals,apply,joined)
             local over=mx>=l and mx<r and math.abs(my-y)<half
             local field=numeric and numeric.key==key and numeric
             local cx=(l+r)/2
-            round(l,y-half,r,y+half,5,"524045")
-            round(l+1,y-half+1,r-1,y+half-1,4,over and not field and "4C353B" or "302520")
+            if not joined then
+                round(l,y-half,r,y+half,4,"524045")
+                round(l+1,y-half+1,r-1,y+half-1,3,"302520")
+            end
+            if over and not field then round(l+2,y-half+2,r-2,y+half-2,3,"4C353B") end
             if field then
                 field.hover=over
                 local raw=field.raw
                 if field.replace then
-                    round(l+5,y-10,r-5,y+10,3,"634B58")
+                    local h=math.min(10,half-2)
+                    round(l+3,y-h,r-3,y+h,3,"634B58")
                     text(cx,y,raw,14,5,"Consolas")
                 else
                     -- Use a monospaced face while editing so the caret follows each digit.
@@ -1391,7 +1395,7 @@ render=function()
                     rect(caret,y-8,caret+1,y+8,"F2EBEE")
                 end
             else
-                text(cx,y,label,14,5,"Segoe UI Semibold","F2EBEE")
+                text(cx,y,label,joined and 13 or 14,5,"Segoe UI Semibold","F2EBEE")
             end
             hit(l,y-half,r,y+half,function()
                 if field then field.replace=true;return end
@@ -1400,9 +1404,49 @@ render=function()
                     apply=apply,raw=raw,cursor=#raw,replace=true}
             end,false,key.." "..label)
         end
+        local function stepper(l,y,r,half,item)
+            local side=math.max(16,math.min(32,math.floor((r-l-62)/2)))
+            round(l,y-half,r,y+half,4,"524045")
+            round(l+1,y-half+1,r-1,y+half-1,3,"302520")
+            local function button_side(d)
+                local left=d<0 and l or r-side
+                local cx=math.floor(left+side/2)
+                local enabled=not item.min or (d<0 and item.value>item.min) or (d>0 and item.value<item.max)
+                local over=enabled and mx>=left and mx<left+side and math.abs(my-y)<half
+                if over then round(left+2,y-half+2,left+side-2,y+half-2,3,"4C353B") end
+                if item.swatch then
+                    tools.draw_icon({glyph=glyph},d<0 and "previous" or "next",cx,y)
+                else
+                    local ink=over and "F2EBEE" or "D0BDC9"
+                    local alpha=enabled and 0 or 166
+                    rect(cx-4.5,y-.5,cx+4.5,y+.5,ink,alpha)
+                    if d>0 then rect(cx-.5,y-4.5,cx+.5,y+4.5,ink,alpha) end
+                end
+                if enabled then
+                    local action=item.swatch and (d<0 and "Previous " or "Next ") or (d<0 and "Decrease " or "Increase ")
+                    hit(left,y-half,left+side,y+half,function() item.run(d) end,false,action..item.title)
+                end
+            end
+            button_side(-1)
+            button_side(1)
+            local cx=(l+r)/2
+            if item.swatch then
+                round(cx-35,y-7,cx-21,y+7,7,"948C94")
+                round(cx-34,y-6,cx-22,y+6,6,item.swatch)
+                text(cx-14,y,item.extra,13,4,nil,"F2EBEE")
+            elseif item.key then
+                number_field(item.key,l+side,y,r-side,half,item.value,item.extra,
+                    item.min,item.max,item.decimals,item.apply,true)
+                if numeric and numeric.key==item.key and numeric.error then
+                    return item.min.." to "..item.max..(item.key=="delay" and " s" or "%")
+                end
+            else
+                text(cx,y,item.extra,13,5,"Segoe UI Semibold","F2EBEE")
+            end
+        end
         if menu=="tools" then
             tools.draw({w=w,h=h,mx=mx,my=my,right=right,bottom=bottom,pos=pos,total=total,switch=switch,
-                rect=rect,round=round,text=text,heading=heading,hit=hit,button=button,panel=panel,preview=show_preview,glyph=glyph})
+                rect=rect,round=round,text=text,heading=heading,hit=hit,button=button,panel=panel,preview=show_preview,glyph=glyph,stepper=stepper})
         elseif menu=="episodes" then
             local l=math.max(12,right-456)
             local top=small and 8 or 76
@@ -1776,41 +1820,24 @@ render=function()
             if subtitles then
                 local mid=l+math.min(187,math.floor((right-l)*.46))
                 rect(mid,top+18,mid+1,bottom-18,"524045")
-                local scale=math.min(1,(height-37)/236)
-                local function stepper(i,label,key,property,value,minimum,maximum,increment)
-                    local y=top+(27+70*i)*scale
-                    local r=mid-16
-                    local function apply(n)
-                        local actual=key=="size" and n/100 or key=="position" and 100-n or n
+                local compact=height<210
+                local footer=compact and 31 or 43
+                local row=math.min(70,math.floor((height-footer-2)/3))
+                local half=math.min(16,math.floor((row-20)/2))
+                local function subtitle(i,key,property,default)
+                    local current=mp.get_property_number(property,default)
+                    local item=tools.subtitle_control(key,current,function(actual,n)
                         if mp.set_property_number(property,actual) then action("sub-adjust:"..key..":"..n) end
-                    end
-                    local invalid=numeric and numeric.key==key and numeric.error
-                    if invalid then label=minimum.." to "..maximum..(key=="delay" and " s" or "%") end
-                    text(left,y,label,13,4,"Segoe UI Semibold",invalid and "ACADFF" or "F2EBEE")
-                    local cy=y+33*scale
-                    local radius=17*scale
-                    local display=key=="delay" and (math.abs(value)<.05 and "0 s" or string.format("%+.1f s",value)) or math.floor(value+.5).."%"
-                    number_field(key,left+2*radius+3,cy,r-2*radius-3,radius,value,display,
-                        minimum,maximum,key=="delay" and 1 or 0,apply)
-                    for _,dir in ipairs({-1,1}) do
-                        local x=dir<0 and left+radius or r-radius
-                        local enabled=dir<0 and value>minimum or dir>0 and value<maximum
-                        local hover=math.abs(mx-x)<=radius and math.abs(my-cy)<=radius
-                        round(x-radius,cy-radius,x+radius,cy+radius,5,hover and enabled and "614E58" or "4C353B",enabled and 0 or 112)
-                        rect(x-5,cy-1,x+5,cy+1,"F4F8F7",enabled and 0 or 112)
-                        if dir==1 then rect(x-1,cy-5,x+1,cy+5,"F4F8F7",enabled and 0 or 112) end
-                        if enabled then
-                            hit(x-radius,cy-radius,x+radius,cy+radius,function()
-                                local n=math.max(minimum,math.min(maximum,math.floor((value+dir*increment)*10+.5)/10))
-                                apply(n)
-                            end,false,(dir<0 and "Decrease " or "Increase ")..label)
-                        end
-                    end
+                    end)
+                    local y=top+row*i+math.floor((row-2*half)*(compact and .45 or .6))
+                    local cy=y+half+(compact and 10 or 12)
+                    local invalid=stepper(left,cy,mid-16,half,item)
+                    text(left,y,invalid or item.title,13,4,"Segoe UI Semibold",invalid and "ACADFF" or "F2EBEE",mid-6)
                 end
-                stepper(0,"Delay","delay","sub-delay",mp.get_property_number("sub-delay",0),-3600,3600,.1)
-                stepper(1,"Size","size","sub-scale",mp.get_property_number("sub-scale",1)*100,50,250,5)
-                stepper(2,"Vertical position","position","sub-pos",100-mp.get_property_number("sub-pos",95),0,100,1)
-                button(l+8,bottom-43,mid-8,bottom-8,"Subtitle tools  ›",function() tools.open("subtools") end,false,true)
+                subtitle(0,"size","sub-scale",1)
+                subtitle(1,"position","sub-pos",95)
+                subtitle(2,"delay","sub-delay",0)
+                button(l+8,bottom-footer,mid-8,bottom-(compact and 4 or 8),"Subtitle tools  ›",function() tools.open("subtools") end,false,true)
                 left=mid+17
             end
             if not subtitles or right-left>=198 then
@@ -1999,7 +2026,7 @@ local function player_key(key,raw)
         render()
         return
     end
-    if menu=="tools" and key~="boost-end" then
+    if menu=="tools" and not numeric and key~="boost-end" then
         activity=mp.get_time();session.focus=true
         tools.key(raw and raw~="" and raw or key)
         render();return

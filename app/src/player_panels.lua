@@ -581,6 +581,31 @@ local function calibrate()
     if calibration then row("Undo timing changes",nil,reset_timing,false,"back") end
 end
 
+-- Share the display units, limits and increments between live changes and style previews.
+local subtitle_settings={
+    size={title="Size",min=50,max=250,step=5},
+    position={title="Vertical position",min=0,max=100,step=1},
+    delay={title="Subtitle delay",min=-3600,max=3600,step=.1}
+}
+function f.subtitle_control(key,raw,apply)
+    local spec=subtitle_settings[key]
+    local units=key=="size" and raw*100 or key=="position" and 100-raw or raw
+    local function set_value(n)
+        local actual=key=="size" and n/100 or key=="position" and 100-n or n
+        apply(actual,n)
+    end
+    local factor=key=="delay" and 10 or 1
+    local value=math.floor(units*factor+.5)/factor
+    local function change(d)
+        local n=math.floor((value+(d or 1)*spec.step)*factor+.5)/factor
+        n=math.max(spec.min,math.min(spec.max,n))
+        if n~=value then set_value(n) end
+    end
+    local display=key=="delay" and string.format("%.1f s",value) or value.."%"
+    return {title=spec.title,extra=display,adjust=true,run=change,key=key,value=value,
+        apply=set_value,min=spec.min,max=spec.max,decimals=key=="delay" and 1 or 0}
+end
+
 local props={"sub-scale","sub-pos","sub-color","sub-border-color","sub-shadow-offset","sub-ass-override"}
 local function apply_style(style)
     for i,name in ipairs(props) do
@@ -607,9 +632,6 @@ local function styling()
         edit[6]="force"
         apply_style(edit)
     end
-    local function adjust(n,amount,lo,hi)
-        edit[n]=math.max(lo,math.min(hi,tonumber(edit[n])+amount));refresh()
-    end
     local function choose(label,n,values,names)
         local color="#"..edit[n]:sub(-6):upper()
         local active=0
@@ -620,8 +642,12 @@ local function styling()
         r.swatch=color:sub(6,7)..color:sub(4,5)..color:sub(2,3)
         r.adjust=true
     end
-    row("Size",math.floor(tonumber(edit[1])*100+.5).."%",function(d) adjust(1,(d or 1)*.05,.5,2.5) end).adjust=true
-    row("Vertical position",math.floor(100-tonumber(edit[2])).."%",function(d) adjust(2,-(d or 1),0,100) end).adjust=true
+    for i,key in ipairs({"size","position"}) do
+        f.rows[#f.rows+1]=f.subtitle_control(key,tonumber(edit[i]),function(actual)
+            edit[i]=actual
+            refresh()
+        end)
+    end
     choose("Text color",3,{"#FFFFFF","#F7E7A1","#CAF0FB","#E0D1FF"},{"White","Yellow","Blue","Lilac"})
     choose("Outline",4,{"#000000","#222633","#563F5B","#FFFFFF"},{"Black","Slate","Plum","White"})
     toggle("Shadow",tonumber(edit[5])~=0,function() edit[5]=tonumber(edit[5])==0 and 2 or 0;refresh() end)
@@ -858,13 +884,16 @@ local function stop()
         local first=#f.rows+1
         for _,minutes in ipairs({30,60,90,120}) do option("Within "..minutes.." min","fit"..minutes,"stop") end
         if f.rows[first] then f.rows[first].divider=true end
+        local earliest=math.floor(os.time()/900+1)*900
+        local latest=earliest+95*900
         local function shift(n)
-            local now=os.time()
-            local earliest=math.floor(now/900+1)*900
-            f.deadline=math.max(earliest,math.min(earliest+95*900,f.deadline+n*900))
+            local target=math.max(earliest,math.min(latest,f.deadline+n*900))
+            if target==f.deadline then return end
+            f.deadline=target
             api.action("forecast:by"..f.deadline)
         end
         local time=row("Finish by",os.date("%H:%M",f.deadline),function(n) shift(n or 1) end,false,"timing")
+        time.value,time.min,time.max=f.deadline,earliest,latest
         time.adjust,time.divider=true,true
         if f.deadline>os.time() then
             local key="by"..f.deadline
@@ -950,8 +979,6 @@ local icons={
     external="m 4 14 l 14 4 4 14 m 6 4 l 14 4 14 12 14 4 6 4",
     clear="m 4 4 l 14 14 4 4 m 4 14 l 14 4 4 14",
     check="m 2 9 l 7 14 16 4 7 14 2 9",
-    minus="m 4 9 l 14 9 4 9",
-    plus="m 4 9 l 14 9 4 9 m 9 4 l 9 14 9 4",
     cast="m 5 6 b 5 1 13 1 13 6 13 11 5 11 5 6 m 2 16 b 2 8 16 8 16 16 16 8 2 8 2 16",
     lines={"m 2 3 l 16 3 16 13 8 13 4 16 4 13 2 13 2 3","m 5 7 l 13 7 5 7 m 5 10 l 10 10 5 10"},
     chapters="m 6 4 l 16 4 6 4 m 6 9 l 16 9 6 9 m 6 14 l 16 14 6 14 m 2 4 l 3 4 2 4 m 2 9 l 3 9 2 9 m 2 14 l 3 14 2 14",
@@ -1034,21 +1061,8 @@ local function search(v,x,y,edge,r,focused)
 end
 local function adjust(v,r,edge,cy)
     local x=edge-148
-    for _,d in ipairs({-1,1}) do
-        local cx=d<0 and x+14 or edge-14
-        local hover=over(v,cx-14,cy-14,cx+14,cy+14)
-        v.round(cx-14,cy-14,cx+14,cy+14,5,hover and "614E58" or hover_color)
-        local icon
-        if r.swatch then icon=d<0 and "previous" or "next"
-        else icon=d<0 and "minus" or "plus" end
-        draw_icon(v,icon,cx,cy)
-        v.hit(cx-14,cy-14,cx+14,cy+14,function() r.run(d) end,false,r.title)
-    end
-    if r.swatch then
-        v.round(x+39,cy-7,x+53,cy+7,7,"948C94")
-        v.round(x+40,cy-6,x+52,cy+6,6,r.swatch)
-        v.text(x+60,cy,r.extra,13,4,nil,ink)
-    else v.text(x+74,cy,r.extra,13,5,nil,ink) end
+    local invalid=v.stepper(x,cy,edge,v.h<450 and 14 or 16,r)
+    if invalid then r.title=invalid end
     return x-8
 end
 local function credit(v,r,x,cy,edge)
