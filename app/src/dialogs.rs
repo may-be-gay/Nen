@@ -273,8 +273,14 @@ impl App {
         if first_frame && self.return_focus.is_none() {
             self.return_focus = ctx.memory(|m| m.focused());
         }
+        // Keep the episode selector under the pointer as the list of cuts changes.
+        let mut offset = vec2(-5., 0.);
+        if dialog == Dialog::Panel(Panel::Cuts) {
+            let height = Panel::Cuts.size().y.min(source_limit.y);
+            offset.y = (size.y - height).min(0.) / 2.;
+        }
         let modal = egui::Modal::new(id)
-            .area(egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, vec2(-5., 0.)))
+            .area(egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, offset))
             .frame(frame)
             .backdrop_color(Color32::from_rgba_unmultiplied(8, 11, 8, 166))
             .show(ctx, |ui| {

@@ -874,16 +874,7 @@ impl App {
                 [73., 31.],
                 egui::Label::new(egui::RichText::new("TV episode").font(chrome::bold(14.))),
             );
-            if chrome::square_sized(ui, "Previous", "Previous episode", n > 1, 31.).clicked() {
-                n -= 1;
-            }
-            ui.scope(|ui| {
-                ui.spacing_mut().interact_size = vec2(53., 31.);
-                ui.add(egui::DragValue::new(&mut n).range(1..=last));
-            });
-            if chrome::square_sized(ui, "Next", "Next episode", n < last, 31.).clicked() {
-                n += 1;
-            }
+            preferences::step_field(ui, 132., "TV episode", &mut n, 1..=last, 1, "");
             if first <= last
                 && first != n
                 && chrome::quiet_button(ui, &format!("First unfinished · {first}"), false)
