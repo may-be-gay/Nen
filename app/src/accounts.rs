@@ -1461,7 +1461,7 @@ struct Plan {
     conflicts: Vec<Entry>,
     skipped: usize,
     invalid_progress: usize,
-    unverified: usize,
+    unverified: HashSet<u64>,
     follow_up: bool,
 }
 
@@ -1574,7 +1574,7 @@ fn plan_sync(
     }
     for (&id, row) in remote {
         if input.unverified.contains_key(&id) || row.anime.id != id || !input.compatible(row) {
-            plan.unverified += 1;
+            plan.unverified.insert(id);
             continue;
         }
         // Older builds could copy the full progress of a combined listing
@@ -1696,7 +1696,7 @@ fn plan_sync(
         }
         if input.unverified.contains_key(&id) {
             if automatic {
-                plan.unverified += 1;
+                plan.unverified.insert(id);
             }
             continue;
         }
@@ -2925,8 +2925,21 @@ impl App {
                             choices: BTreeMap::new(),
                         });
                     }
-                } else if plan.unverified > 0 {
-                    account.message = format!("{} pending title verification.", plan.unverified);
+                } else if !plan.unverified.is_empty() {
+                    let count = plan.unverified.len();
+                    account.message = if count == 1 {
+                        plan.unverified
+                            .iter()
+                            .next()
+                            .and_then(|id| self.lib.entries.get(id))
+                            .filter(|e| !e.anime.adult || self.lib.show_adult)
+                            .map_or_else(
+                                || "1 title needs verification.".into(),
+                                |e| format!("Could not verify {}", e.anime.title),
+                            )
+                    } else {
+                        format!("{count} titles need verification.")
+                    };
                 } else if plan.invalid_progress > 0 {
                     account.message = format!(
                         "{} skipped. Progress exceeds the episode count.",

@@ -17,7 +17,7 @@ impl LastCheck {
                 let mut row = Watch::from_entry(e).as_entry(id);
                 let a = &e.anime;
                 row.anime = Anime {
-                    id,
+                    id: a.id,
                     mal: a.mal,
                     title: a.title.clone(),
                     format: a.format.clone(),
@@ -139,6 +139,7 @@ struct Difference {
     status: &'static str,
     change: String,
     reviewable: bool,
+    gap: Option<u32>,
 }
 
 // Use the planned value. For example, a protected progress count can
@@ -182,11 +183,11 @@ fn differences(
     for e in &plan.conflicts {
         actions.insert(e.anime.id, ("Review", None));
     }
-    let mut ids = input
-        .local
+    let mut ids = actions
         .keys()
-        .chain(view.entries.keys())
+        .chain(&plan.unverified)
         .chain(input.unverified.keys())
+        .chain(&input.protected_progress)
         .copied()
         .collect::<Vec<_>>();
     ids.sort_unstable();
@@ -195,26 +196,35 @@ fn differences(
     for id in ids {
         let here = lib.entries.get(&id);
         let there = view.entries.get(&id);
-        let pending = input.unverified.contains_key(&id)
-            && (there.is_some() || input.local.contains_key(&id));
-        if (!pending
-            && (state(here) == state(there) || (!input.local.contains_key(&id) && there.is_none())))
-            || !lib.show_adult
-                && (here.is_some_and(|e| e.anime.adult) || there.is_some_and(|e| e.anime.adult))
+        if !lib.show_adult
+            && (here.is_some_and(|e| e.anime.adult) || there.is_some_and(|e| e.anime.adult))
         {
+            continue;
+        }
+        let pending = plan.unverified.contains(&id)
+            || (input.unverified.contains_key(&id) && input.local.contains_key(&id));
+        let action = actions.get(&id).filter(|_| state(here) != state(there));
+        // Two identical list counts can still hide finished edits beyond a gap.
+        let gap = here
+            .filter(|e| {
+                !pending && action.is_none() && e.edit_progress_protected() && !e.watched.is_empty()
+            })
+            .map(Entry::required_tv_episode);
+        if !pending && gap.is_none() && action.is_none() {
             continue;
         }
         let reviewable = here
             .zip(there)
-            .is_some_and(|(a, b)| safe_pair(a, b, provider));
-        let (action, target) = actions.get(&id).copied().unwrap_or(("No change", None));
-        let status = if pending || (there.is_some() && here.is_some() && !reviewable) {
-            "Awaiting verification"
-        } else if provider == MAL && there.is_none() && actions.contains_key(&id) {
-            "Verify match"
-        } else {
-            action
-        };
+            .is_some_and(|(a, b)| action.is_some() && !pending && safe_pair(a, b, provider));
+        let (action, target) = action.copied().unwrap_or(("Waiting", None));
+        let status =
+            if pending || (gap.is_none() && there.is_some() && here.is_some() && !reviewable) {
+                "Awaiting verification"
+            } else if provider == MAL && there.is_none() && gap.is_none() {
+                "Verify match"
+            } else {
+                action
+            };
         let change = match (status, target) {
             ("Send", Some(new)) => summary(there, new),
             ("Receive", Some(new)) => summary(here, new),
@@ -226,9 +236,15 @@ fn differences(
             status,
             change,
             reviewable,
+            gap,
         });
     }
-    rows.sort_by_key(|row| row.status != "Review");
+    rows.sort_by_key(|row| match row.status {
+        "Review" => 0,
+        "Awaiting verification" => 1,
+        "Waiting" => 2,
+        _ => 3,
+    });
     rows
 }
 
@@ -694,6 +710,7 @@ impl App {
                 .unwrap_or_default()
                 .min((rows.len() - 1) / PAGE);
             let first = page * PAGE;
+            let mut edit_gap = None;
             egui::Frame::new()
                 .fill(ui.visuals().panel_fill)
                 .corner_radius(5.)
@@ -712,7 +729,15 @@ impl App {
                                 safe_pair(a, b, provider)
                                     && changed_fields(a, Some(b)).into_iter().any(|v| v)
                             });
-                        if sync_row(ui, provider, row, here, there, can_review) {
+                        let can_edit = row.gap.is_some_and(|n| {
+                            !self.accounts.busy && here.is_some_and(|e| n <= limit(&e.anime))
+                        });
+                        if !sync_row(ui, provider, row, here, there, can_review || can_edit) {
+                            continue;
+                        }
+                        if let (Some(n), Some(e)) = (row.gap, here) {
+                            edit_gap = Some((e.anime.clone(), n));
+                        } else if can_review {
                             self.accounts.review = Some(Review {
                                 choices: Default::default(),
                                 provider,
@@ -753,6 +778,9 @@ impl App {
                 });
                 ui.data_mut(|d| d.insert_temp(page_id, page));
             }
+            if let Some((anime, n)) = edit_gap {
+                self.edit_range(&anime, n);
+            }
         });
         account_separator(ui);
     }
@@ -764,7 +792,7 @@ fn sync_row(
     row: &Difference,
     here: Option<&Entry>,
     there: Option<&Entry>,
-    can_review: bool,
+    interactive: bool,
 ) -> bool {
     let Some(title) = here.or(there).map(|e| &e.anime.title) else {
         return false;
@@ -774,7 +802,9 @@ fn sync_row(
         "Receive" => "To Nen".to_owned(),
         s => s.to_owned(),
     };
-    let detail = if row.change.is_empty() {
+    let detail = if let Some(n) = row.gap {
+        format!("Waiting for TV episode {n}")
+    } else if row.change.is_empty() {
         status
     } else {
         format!("{}  ·  {status}", row.change)
@@ -787,18 +817,35 @@ fn sync_row(
         .size()
         .x
         .ceil();
-    let inset = if can_review { 31. } else { 11. };
+    let inset = if interactive { 31. } else { 11. };
     let width = ui.available_width();
     let stacked = width < detail_width + inset + 148.;
     let (rect, response) = ui.allocate_exact_size(
         vec2(width, if stacked { 51. } else { 37. }),
-        if can_review {
+        if interactive {
             egui::Sense::click()
         } else {
             egui::Sense::hover()
         },
     );
     let full = || {
+        if let (Some(_), Some(e)) = (row.gap, here) {
+            let mut watched = e.watched.iter().copied().collect();
+            let (ranges, more) = availability::range_preview(&mut watched, 4);
+            let extra = if more > 0 {
+                format!(" +{more}")
+            } else {
+                String::new()
+            };
+            let edit = if interactive {
+                "\nClick to edit episodes."
+            } else {
+                ""
+            };
+            return format!(
+                "{title}\nFinished TV episodes {ranges}{extra}\n{detail} before syncing to {provider}.{edit}"
+            );
+        }
         let current = here
             .map(describe_entry)
             .unwrap_or_else(|| "No entry".into());
@@ -807,7 +854,7 @@ fn sync_row(
             .unwrap_or_else(|| "No match".into());
         format!("{title}\nNen · {current}\n{provider} · {remote}\n{detail}")
     };
-    if can_review {
+    if interactive {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Review {}", full()))
         });
@@ -816,13 +863,13 @@ fn sync_row(
         }
     }
     if ui.is_rect_visible(rect) {
-        let hot = can_review && (response.has_focus() || response.hovered());
+        let hot = interactive && (response.has_focus() || response.hovered());
         let fg = ui.visuals().text_color();
         if hot {
             ui.painter()
                 .rect_filled(rect, 5., ui.visuals().widgets.hovered.weak_bg_fill);
         }
-        if can_review {
+        if interactive {
             chrome::icon(
                 ui,
                 "Next",
@@ -847,7 +894,7 @@ fn sync_row(
     let response = response.on_hover_ui(|ui| {
         ui.label(full());
     });
-    can_review
+    interactive
         && response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
