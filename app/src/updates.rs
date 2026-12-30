@@ -907,9 +907,9 @@ impl App {
         } else {
             "Available after installing Nen."
         };
+        ui.spacing_mut().interact_size.y = 36.;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 15.;
-            ui.spacing_mut().interact_size.y = 36.;
             if uninstall_button(ui, active && !downloading)
                 .on_disabled_hover_text(if downloading {
                     "Finish or cancel downloads first."

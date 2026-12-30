@@ -62,6 +62,16 @@ pub(super) fn action_width(ui: &Ui, label: &str) -> f32 {
         + 46.
 }
 pub(super) fn action(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> egui::Response {
+    sized_action(ui, icon, label, primary, Vec2::ZERO)
+}
+
+pub(super) fn sized_action(
+    ui: &mut Ui,
+    icon: &str,
+    label: &str,
+    primary: bool,
+    min_size: Vec2,
+) -> egui::Response {
     let fg = if !primary {
         ui.visuals().text_color()
     } else if ui.visuals().dark_mode {
@@ -73,7 +83,7 @@ pub(super) fn action(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> egu
         .painter()
         .layout_no_wrap(label.into(), egui::FontId::proportional(13.), fg);
     let size = vec2(text.size().x.ceil() + 46., 32.);
-    let mut button = egui::Button::new("").min_size(size);
+    let mut button = egui::Button::new("").min_size(size.max(min_size));
     if primary {
         button = button
             .fill(ui.visuals().hyperlink_color)
@@ -83,7 +93,7 @@ pub(super) fn action(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> egu
         .add(button)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), label));
-    let left = r.rect.left_center();
+    let left = r.rect.center() - vec2(size.x * 0.5, 0.);
     if primary && (r.hovered() || r.has_focus()) {
         ui.painter()
             .rect_filled(r.rect, 4., fg.gamma_multiply(0.09));
@@ -436,10 +446,7 @@ impl App {
                 self.group_preferences(ui);
                 false
             }
-            Panel::Phone => {
-                self.phone_preferences(ui);
-                false
-            }
+            Panel::Phone => self.phone_preferences(ui),
             Panel::Recommend => self.share_panel(ui),
             Panel::Series => self.series_panel(ui),
             Panel::Year => self.year_panel(ui),

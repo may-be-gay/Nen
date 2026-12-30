@@ -94,47 +94,54 @@ impl App {
             self.phone.start(ctx);
         }
     }
-    pub(super) fn phone_preferences(&mut self, ui: &mut Ui) {
+    pub(super) fn phone_preferences(&mut self, ui: &mut Ui) -> bool {
         if self.lib.private || self.playing.as_ref().is_some_and(|p| p.private) {
-            return;
+            return false;
         }
         let popup = self.dialog == Some(Dialog::Panel(Panel::Phone));
         let phone = &mut self.phone;
+        let mut close = false;
         ui.push_id("remote", |ui| {
             ui.spacing_mut().item_spacing.y = 8.;
-            if phone.link.is_none() {
+            let confirm = matches!(phone.pairing, Pairing::Confirm(_));
+            let pairing = phone.link.is_some() && !phone.paired();
+            if !popup || !pairing {
                 ui.horizontal_wrapped(|ui| {
+                    ui.set_row_height(32.);
                     if !popup {
                         panels::heading(ui, "Phone remote");
                     }
-                    let label = if phone.error {
-                        "Try again"
-                    } else {
-                        "Pair phone"
+                    if phone.paired() {
+                        panels::caption(ui, "Connected");
+                    } else if phone.error {
+                        panels::caption(ui, "Disconnected");
+                    }
+                    if confirm {
+                        return;
+                    }
+                    let (icon, label) = match phone.pairing {
+                        Pairing::Paired => ("Phone", "Disconnect"),
+                        Pairing::Off if phone.error => ("Refresh", "Try again"),
+                        Pairing::Off => ("Phone", if popup { "Pair phone" } else { "Pair" }),
+                        _ => ("Close", "Cancel"),
                     };
-                    if panels::action(ui, "Phone", label, popup).clicked() {
-                        phone.start(ui.ctx());
+                    if ui.available_size_before_wrap().x < panels::action_width(ui, label) {
+                        ui.end_row();
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if chrome::tool(ui, icon, label, false, false).clicked() {
+                            if phone.link.is_some() {
+                                *phone = Default::default();
+                                close = popup;
+                            } else {
+                                phone.start(ui.ctx());
+                            }
+                        }
+                    });
                 });
-                if phone.error {
-                    panels::caption(ui, "Phone disconnected. Pair again to reconnect.");
-                }
-                return;
             }
-            if phone.paired() {
-                ui.horizontal_wrapped(|ui| {
-                    if !popup {
-                        panels::heading(ui, "Phone remote");
-                    }
-                    panels::caption(ui, "Connected");
-                    if chrome::quiet_button(ui, "Disconnect", false) {
-                        *phone = Default::default();
-                    }
-                });
+            if !pairing || phone.link.is_none() {
                 return;
-            }
-            if !popup {
-                panels::heading(ui, "Phone remote");
             }
             match &phone.pairing {
                 Pairing::Waiting | Pairing::Approved => {
@@ -208,8 +215,10 @@ impl App {
                 }
                 Pairing::Off | Pairing::Paired => {}
             }
+            if !popup && !confirm {
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
-                let confirm = matches!(phone.pairing, Pairing::Confirm(_));
                 if confirm && panels::action(ui, "Complete", "Allow", true).clicked() {
                     if phone
                         .link
@@ -223,9 +232,11 @@ impl App {
                 }
                 if chrome::quiet_button(ui, if confirm { "Decline" } else { "Cancel" }, false) {
                     *phone = Default::default();
+                    close = popup;
                 }
             });
         });
+        close
     }
 
     fn phone_state(&self) -> Controls {

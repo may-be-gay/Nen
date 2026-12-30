@@ -699,6 +699,36 @@ fn members(ui: &mut Ui, r: &Room) {
     }
 }
 
+const LOBBY_BUTTON: egui::Vec2 = vec2(144., 37.);
+const LOBBY_GAP: f32 = 10.;
+const LOBBY_WIDTH: f32 = 2. * LOBBY_BUTTON.x + LOBBY_GAP;
+
+fn lobby_row(ui: &mut Ui, height: f32, mut show: impl FnMut(&mut Ui, bool)) {
+    if ui.available_width() < LOBBY_WIDTH {
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.;
+            show(ui, true);
+            show(ui, false);
+        });
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.set_row_height(height);
+        ui.add_space((ui.available_width() - LOBBY_WIDTH) * 0.5);
+        ui.spacing_mut().item_spacing.x = LOBBY_GAP;
+        for first in [true, false] {
+            ui.allocate_ui_with_layout(
+                vec2(LOBBY_BUTTON.x, height),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    ui.set_width(LOBBY_BUTTON.x);
+                    show(ui, first);
+                },
+            );
+        }
+    });
+}
+
 impl Together {
     fn show_error(&self, ui: &mut Ui) {
         if !self.error.is_empty() {
@@ -708,36 +738,32 @@ impl Together {
     fn entry(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let busy = self.connection.is_some();
-        let height = ctx.content_rect().height();
-        ui.add_space((height / 2. - 152.).max(0.));
-        ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = 18.;
-            let mut actions = |ui: &mut Ui| {
-                let mut button = |text: &str| {
-                    let action = egui::Button::new(text.to_owned())
-                        .min_size(vec2(ui.available_width().min(113.25), 42.))
-                        .corner_radius(6);
-                    ui.add_enabled(!busy, action)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                };
-                if button("Create session") {
+        let top = ui.next_widget_position().y - ui.max_rect().top();
+        let offset = if ui.available_width() < LOBBY_WIDTH {
+            78.
+        } else {
+            38.
+        };
+        ui.add_space((ctx.content_rect().height() * 0.5 - top - offset).max(0.));
+        lobby_row(ui, LOBBY_BUTTON.y, |ui, create| {
+            let (icon, label) = if create {
+                ("Add", "Create session")
+            } else {
+                ("Join", "Join session")
+            };
+            let button = ui.add_enabled_ui(!busy, |ui| {
+                panels::sized_action(ui, icon, label, create, LOBBY_BUTTON)
+            });
+            if button.inner.clicked() {
+                if create {
                     self.connect(&ctx, None);
-                }
-                if button("Join session") {
+                } else {
                     self.join = true;
                     self.error.clear();
                 }
-            };
-            if ui.available_width() >= 244. {
-                ui.horizontal(|ui| {
-                    ui.add_space((ui.available_width() / 2. - 121.5).max(0.));
-                    ui.spacing_mut().item_spacing.x = 16.5;
-                    actions(ui);
-                });
-            } else {
-                actions(ui);
             }
+        });
+        ui.vertical_centered(|ui| {
             if busy {
                 ui.label(
                     RichText::new(dialogs::loading_marker(&ctx))
@@ -1107,49 +1133,28 @@ impl App {
             t.entry(ui);
             if !t.join && !t.connecting() {
                 if !self.lib.private {
-                    ui.add_space(14.);
-                    let group = "Saved group";
-                    let remote = if self.phone.paired() {
-                        "Remote connected"
-                    } else {
-                        "Phone remote"
-                    };
-                    let gap = 13.;
-                    // Match the two quiet links, including their chevrons.
-                    let width = [group, remote]
-                        .into_iter()
-                        .map(|label| {
-                            ui.painter()
-                                .layout_no_wrap(
-                                    label.into(),
-                                    egui::FontId::proportional(13.),
-                                    ui.visuals().text_color(),
-                                )
-                                .size()
-                                .x
-                                + 20.
-                        })
-                        .sum::<f32>()
-                        + gap;
-                    let mut links = |ui: &mut Ui| {
-                        if chrome::quiet_button(ui, group, true) {
-                            self.open_dialog(Dialog::Panel(Panel::Group));
+                    ui.add_space(5.);
+                    lobby_row(ui, 32., |ui, group| {
+                        if group {
+                            if chrome::tool(ui, "Watch together", "Saved group", false, false)
+                                .clicked()
+                            {
+                                self.open_dialog(Dialog::Panel(Panel::Group));
+                            }
+                        } else {
+                            let paired = self.phone.paired();
+                            let label = if paired {
+                                "Phone connected"
+                            } else {
+                                "Phone remote"
+                            };
+                            if chrome::tool(ui, "Phone", label, false, paired).clicked() {
+                                self.pair_remote(ui.ctx());
+                                self.open_dialog(Dialog::Panel(Panel::Phone));
+                            }
                         }
-                        if chrome::quiet_button(ui, remote, true) {
-                            self.pair_remote(ui.ctx());
-                            self.open_dialog(Dialog::Panel(Panel::Phone));
-                        }
-                    };
-                    if ui.available_width() >= width {
-                        ui.horizontal(|ui| {
-                            ui.add_space((ui.available_width() - width) * 0.5);
-                            ui.spacing_mut().item_spacing.x = gap;
-                            links(ui);
-                        });
-                    } else {
-                        ui.vertical_centered(links);
-                    }
-                    ui.add_space(14.);
+                    });
+                    ui.add_space(10.);
                 }
                 self.session_tools(ui, false);
             }

@@ -892,13 +892,13 @@ impl App {
                 self.content_preferences(ui);
                 ui.add_space(11.);
                 ui.separator();
-                ui.add_space(12.);
+                ui.add_space(7.);
                 if !self.lib.private {
                     settings_search::anchor(ui, "phone");
                     self.phone_preferences(ui);
-                    ui.add_space(11.);
+                    ui.add_space(7.);
                     ui.separator();
-                    ui.add_space(12.);
+                    ui.add_space(7.);
                 }
                 if !self.gate.is_guest() {
                     settings_search::anchor(ui, "update");
