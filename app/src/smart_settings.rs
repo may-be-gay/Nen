@@ -53,20 +53,25 @@ impl App {
         !self.downloads.smart.manifest.plans.is_empty()
     }
 
+    pub(in crate::app) fn show_smart_settings(&self) -> bool {
+        let state = &self.downloads.smart;
+        !self.lib.private && (self.has_smart_plans() || state.failed || !state.issue.is_empty())
+    }
+
     pub(in crate::app::video_save) fn smart_settings(&mut self, ui: &mut Ui) -> bool {
         if self.lib.private {
             return false;
         }
         self.load_smart();
+        if !self.show_smart_settings() {
+            return false;
+        }
         settings::divider(ui);
         crate::app::settings_search::anchor(ui, "smart");
         let state = &self.downloads.smart;
         let data = &state.manifest;
         ui.horizontal_wrapped(|ui| {
             settings::section(ui, "Smart downloads");
-            if data.plans.is_empty() && !state.failed {
-                settings::hint(ui, "Enable from Download season or Download arc.");
-            }
             if !data.plans.is_empty() {
                 settings::hint(
                     ui,
@@ -77,10 +82,7 @@ impl App {
         if !state.issue.is_empty() {
             settings::hint(ui, &state.issue);
         }
-        if state.failed {
-            return false;
-        }
-        if data.plans.is_empty() {
+        if state.failed || data.plans.is_empty() {
             return false;
         }
         let limit = ui

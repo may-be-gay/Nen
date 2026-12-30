@@ -111,29 +111,13 @@ impl Storage {
                         ui.label(format!("{label}  {value}"));
                     }
                 } else {
-                    egui::Frame::new()
-                        .fill(ui.visuals().panel_fill)
-                        .corner_radius(4.)
-                        .inner_margin(egui::Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing = vec2(26., 4.);
-                            ui.columns(3, |cols| {
-                                for (i, (col, (label, value))) in
-                                    cols.iter_mut().zip(values).enumerate()
-                                {
-                                    hint(col, label);
-                                    col.label(RichText::new(value).font(chrome::bold(15.)));
-                                    if i > 0 {
-                                        col.painter().vline(
-                                            col.min_rect().left() - 13.,
-                                            col.min_rect().y_range(),
-                                            col.visuals().window_stroke,
-                                        );
-                                    }
-                                }
-                            });
-                        });
+                    ui.columns(3, |cols| {
+                        for (col, (label, value)) in cols.iter_mut().zip(values) {
+                            col.spacing_mut().item_spacing.y = 4.;
+                            hint(col, label);
+                            col.label(RichText::new(value).font(chrome::bold(15.)));
+                        }
+                    });
                 }
             }
             Some(Err(_)) => hint(
@@ -307,23 +291,36 @@ impl App {
             self.check_status(ui);
         }
 
-        if self.has_smart_plans() && self.smart_settings(ui) {
+        if self.smart_settings(ui) {
             return;
         }
 
         divider(ui);
         crate::app::settings_search::anchor(ui, "cache");
         self.downloads.storage.summary(ui, &self.root);
-        ui.add_space(3.);
-        caption(ui, "Temporary stream limit");
+        ui.add_space(8.);
         let limit = self.lib.cache_limit_gb;
         let current = LIMITS
             .iter()
             .find(|(n, _)| *n == limit)
             .map_or_else(|| format!("{limit} GB"), |(_, name)| name.to_string());
-        let inline = ui.available_width() > 245.;
+        let inline = ui.available_width() >= 415.;
+        if !inline {
+            caption(ui, "Temporary stream limit");
+        }
         ui.horizontal_wrapped(|ui| {
-            let width = ui.available_width() - if inline { 118. } else { 0. };
+            ui.set_row_height(37.);
+            let width = ui.available_width();
+            let width = if inline {
+                caption(ui, "Temporary stream limit");
+                let dropdown = (width - 20.) / 3.;
+                ui.add_space(ui.available_size_before_wrap().x - dropdown - 118.);
+                dropdown
+            } else if width > 245. {
+                width - 118.
+            } else {
+                width
+            };
             ui.allocate_ui_with_layout(
                 vec2(width, 37.),
                 egui::Layout::top_down(egui::Align::Min),
@@ -359,18 +356,6 @@ impl App {
                 self.data_action = Some("Clear downloaded cache");
                 self.downloads.storage.due = None;
             }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.;
-            ui.hyperlink_to(
-                RichText::new("Anime Offline Database").size(11.5),
-                "https://github.com/ipkpjersi/anime-offline-database",
-            );
-            ui.weak("·");
-            ui.hyperlink_to(
-                RichText::new("ODbL 1.0").size(11.5),
-                "https://opendatacommons.org/licenses/odbl/1-0/",
-            );
         });
         if !self.lib.private && !self.lib.saved_downloads.is_empty() {
             divider(ui);
@@ -433,9 +418,6 @@ impl App {
                     self.notice = "The saved video moved or changed.".into();
                 }
             }
-        }
-        if !self.has_smart_plans() {
-            self.smart_settings(ui);
         }
     }
 

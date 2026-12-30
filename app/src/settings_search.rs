@@ -505,7 +505,8 @@ impl App {
             match key {
                 "reports" => !self.lib.player.reported.is_empty(),
                 "sync" => !self.lib.private && self.accounts.has_connections(),
-                "phone" | "smart" => !self.lib.private,
+                "phone" => !self.lib.private,
+                "smart" => self.show_smart_settings(),
                 "queue" => self.unfinished_downloads(),
                 "offline" => self.offline_check_available(),
                 _ => true,

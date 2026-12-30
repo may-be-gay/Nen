@@ -519,6 +519,28 @@ impl App {
                         label,
                         fg,
                     );
+                    if dialog == Dialog::Help {
+                        let area = Rect::from_min_max(
+                            pos2(r.left() + 150., bottom),
+                            r.max - vec2(27., 0.),
+                        );
+                        let mut footer = ui.new_child(
+                            UiBuilder::new()
+                                .max_rect(area)
+                                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        );
+                        footer.spacing_mut().item_spacing.x = 5.;
+                        let credit = |s: &str| egui::RichText::new(s).size(11.5).weak();
+                        footer.hyperlink_to(
+                            credit("ODbL 1.0"),
+                            "https://opendatacommons.org/licenses/odbl/1-0/",
+                        );
+                        footer.weak("·");
+                        footer.hyperlink_to(
+                            credit("Anime Offline Database"),
+                            "https://github.com/ipkpjersi/anime-offline-database",
+                        );
+                    }
                 }
                 if !finding && !library && !order && !cast {
                     ui.painter().hline(r.x_range(), top, line);
