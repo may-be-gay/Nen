@@ -6,10 +6,22 @@ use settings_search::anchor;
 
 const STEP_WIDTH: f32 = 140.;
 
-fn three_column_gap(ui: &Ui) -> f32 {
-    ((ui.available_width() - 3. * STEP_WIDTH) / 2.)
-        .floor()
-        .max(12.)
+fn step_row(ui: &mut Ui, controls: impl FnOnce(&mut Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        let gap = if ui.available_width() < 380. { 8. } else { 17. };
+        ui.spacing_mut().item_spacing = vec2(gap, 6.);
+        controls(ui);
+    });
+}
+
+fn step_width(ui: &Ui) -> f32 {
+    if ui.layout().main_wrap() {
+        ((ui.max_rect().width() - 2. * ui.spacing().item_spacing.x) / 3.)
+            .floor()
+            .clamp(108., 180.)
+    } else {
+        STEP_WIDTH
+    }
 }
 
 fn caption(ui: &mut Ui, label: &str) {
@@ -53,6 +65,66 @@ fn options(ui: &mut Ui, items: &mut [(&str, &str, &mut bool, &str)]) -> bool {
             }
         });
     }
+    changed
+}
+
+fn quality_options(ui: &mut Ui, qualities: &mut Vec<u16>) -> bool {
+    let resolutions = [
+        (2160, "4K"),
+        (1440, "1440p"),
+        (1080, "1080p"),
+        (720, "720p"),
+        (480, "480p"),
+        (360, "360p"),
+    ];
+    let columns = if ui.available_width() >= 420. { 6 } else { 3 };
+    let mut changed = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.;
+        for row in resolutions.chunks(columns) {
+            ui.columns(columns, |cols| {
+                for (col, &(q, label)) in cols.iter_mut().zip(row) {
+                    let mut checked = qualities.contains(&q);
+                    let only = checked && qualities.len() == 1;
+                    let v = col.visuals_mut();
+                    let bg = v.text_edit_bg_color();
+                    let accent = v.hyperlink_color;
+                    v.widgets.inactive.bg_fill = bg;
+                    if checked {
+                        let ink = v.text_color();
+                        for style in [
+                            &mut v.widgets.inactive,
+                            &mut v.widgets.hovered,
+                            &mut v.widgets.active,
+                        ] {
+                            style.bg_fill = accent;
+                            style.bg_stroke = egui::Stroke::NONE;
+                            style.fg_stroke = egui::Stroke::new(1.6_f32, bg);
+                        }
+                        v.widgets.hovered.bg_fill = accent.lerp_to_gamma(ink, 0.25);
+                    }
+                    let response = col
+                        .add_enabled(
+                            !only,
+                            egui::Checkbox::new(&mut checked, RichText::new(label).size(11.5)),
+                        )
+                        .on_disabled_hover_text("Select another quality first.");
+                    if response.changed() {
+                        if checked {
+                            qualities.push(q);
+                            qualities.sort_unstable_by(|a, b| b.cmp(a));
+                        } else {
+                            qualities.retain(|v| *v != q);
+                        }
+                        changed = true;
+                    }
+                    if q == 2160 {
+                        response.on_hover_text("2160p");
+                    }
+                }
+            });
+        }
+    });
     changed
 }
 
@@ -159,21 +231,40 @@ impl App {
         ui.add_space(4.);
         ui.spacing_mut().item_spacing = vec2(17., 6.);
         let lib = &mut self.lib;
-        let (audio, subs) = paired_settings(
+        let (audio, sound) = paired_settings(
             ui,
-            |ui| language(ui, "Preferred audio", &mut lib.audio, false),
-            |ui| language(ui, "Preferred subtitles", &mut lib.subtitle_language, true),
+            |ui| {
+                anchor(ui, "audio");
+                language(ui, "Preferred audio", &mut lib.audio, false)
+            },
+            |ui| {
+                ui.add_space(4.);
+                options(
+                    ui,
+                    &mut [
+                        (
+                            "description",
+                            "Audio description",
+                            &mut lib.player.audio_description,
+                            "Use a narrated audio track when available.",
+                        ),
+                        (
+                            "night",
+                            "Night mode",
+                            &mut lib.player.night_mode,
+                            "Reduce the difference between loud and quiet sounds.",
+                        ),
+                    ],
+                )
+            },
         );
         if audio {
             lib.player.global.audio = None;
             self.playback.audio = None;
         }
-        if subs {
-            lib.player.global.subtitle = None;
-            self.playback.subtitle = None;
-        }
-        self.dirty |= audio || subs;
-        ui.add_space(7.);
+        self.dirty |= audio || sound;
+
+        section(ui, "Playback");
         let mut scope = lib.scoped();
         self.dirty |= options(
             ui,
@@ -212,119 +303,73 @@ impl App {
             lib.player.per_anime = Some(scope);
         }
 
-        section(ui, "Audio and controls");
-        self.dirty |= options(
-            ui,
-            &mut [
-                (
-                    "night",
-                    "Night mode",
-                    &mut lib.player.night_mode,
-                    "Reduce the difference between loud and quiet sounds.",
-                ),
-                (
-                    "description",
-                    "Prefer audio description",
-                    &mut lib.player.audio_description,
-                    "Use a narrated audio track when available.",
-                ),
-            ],
-        );
-        ui.add_space(5.);
-        let gap = three_column_gap(ui);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(gap, 10.);
+        ui.add_space(7.);
+        step_row(ui, |ui| {
             step_anchor(ui, "volume");
-            self.dirty |= volume_limit(ui, lib);
-            step_anchor(ui, "seek");
-            self.dirty |= stepper(
+            let volume = stepper(
                 ui,
-                "Arrow key seek interval",
-                &mut lib.seek_seconds,
-                1,
-                60,
-                1,
-                " s",
+                "Maximum volume",
+                &mut lib.max_volume,
+                100..=1000,
+                25,
+                "%",
             );
+            volume
+                .response
+                .on_hover_text("Click to enter 100–1000%. High volume can distort the sound.");
+            if volume.inner {
+                lib.volume = lib.volume.min(lib.max_volume);
+                self.dirty = true;
+            }
+            step_anchor(ui, "seek");
+            self.dirty |=
+                stepper(ui, "Arrow key seek", &mut lib.seek_seconds, 1..=60, 1, " s").inner;
             step_anchor(ui, "rewind");
             self.dirty |= stepper(
                 ui,
                 "Rewind on resume",
                 &mut lib.player.resume_seconds,
-                0,
-                60,
+                0..=60,
                 1,
                 " s",
-            );
+            )
+            .inner;
         });
 
         section(ui, "Sources");
-        self.dirty |= options(
-            ui,
-            &mut [
-                (
-                    "choose",
-                    "Choose sources manually",
-                    &mut lib.manual_source,
-                    "Turn off to let Nen choose a source.",
-                ),
-                (
-                    "seeds",
-                    "Hide videos with 0 seeders",
-                    &mut lib.hide_zero_seeds,
-                    "",
-                ),
-            ],
-        );
-        ui.add_space(4.);
-        anchor(ui, "quality");
-        caption(ui, "Preferred quality");
-        let columns = if ui.available_width() >= 365. { 3 } else { 2 };
-        for row in [2160, 1440, 1080, 720, 480, 360].chunks(columns) {
-            ui.columns(columns, |cols| {
-                for (col, &q) in cols.iter_mut().zip(row) {
-                    let mut enabled = lib.qualities.contains(&q);
-                    let label = if q == 2160 {
-                        "2160p (4K)".to_owned()
-                    } else {
-                        format!("{q}p")
-                    };
-                    if switch(col, &label, &mut enabled) {
-                        if enabled {
-                            lib.qualities.push(q);
-                            lib.qualities.sort_unstable_by(|a, b| b.cmp(a));
-                        } else if lib.qualities.len() > 1 {
-                            lib.qualities.retain(|v| *v != q);
-                        } else {
-                            self.notice = "Select at least one quality.".into();
-                        }
-                        self.dirty = true;
-                    }
-                }
-            });
-        }
-        ui.add_space(6.);
-        let (provider, recovery) = paired_settings(
+        let (provider, filters) = paired_settings(
             ui,
             |ui| {
                 anchor(ui, "provider");
                 choices(ui, "Source provider", &mut lib.source_provider, PROVIDERS)
             },
             |ui| {
-                anchor(ui, "recover");
-                let mut changed = switch(ui, "Recover stalled streams", &mut lib.player.recovery);
-                if lib.player.recovery {
-                    let mut n = lib.player.stall_interval();
-                    if stepper(ui, "Retry after", &mut n, 10, 120, 5, " s") {
-                        lib.player.stall_seconds = n;
-                        changed = true;
-                    }
-                }
-                changed
+                ui.add_space(4.);
+                options(
+                    ui,
+                    &mut [
+                        (
+                            "choose",
+                            "Choose sources manually",
+                            &mut lib.manual_source,
+                            "Turn off to let Nen choose a source.",
+                        ),
+                        (
+                            "seeds",
+                            "Hide videos with 0 seeders",
+                            &mut lib.hide_zero_seeds,
+                            "",
+                        ),
+                    ],
+                )
             },
         );
-        self.dirty |= provider || recovery;
-        ui.add_space(5.);
+        self.dirty |= provider || filters;
+        ui.add_space(6.);
+        anchor(ui, "quality");
+        caption(ui, "Preferred quality");
+        self.dirty |= quality_options(ui, &mut lib.qualities);
+        ui.add_space(6.);
         anchor(ui, "groups");
         let (preferred, blocked) = paired_settings(
             ui,
@@ -344,6 +389,8 @@ impl App {
             },
         );
         self.dirty |= preferred || blocked;
+        ui.add_space(5.);
+        self.dirty |= recovery_control(ui, &mut lib.player);
         if !self.lib.player.reported.is_empty() {
             anchor(ui, "reports");
             section(ui, "Wrong episode reports");
@@ -523,7 +570,7 @@ impl App {
         let (speed_changed, skip_changed) = paired_settings(
             ui,
             |ui| {
-                let changed = stepper(ui, "Playback speed", &mut speed, 25, 10000, 5, "%");
+                let changed = stepper(ui, "Playback speed", &mut speed, 25..=10000, 5, "%").inner;
                 if id == edits::ONE_PIECE {
                     switch(ui, "Prefer One Pace extended cuts", &mut prefer_extended);
                 }
@@ -580,33 +627,32 @@ impl App {
         let mut outline = settings.outline.unwrap_or(self.lib.subtitle_outline);
         let mut shadow = settings.shadow.unwrap_or(self.lib.subtitle_shadow);
         let mut changed = false;
-        let gap = three_column_gap(ui);
         anchor(ui, "subsize");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(gap, 12.);
-            if stepper(ui, "Size", &mut size, 50, 250, 5, "%") {
+        step_row(ui, |ui| {
+            if stepper(ui, "Size", &mut size, 50..=250, 5, "%").inner {
                 changed |= settings.adjust("size", size.into());
             }
-            if stepper(ui, "Vertical position", &mut pos, 0, 100, 1, "%") {
+            if stepper(ui, "Vertical position", &mut pos, 0..=100, 1, "%").inner {
                 changed |= settings.adjust("position", pos.into());
             }
             step_anchor(ui, "delay");
-            let offset = step_buttons(
+            if stepper(
                 ui,
                 "Subtitle delay",
-                format!("{delay:.1} s"),
-                delay > -3600.,
-                delay < 3600.,
-            );
-            if offset != 0 {
-                delay = (delay + f64::from(offset) * 0.1).clamp(-3600., 3600.);
+                &mut delay,
+                -3600.0..=3600.0,
+                0.1,
+                " s",
+            )
+            .inner
+            {
                 changed |= settings.adjust("delay", delay);
             }
         });
         ui.add_space(6.);
         anchor(ui, "subcolor");
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(gap, 12.);
+            ui.spacing_mut().item_spacing = vec2(17., 6.);
             if colour(ui, "Colour", &mut text) {
                 settings.colour = Some(text);
                 changed = true;
@@ -615,11 +661,12 @@ impl App {
                 settings.outline = Some(outline);
                 changed = true;
             }
-            if ui.available_size_before_wrap().x < STEP_WIDTH {
+            let width = step_width(ui).max(STEP_WIDTH);
+            if ui.available_size_before_wrap().x < width {
                 ui.end_row();
             }
             ui.vertical(|ui| {
-                ui.set_width(STEP_WIDTH);
+                ui.set_width(width);
                 ui.spacing_mut().item_spacing.y = 8.;
                 ui.add_space(3.);
                 anchor(ui, "shadow");
@@ -712,170 +759,206 @@ impl App {
         }
     }
 }
-fn volume_limit(ui: &mut Ui, lib: &mut Library) -> bool {
-    let limit = lib.max_volume;
-    let step = step_control(ui, "Maximum volume", limit > 100, limit < 1000, |ui, r| {
-        let field = r.shrink2(vec2(34., 2.));
-        ui.scope(|ui| {
-            let style = ui.style_mut();
-            style
-                .text_styles
-                .insert(style.drag_value_text_style.clone(), chrome::bold(11.));
-            style.visuals.button_frame = false;
-            style.visuals.text_edit_bg_color = Some(style.visuals.panel_fill);
-            style.visuals.selection.stroke.width = 0.;
-            ui.put(
-                field,
-                egui::DragValue::new(&mut lib.max_volume)
-                    .range(100..=1000)
-                    .suffix("%")
-                    .update_while_editing(false),
-            )
-            .on_hover_text("Click to enter 100–1000%. High volume can distort the sound.");
+fn recovery_control(ui: &mut Ui, player: &mut crate::options::Options) -> bool {
+    anchor(ui, "recover");
+    let width = ui.available_width();
+    let column = if width >= 440. {
+        (width - ui.spacing().item_spacing.x) * 0.5
+    } else {
+        width
+    };
+    let size = vec2(column, 32.);
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.allocate_ui_with_layout(size, layout, |ui| {
+            ui.set_width(column);
+            changed |= switch(ui, "Recover stalled streams", &mut player.recovery);
         });
+        if player.recovery {
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                ui.spacing_mut().item_spacing.x = 10.;
+                let mut delay = player.stall_interval();
+                caption(ui, "Retry after");
+                let width = ui.available_width().min(195.);
+                if step_field(ui, width, "Retry after", &mut delay, 10..=120, 5, " s").inner {
+                    player.stall_seconds = delay;
+                    changed = true;
+                }
+            });
+        }
     });
-    if step != 0 {
-        lib.max_volume = (i32::from(limit) + i32::from(step) * 25).clamp(100, 1000) as u16;
-    }
-    if lib.max_volume == limit {
-        return false;
-    }
-    lib.volume = lib.volume.min(lib.max_volume);
-    true
-}
-
-fn stepper(
-    ui: &mut Ui,
-    label: &str,
-    value: &mut u16,
-    min: u16,
-    max: u16,
-    step: u16,
-    unit: &str,
-) -> bool {
-    let old = *value;
-    match step_buttons(
-        ui,
-        label,
-        format!("{value}{unit}"),
-        *value > min,
-        *value < max,
-    ) {
-        -1 => *value = value.saturating_sub(step).max(min),
-        1 => *value = value.saturating_add(step).min(max),
-        _ => {}
-    }
-    old != *value
-}
-
-fn step_buttons(ui: &mut Ui, label: &str, text: String, decrease: bool, increase: bool) -> i8 {
-    step_control(ui, label, decrease, increase, |ui, r| {
-        ui.painter().text(
-            r.center(),
-            egui::Align2::CENTER_CENTER,
-            text,
-            chrome::bold(11.),
-            ui.visuals().text_color(),
-        );
-    })
+    changed
 }
 
 fn step_anchor(ui: &mut Ui, setting: &str) {
-    if ui.layout().main_wrap() && ui.available_size_before_wrap().x < STEP_WIDTH {
+    if ui.layout().main_wrap() && ui.available_size_before_wrap().x < step_width(ui) {
         ui.end_row();
     }
     anchor(ui, setting);
 }
 
-fn step_control(
+fn stepper<T: egui::emath::Numeric>(
     ui: &mut Ui,
     label: &str,
-    decrease: bool,
-    increase: bool,
-    center: impl FnOnce(&mut Ui, egui::Rect),
-) -> i8 {
-    let mut change = 0;
-    if ui.layout().main_wrap() && ui.available_size_before_wrap().x < STEP_WIDTH {
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    step: T,
+    unit: &str,
+) -> egui::InnerResponse<bool> {
+    let width = step_width(ui);
+    if ui.layout().main_wrap() && ui.available_size_before_wrap().x < width {
         ui.end_row();
     }
     ui.vertical(|ui| {
-        ui.set_width(STEP_WIDTH);
+        ui.set_width(width);
         caption(ui, label);
-        let (r, _) = ui.allocate_exact_size(vec2(STEP_WIDTH, 32.), egui::Sense::hover());
-        ui.painter().rect_filled(r, 16, ui.visuals().panel_fill);
-        center(ui, r);
-        for (left, text) in [(true, "−"), (false, "+")] {
-            let rect = egui::Rect::from_min_size(
-                if left {
-                    r.min
-                } else {
-                    r.right_top() - vec2(32., 0.)
-                },
-                vec2(32., 32.),
-            );
-            let enabled = if left { decrease } else { increase };
-            let response = ui.interact(
-                rect,
-                ui.make_persistent_id((label, left)),
-                if enabled {
-                    egui::Sense::click()
-                } else {
-                    egui::Sense::hover()
-                },
-            );
-            if response.gained_focus() {
-                response.scroll_to_me(None);
-            }
-            let amount = chrome::transition(
-                ui.ctx(),
-                response.id.with("over"),
-                enabled && (response.hovered() || response.has_focus()),
-                0.16,
-            );
-            let visuals = ui.visuals();
-            let colour = visuals
-                .widgets
-                .hovered
-                .bg_fill
-                .lerp_to_gamma(visuals.hyperlink_color, amount);
-            let intensity = if enabled { 1. } else { 0.45 };
-            let ink = if visuals.dark_mode {
-                Color32::from_rgb(36, 32, 46)
-            } else {
-                Color32::WHITE
-            };
-            ui.painter()
-                .circle_filled(rect.center(), 16., colour.gamma_multiply(intensity));
-            let stroke = egui::Stroke::new(
-                1_f32,
-                visuals
-                    .text_color()
-                    .lerp_to_gamma(ink, amount)
-                    .gamma_multiply(intensity),
-            );
-            for v in [vec2(4.5, 0.), vec2(0., 4.5)] {
-                ui.painter()
-                    .line_segment([rect.center() - v, rect.center() + v], stroke);
-                if left {
-                    break;
-                }
-            }
-            if !enabled {
-                continue;
-            }
-            let name = format!("{label} {text}");
-            response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(name)
-                .clicked()
-            {
-                change = if left { -1 } else { 1 };
-            }
+        step_field(ui, width, label, value, range, step, unit)
+    })
+    .inner
+}
+
+// Return the editor for hover help. Only committed values count as changes.
+pub(super) fn step_field<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    width: f32,
+    label: &str,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    step: T,
+    unit: &str,
+) -> egui::InnerResponse<bool> {
+    let (r, _) = ui.allocate_exact_size(vec2(width, 32.), egui::Sense::hover());
+    ui.painter().rect(
+        r,
+        4.,
+        ui.visuals().text_edit_bg_color(),
+        ui.visuals().widgets.inactive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let side = ((width - 56.) * 0.5).floor().min(32.);
+    let left = egui::Rect::from_min_size(r.min, vec2(side, r.height()));
+    let right = left.translate(vec2(width - side, 0.));
+    let (min, max) = (range.start().to_f64(), range.end().to_f64());
+    let old = value.to_f64();
+    let decimals = usize::from(!T::INTEGRAL);
+    let decrease = step_button(ui, left, label, true, old > min);
+
+    // The center is already allocated. Pasted text must not expand the row.
+    let field = r.shrink2(vec2(side, 2.));
+    let mut editor = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(label)
+            .max_rect(field)
+            .layout(egui::Layout::centered_and_justified(
+                egui::Direction::LeftToRight,
+            )),
+    );
+    editor.shrink_clip_rect(field);
+    let style = editor.style_mut();
+    style.spacing.interact_size = field.size();
+    style.spacing.button_padding = egui::Vec2::ZERO;
+    style
+        .text_styles
+        .insert(style.drag_value_text_style.clone(), chrome::bold(11.));
+    style.visuals.button_frame = false;
+    style.visuals.selection.stroke.width = 0.;
+    style.visuals.selection.bg_fill = style.visuals.hyperlink_color.gamma_multiply(0.32);
+    if editor.rect_contains_pointer(field) && !editor.memory(|m| m.has_focus(editor.next_auto_id()))
+    {
+        editor.painter().rect_filled(
+            field.shrink2(vec2(2., 0.)),
+            3.,
+            editor.visuals().widgets.hovered.bg_fill,
+        );
+    }
+    let mut next = old;
+    let edit = editor.add(
+        egui::DragValue::new(&mut next)
+            .range(min..=max)
+            .fixed_decimals(decimals)
+            .speed(step.to_f64().min(1.))
+            .suffix(unit)
+            .update_while_editing(false),
+    );
+    if edit.lost_focus() {
+        ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    }
+    if !next.is_finite() {
+        next = old;
+    }
+    if decrease {
+        next -= step.to_f64();
+    }
+    if step_button(ui, right, label, false, old < max) {
+        next += step.to_f64();
+    }
+    if next != old {
+        *value = T::from_f64(egui::emath::round_to_decimals(next, decimals).clamp(min, max));
+    }
+    egui::InnerResponse {
+        inner: value.to_f64() != old,
+        response: edit,
+    }
+}
+
+fn step_button(ui: &mut Ui, rect: egui::Rect, label: &str, left: bool, enabled: bool) -> bool {
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id((label, left)),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    let amount = chrome::transition(
+        ui.ctx(),
+        response.id.with("over"),
+        enabled && (response.hovered() || response.has_focus()),
+        0.16,
+    );
+    let visuals = ui.visuals();
+    if amount > 0. {
+        ui.painter().rect_filled(
+            rect.shrink(2.),
+            3.,
+            visuals.widgets.hovered.bg_fill.gamma_multiply(amount),
+        );
+    }
+    let ink = visuals
+        .weak_text_color()
+        .lerp_to_gamma(visuals.text_color(), amount);
+    let stroke = egui::Stroke::new(
+        1_f32,
+        if enabled {
+            ink
+        } else {
+            ink.gamma_multiply(0.35)
+        },
+    );
+    for v in [vec2(4.5, 0.), vec2(0., 4.5)] {
+        ui.painter()
+            .line_segment([rect.center() - v, rect.center() + v], stroke);
+        if left {
+            break;
         }
+    }
+    response.widget_info(|| {
+        let action = if left { "Decrease" } else { "Increase" };
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            enabled,
+            format!("{action} {label}"),
+        )
     });
-    change
+    enabled
+        && response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
 }
 
 fn subtitle_preview(
@@ -912,11 +995,12 @@ fn subtitle_preview(
 
 fn colour(ui: &mut Ui, label: &str, value: &mut [u8; 3]) -> bool {
     let old = *value;
-    if ui.layout().main_wrap() && ui.available_size_before_wrap().x < STEP_WIDTH {
+    let width = step_width(ui).max(STEP_WIDTH);
+    if ui.layout().main_wrap() && ui.available_size_before_wrap().x < width {
         ui.end_row();
     }
     ui.vertical(|ui| {
-        ui.set_width(STEP_WIDTH);
+        ui.set_width(width);
         caption(ui, label);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.;
@@ -930,7 +1014,7 @@ fn colour(ui: &mut Ui, label: &str, value: &mut [u8; 3]) -> bool {
                 current
             };
             let response = ui.add_sized(
-                [100., 32.],
+                [width - 40., 32.],
                 chrome::input(
                     egui::TextEdit::singleline(&mut text)
                         .font(egui::FontId::monospace(11.))

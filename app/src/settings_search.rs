@@ -78,7 +78,7 @@ const INDEX: &[Hit] = &[
     (
         "Player",
         "Preferred quality",
-        "resolution 720p 1080p 4k",
+        "resolution 360p 480p 720p 1080p 1440p 2160p 4k",
         "quality",
     ),
     ("Player", "Autoplay next episode", "auto play", "auto"),
@@ -122,8 +122,8 @@ const INDEX: &[Hit] = &[
     ),
     (
         "Player",
-        "Prefer audio description",
-        "accessibility descriptive narration",
+        "Audio description",
+        "prefer audio description accessibility descriptive narration",
         "description",
     ),
     (
@@ -134,8 +134,8 @@ const INDEX: &[Hit] = &[
     ),
     (
         "Player",
-        "Arrow key seek interval",
-        "skip seconds forward back",
+        "Arrow key seek",
+        "interval skip seconds forward back",
         "seek",
     ),
     (
