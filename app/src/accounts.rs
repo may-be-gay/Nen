@@ -1281,13 +1281,13 @@ fn exceeds_total(e: &Entry) -> bool {
         .episode_total()
         .is_some_and(|total| e.progress > total)
 }
-// Keep only the identifiers and bounds needed to check an incoming row.
+// Keep only the metadata needed to check an incoming row.
 // Full local entries include private history and media paths.
-#[derive(Clone, Copy)]
 struct TitleMatch {
     mal: u64,
     movie: Option<bool>,
     total: Option<u32>,
+    legacy_movie: Option<String>,
 }
 impl TitleMatch {
     fn of(a: &Anime) -> Self {
@@ -1295,9 +1295,28 @@ impl TitleMatch {
             mal: a.mal,
             movie: (!a.format.is_empty()).then_some(a.format == "MOVIE"),
             total: a.episode_total(),
+            legacy_movie: (a.format == "MOVIE"
+                && !a.catalog_only
+                && a.mal == 0
+                && a.airing_status.is_empty()
+                && a.year == 0
+                && a.total_known
+                && a.episodes > 1
+                && !a.title.trim().is_empty())
+            .then(|| a.title.clone()),
         }
     }
-    fn allows(self, other: &Entry, local_progress: u32) -> bool {
+    // Some old backups stored multi-episode OVAs as movies. Only repair
+    // metadata from a matching live record, never infer a different list ID.
+    fn matches_legacy_ova(&self, a: &Anime) -> bool {
+        self.legacy_movie.as_ref() == Some(&a.title)
+            && !a.catalog_only
+            && a.format == "OVA"
+            && a.mal != 0
+            && a.total_known
+            && self.total == a.episode_total()
+    }
+    fn allows(&self, other: &Entry, local_progress: u32) -> bool {
         let b = Self::of(&other.anime);
         (self.mal == 0 || b.mal == 0 || self.mal == b.mal)
             && self.movie.zip(b.movie).is_none_or(|(a, b)| a == b)
@@ -1401,7 +1420,11 @@ impl SyncInput {
     fn compatible(&self, row: &Entry) -> bool {
         let id = row.anime.id;
         self.titles.get(&id).is_none_or(|info| {
-            info.allows(row, self.local.get(&id).map_or(0, |watch| watch.progress))
+            let local = self.local.get(&id);
+            info.allows(row, local.map_or(0, |watch| watch.progress))
+                || (info.matches_legacy_ova(&row.anime)
+                    && !exceeds_total(row)
+                    && local == Some(&Watch::from_entry(row)))
         })
     }
     fn for_library(lib: &Library, mode: Mode) -> Self {
@@ -1864,6 +1887,10 @@ fn update_catalog(local: &mut Anime, remote: Anime) -> bool {
         return true;
     }
     let mut changed = false;
+    if local.id == remote.id && TitleMatch::of(local).matches_legacy_ova(&remote) {
+        local.format.clone_from(&remote.format);
+        changed = true;
+    }
     if local.mal == 0 && remote.mal > 0 {
         local.mal = remote.mal;
         changed = true;
