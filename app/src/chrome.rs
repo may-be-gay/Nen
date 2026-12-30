@@ -388,6 +388,68 @@ pub(super) fn quiet_button(ui: &mut Ui, label: &str, next: bool) -> bool {
     quiet_link(ui, label, next.then_some(LinkArrow::Next))
 }
 
+// Keep secondary actions on the same baseline as tabs. On narrow rows the
+// icon keeps its hit area and accessible name, even when the text is hidden.
+pub(super) fn tool(
+    ui: &mut Ui,
+    key: &str,
+    label: &str,
+    compact: bool,
+    selected: bool,
+) -> egui::Response {
+    let text = (!compact).then(|| {
+        ui.painter().layout_no_wrap(
+            label.to_owned(),
+            FontId::proportional(12.),
+            ui.visuals().text_color(),
+        )
+    });
+    let width = text.as_ref().map_or(32., |t| t.size().x.ceil() + 39.);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 32.), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            response.enabled(),
+            selected,
+            label,
+        )
+    });
+    let hover = transition(
+        ui.ctx(),
+        response.id.with("tool"),
+        response.hovered() || response.has_focus(),
+        0.12,
+    );
+    let v = ui.visuals();
+    if hover > 0. || selected {
+        ui.painter().rect_filled(
+            rect.shrink2(vec2(0., 2.)),
+            4.,
+            v.widgets
+                .hovered
+                .bg_fill
+                .gamma_multiply(if selected { 0.8 } else { hover }),
+        );
+    }
+    let color = if selected {
+        v.hyperlink_color
+    } else {
+        v.weak_text_color().lerp_to_gamma(v.text_color(), hover)
+    };
+    icon(ui, key, rect.left_center() + vec2(16., 0.), color);
+    if let Some(text) = text {
+        ui.painter().galley_with_override_text_color(
+            rect.left_center() + vec2(30., -text.size().y * 0.5),
+            text,
+            color,
+        );
+        response
+    } else {
+        response.on_hover_text(label)
+    }
+}
+
 pub(super) fn disclosure(ui: &mut Ui, collapsed: &str, expanded: &str, open: bool) -> bool {
     let (label, other) = if open {
         (expanded, collapsed)

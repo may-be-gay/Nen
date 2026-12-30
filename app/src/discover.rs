@@ -500,35 +500,37 @@ impl App {
                 chrome::tab(ui, "Search", true);
             }
             let mut room = ui.available_size_before_wrap().x;
-            let tools = if self.lib.private { 0. } else { 72. };
-            if room < tools + 34. {
+            let (icon_width, full_width) = if self.lib.private {
+                (32., 80.)
+            } else {
+                (104., 294.)
+            };
+            if room < icon_width {
                 ui.end_row();
                 room = ui.available_size_before_wrap().x;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let compact = room < 304.;
-                ui.spacing_mut().item_spacing.x = if compact { 6. } else { 12. };
+                let compact = room < full_width;
+                ui.spacing_mut().item_spacing.x = 4.;
                 if !self.lib.private {
                     for (tab, label, icon) in [
                         (0, "Tonight", "Changelog"),
                         (2, "Saved searches", "Bookmark"),
                     ] {
-                        let pressed = if compact {
-                            chrome::square_sized(ui, icon, label, true, 30.).clicked()
-                        } else {
-                            chrome::quiet_button(ui, label, true)
-                        };
-                        if pressed {
+                        if chrome::tool(ui, icon, label, compact, false).clicked() {
                             self.open_picks(tab);
                         }
                     }
                 }
-                let toggle = if room - tools < panels::action_width(ui, "Filters") {
-                    chrome::square_sized(ui, "Settings", "Filters", true, 30.)
-                } else {
-                    panels::action(ui, "Settings", "Filters", self.discover.show_filters)
-                };
-                if toggle.clicked() {
+                if chrome::tool(
+                    ui,
+                    "Settings",
+                    "Filters",
+                    compact,
+                    self.discover.show_filters,
+                )
+                .clicked()
+                {
                     self.discover.show_filters = !self.discover.show_filters;
                 }
             });
