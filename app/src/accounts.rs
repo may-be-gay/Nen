@@ -1462,6 +1462,7 @@ struct Plan {
     skipped: usize,
     invalid_progress: usize,
     unverified: usize,
+    follow_up: bool,
 }
 
 // Use a live list record when available. For a new watch or favorite, check
@@ -1564,7 +1565,7 @@ fn plan_sync(
     input: &SyncInput,
     remote: &BTreeMap<u64, Entry>,
     baseline: &mut WatchList,
-    first_pull: bool,
+    initial: bool,
 ) -> Plan {
     let mut plan = Plan::default();
     let automatic = input.mode == Mode::Automatic && input.before_import.is_none();
@@ -1598,7 +1599,8 @@ fn plan_sync(
         let Some(base) = baseline.get_mut(&id) else {
             if local == &value {
                 baseline.insert(id, value);
-            } else if !first_pull
+            } else if !initial
+                || input.mode != Mode::Refresh
                 || local.progress > value.progress
                 || local.repeat > value.repeat
                 || (local.status == "COMPLETED" && value.status != "COMPLETED")
@@ -1684,6 +1686,8 @@ fn plan_sync(
             let mut change = row.clone();
             there.put(&mut change);
             plan.conflicts.push(change);
+        } else if !automatic && here != there && input.before_import.is_none() {
+            plan.follow_up = true;
         }
     }
     for (&id, watch) in &input.local {
@@ -1696,7 +1700,9 @@ fn plan_sync(
             }
             continue;
         }
-        if !automatic {
+        // A restart or refresh can race a queued upload. Only sign-in and
+        // import should treat an unsent local title as already synchronized.
+        if !automatic && (initial || input.before_import.is_some()) {
             baseline.entry(id).or_insert_with(|| watch.clone());
         } else if baseline.get(&id) != Some(watch)
             && !(input.protected_progress.contains(&id)
@@ -1707,6 +1713,10 @@ fn plan_sync(
         {
             // A remote removal does not remove local history or recreate the
             // entry remotely until the user actually changes the local entry.
+            if !automatic {
+                plan.follow_up = true;
+                continue;
+            }
             plan.uploads.push(Change {
                 here: Some(watch.as_entry(id)),
                 there: None,
@@ -2155,12 +2165,12 @@ fn perform(
             }
             let remote: BTreeMap<_, _> = rows.into_iter().map(|e| (e.anime.id, e)).collect();
             let confirmed = verify_catalog(&mut input, &remote, &auth, &cancel)?;
-            let first_pull = auth.baseline.is_none() && input.mode == Mode::Refresh;
+            let initial = auth.baseline.is_none();
             let mut plan = plan_sync(
                 &input,
                 &remote,
                 auth.baseline.get_or_insert_with(WatchList::new),
-                first_pull,
+                initial,
             );
             if provider == MAL {
                 plan.skipped = mal_ids.len().saturating_sub(remote.len());
@@ -2870,16 +2880,18 @@ impl App {
                 } = *pull;
                 account.before_import = None;
                 account.preview = Some(preview);
+                if plan.follow_up {
+                    account.queue(at);
+                }
                 // A matching progress record may still predate genres and release dates.
                 for anime in catalog {
                     if let Some(entry) = self.lib.entries.get_mut(&anime.id) {
                         self.dirty |= update_catalog(&mut entry.anime, anime);
                     }
                 }
+                let mut filled_gap = false;
                 for row in plan.downloads {
-                    if import(&mut self.lib, row) {
-                        account.queue(at);
-                    }
+                    filled_gap |= import(&mut self.lib, row);
                     self.dirty = true;
                 }
                 if let Some(changes) = favorites {
@@ -2927,6 +2939,12 @@ impl App {
                     self.accounts.notice = format!("{provider} refreshed.");
                 }
                 self.accounts.observed = snapshot(&self.lib);
+                // A download from one service can release completed edits for both.
+                if filled_gap {
+                    for user in self.accounts.users.values_mut() {
+                        user.queue(at);
+                    }
+                }
             }
             Outcome::Merge(source, changes) => {
                 if changes.is_empty() {

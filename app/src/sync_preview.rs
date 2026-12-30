@@ -166,7 +166,7 @@ fn differences(
         input.mode = Mode::Startup;
     }
     let mut base = view.baseline.clone().unwrap_or_default();
-    let plan = plan_sync(&input, &view.entries, &mut base, false);
+    let plan = plan_sync(&input, &view.entries, &mut base, view.baseline.is_none());
     let mut actions = BTreeMap::new();
     for e in &plan.downloads {
         actions.insert(e.anime.id, ("Receive", Some(e)));
