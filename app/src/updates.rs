@@ -398,6 +398,58 @@ fn verify(a: &Release, exe: &Path, system: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+// Use the Windows desktop location, including folders redirected to another drive.
+fn desktop_shortcut() -> Option<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::MAX_PATH,
+        UI::Shell::{CSIDL_DESKTOPDIRECTORY, SHGetSpecialFolderPathW},
+    };
+    let mut buf = [0; MAX_PATH as usize];
+    let ok = unsafe {
+        SHGetSpecialFolderPathW(
+            null_mut(),
+            buf.as_mut_ptr(),
+            CSIDL_DESKTOPDIRECTORY as i32,
+            0,
+        )
+    };
+    let end = buf.iter().position(|&c| c == 0)?;
+    (ok != 0 && end > 0).then(|| PathBuf::from(OsString::from_wide(&buf[..end])).join("Nen.lnk"))
+}
+
+fn retry_desktop_shortcut(pending: PathBuf) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::CopyFileW;
+
+    // Only repair a link staged by setup. A normal launch must not recreate a
+    // shortcut the user has since removed.
+    if !fs::symlink_metadata(&pending).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return;
+    }
+    let _ = thread::Builder::new().spawn(move || {
+        let wide = |p: &Path| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        };
+        let source = wide(&pending);
+        for delay in [0, 5, 15, 60] {
+            thread::sleep(Duration::from_secs(delay));
+            let Some(link) = desktop_shortcut() else {
+                continue;
+            };
+            // CopyFileW's last argument protects a shortcut restored by Windows.
+            unsafe { CopyFileW(source.as_ptr(), wide(&link).as_ptr(), 1) };
+            if link.is_file() {
+                let _ = fs::remove_file(&pending);
+                break;
+            }
+        }
+    });
+}
+
 enum Event {
     Checked(Option<Release>),
     Ready(Ready),
@@ -430,6 +482,9 @@ impl Updates {
             .as_ref()
             .is_some_and(|p| p.is_file() && p.with_file_name("Uninstall Nen.exe").is_file())
             && std::env::var_os("NEN_RUST_DATA").is_none();
+        if let Some(path) = marker.as_ref().filter(|_| installed) {
+            retry_desktop_shortcut(path.with_file_name("Nen-Desktop.lnk"));
+        }
         let current = marker
             .filter(|_| installed && catalog::valid_hash(COMMIT))
             .and_then(|p| fs::read(p).ok())

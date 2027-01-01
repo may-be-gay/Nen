@@ -6,10 +6,21 @@
 !macroend
 
 !macro customInit
-  ; The previous uninstaller removes Electron. Keep only the verified runtime
-  ; in NSIS temporary storage, never the old UI, app.asar or any user files.
   Push $0
   Push $1
+  ; electron-builder checks this capability flag before passing --keep-shortcuts.
+  ; Repair it before uninstalling the old version, even when the desktop is offline.
+  ${if} ${FileExists} "$INSTDIR\${UNINSTALL_FILENAME}"
+  ${andIf} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+    ReadRegStr $0 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" "KeepShortcuts"
+    ${if} $0 != "true"
+      WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" "KeepShortcuts" "true"
+    ${endIf}
+  ${endIf}
+  ClearErrors
+
+  ; The previous uninstaller removes Electron. Keep only the verified runtime
+  ; in NSIS temporary storage, never the old UI, app.asar or any user files.
   IfFileExists "$INSTDIR\resources\app.asar" 0 nenSkipAccounts
   IfFileExists "$APPDATA\Nen\state.json" 0 nenSkipAccounts
   IfFileExists "$APPDATA\Nen\Local State" 0 nenSkipAccounts
@@ -58,14 +69,38 @@
     ClearErrors
   ${endIf}
 
-  ; Update installs skip electron-builder's normal missing-shortcut recovery.
+  ; Stage a missing shortcut locally. If the desktop stays offline, Nen can
+  ; finish the copy on launch. Never replace an existing or customized link.
   !ifndef DO_NOT_CREATE_DESKTOP_SHORTCUT
     ${ifNot} ${isNoDesktopShortcut}
     ${andIfNot} ${FileExists} "$newDesktopLink"
-      CreateShortCut "$newDesktopLink" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
+      Push $0
+      Push $1
+      StrCpy $0 "$INSTDIR\Nen-Desktop.lnk"
+      CreateShortCut "$0" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
+      ${if} ${FileExists} "$0"
+        WinShell::SetLnkAUMI "$0" "${APP_ID}"
+        StrCpy $1 250
+        nenRetryDesktopLink:
+          StrCpy $newDesktopLink "$DESKTOP\${SHORTCUT_NAME}.lnk"
+          ${if} "$DESKTOP" != ""
+            System::Call 'kernel32::CopyFileW(w r0, w "$newDesktopLink", i 1) i'
+            ${if} ${FileExists} "$newDesktopLink"
+              Delete "$0"
+              System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
+              Goto nenDesktopDone
+            ${endIf}
+          ${endIf}
+          ${if} $1 <= 1000
+            Sleep $1
+            IntOp $1 $1 * 2
+            Goto nenRetryDesktopLink
+          ${endIf}
+      ${endIf}
+      nenDesktopDone:
+      Pop $1
+      Pop $0
       ClearErrors
-      WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"
-      System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
     ${endIf}
   !endif
 
