@@ -214,7 +214,7 @@ impl App {
             let sent = self
                 .together
                 .send(json!({"type":"select","mediaId":a.id,"episode":self.ep,"title":room_tools::title(a)}));
-            if sent && self.fullscreen {
+            if sent && (self.fullscreen || self.player_open && self.playing.is_none()) {
                 self.dialog = Some(Dialog::Finding);
             }
         }

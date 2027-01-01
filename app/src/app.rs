@@ -237,6 +237,7 @@ pub struct App {
     parent: isize,
     repaint: Context,
     normal_window: Option<crate::window::Placement>,
+    player_open: bool,
     mini: bool,
     fullscreen: bool,
     playback: crate::playback::Session,
@@ -376,6 +377,7 @@ impl App {
             parent,
             repaint: Context::default(),
             normal_window: None,
+            player_open: false,
             mini: false,
             fullscreen: false,
             playback: Default::default(),
@@ -3033,6 +3035,12 @@ impl App {
                 }
             }
             "back" => {
+                self.player_open = false;
+                if self.playing.is_none() && self.switching_episode() {
+                    // Ignore late results from the episode we just cancelled.
+                    self.cancel_source();
+                    self.dialog = None;
+                }
                 self.stop();
                 self.torrent = None;
                 self.restore_window(ctx);
@@ -3160,6 +3168,20 @@ impl App {
             self.player_action(ctx, "back");
             return;
         }
+        let screen = egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK));
+        // Keep interactive prompts on the player. Automatic loading uses the
+        // same animation before and after the new video process starts.
+        if self.playing.is_none()
+            && let Some(dialog) = self.dialog
+            && !matches!(
+                dialog,
+                Dialog::Continuing | Dialog::Finding | Dialog::Resuming
+            )
+        {
+            screen.show(ctx, |_| {});
+            self.show_dialog(ctx, dialog);
+            return;
+        }
         // Hidden library controls may still have focus during the first
         // player frame. Only a visible text field should own the arrow keys.
         let keyboard =
@@ -3178,11 +3200,10 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             self.player_action(ctx, "fullscreen");
         }
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::BLACK))
+        let back = screen
             .show(ctx, |ui| {
+                let rect = ui.max_rect();
                 if let Some(p) = &self.playing {
-                    let rect = ui.max_rect();
                     if p.cursor != egui::CursorIcon::Default
                         && !ctx.wants_keyboard_input()
                         && (!self.together.connected()
@@ -3206,11 +3227,44 @@ impl App {
                         keyboard,
                         p.panel_open || p.episode_panel_start.is_some(),
                     );
-                    if !ready {
-                        Self::show_loading(ctx, ui);
+                    if ready {
+                        return false;
                     }
                 }
-            });
+                if self.playing.is_none() && self.dialog.is_none() {
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Waiting for host",
+                        egui::FontId::proportional(14.),
+                        Color32::WHITE,
+                    );
+                } else {
+                    Self::show_loading(ctx, ui);
+                }
+                let offset = if self.mini || rect.width() < 640. {
+                    egui::vec2(31., 32.)
+                } else if rect.width() < 950. {
+                    egui::vec2(37., 38.)
+                } else {
+                    egui::vec2(47., 46.)
+                };
+                let button = egui::Rect::from_center_size(rect.min + offset, Vec2::splat(40.));
+                let back = ui
+                    .interact(
+                        button,
+                        ui.id().with("cancel playback"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Back");
+                chrome::icon(ui, "Previous", button.center(), Color32::WHITE);
+                back.clicked()
+            })
+            .inner;
+        if back {
+            self.player_action(ctx, "back");
+        }
     }
 
     fn change_profile(&mut self, ctx: &Context, id: u32) -> std::io::Result<()> {
@@ -3457,13 +3511,16 @@ impl eframe::App for App {
         if self.player_download_screen(ctx) {
             return;
         }
-        if self.playing.is_some() {
+        // Only carry the player across a source search that started in playback.
+        // Initial searches from Home or the episode list keep their normal dialogs.
+        self.player_open = self.playing.is_some() || self.player_open && self.switching_episode();
+        if self.player_open {
             if !self.mini && !self.together.needs_confirmation() && self.group.panel {
                 self.group_side(ctx);
             } else if (!self.fullscreen && !self.mini) || self.together.needs_confirmation() {
                 self.session_panel(ctx, true);
             }
-            if self.playing.is_some() {
+            if self.playing.is_some() || self.switching_episode() {
                 self.player_screen(ctx);
             }
             return;
