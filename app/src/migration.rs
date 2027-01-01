@@ -172,6 +172,8 @@ pub fn first_launch(legacy: &Path, root: &Path) -> io::Result<Window> {
     let staging = tempfile::tempdir_in(parent)?;
     let signins = crate::app::AccountUpgrade::load(parent);
     let mut profiles = Profiles {
+        sync_ids: BTreeMap::new(),
+        avatars: BTreeMap::new(),
         network: None,
         active: 0,
         names: BTreeMap::new(),

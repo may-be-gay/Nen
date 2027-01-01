@@ -4,13 +4,15 @@ use egui::{Align2, FontId, Key, Modifiers, Popup, Response, Sense, vec2};
 use std::borrow::Cow;
 
 enum Choice<T> {
-    Action(T),
+    Action(Option<T>),
     Panel(Menu<T>),
 }
 
 struct Entry<T> {
     label: Cow<'static, str>,
     icon: &'static str,
+    image: Option<egui::TextureId>,
+    selected: bool,
     choice: Choice<T>,
     divider: bool,
 }
@@ -72,9 +74,22 @@ impl<T: Copy> Menu<T> {
     }
 
     pub fn add(&mut self, action: T, icon: &'static str, label: impl Into<Cow<'static, str>>) {
+        self.option(Some(action), icon, label, None, false);
+    }
+
+    pub fn option(
+        &mut self,
+        action: Option<T>,
+        icon: &'static str,
+        label: impl Into<Cow<'static, str>>,
+        image: Option<egui::TextureId>,
+        selected: bool,
+    ) {
         self.entries.push(Entry {
             label: label.into(),
             icon,
+            image,
+            selected,
             choice: Choice::Action(action),
             divider: std::mem::take(&mut self.divider),
         });
@@ -91,6 +106,8 @@ impl<T: Copy> Menu<T> {
             1 => panel.entries.pop().unwrap(),
             _ => Entry {
                 icon,
+                image: None,
+                selected: false,
                 label: label.into(),
                 choice: Choice::Panel(panel),
                 divider: false,
@@ -169,16 +186,20 @@ impl<T: Copy> Menu<T> {
         // Place the click target above both pages and dialogs, below the menu.
         // Closing a menu must never start a video or toggle a setting.
         let screen = ctx.content_rect();
-        egui::Area::new(id.with("outside"))
+        let outside = egui::Area::new(id.with("outside"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .movable(false)
             .sense(Sense::click())
-            .show(ctx, |ui| ui.set_min_size(screen.size()));
+            .show(ctx, |ui| ui.set_min_size(screen.size()))
+            .response
+            .layer_id;
         popup
             .frame(frame)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
+                // An outside click raises its area. Keep the menu above it on reopen.
+                ctx.set_sublayer(outside, ui.layer_id());
                 let key = id.with("menu panel");
                 let MenuState {
                     mut panel,
@@ -238,7 +259,7 @@ impl<T: Copy> Menu<T> {
                             Choice::Action(a) => {
                                 panel = None;
                                 if clicked.is_some() {
-                                    choice = Some(a);
+                                    choice = a;
                                 }
                             }
                             Choice::Panel(_) => {
@@ -269,6 +290,7 @@ impl<T: Copy> Menu<T> {
                     let button = &buttons[i];
                     button.surrender_focus();
                     flyout(button).frame(frame).show(|ui| {
+                        ctx.set_sublayer(outside, ui.layer_id());
                         let (items, mark) = sub.rows(ui, None);
                         let selected = navigate(ui, &items, focus_child, moving);
                         paint_selection(ui, &items, mark, selected);
@@ -276,7 +298,7 @@ impl<T: Copy> Menu<T> {
                             if item.clicked()
                                 && let Choice::Action(a) = child.choice
                             {
-                                choice = Some(a);
+                                choice = a;
                             }
                         }
                     });
@@ -316,7 +338,7 @@ impl<T: Copy> Menu<T> {
             .iter()
             .map(|e| {
                 ui.painter()
-                    .layout_no_wrap(e.label.to_string(), font.clone(), fg)
+                    .layout_no_wrap(e.label.to_string(), font.clone(), Color32::PLACEHOLDER)
             })
             .collect();
         let mut width = labels
@@ -324,7 +346,7 @@ impl<T: Copy> Menu<T> {
             .zip(&self.entries)
             .map(|(text, entry)| {
                 text.size().x
-                    + if matches!(entry.choice, Choice::Panel(_)) {
+                    + if entry.selected || matches!(entry.choice, Choice::Panel(_)) {
                         67.
                     } else {
                         49.
@@ -365,14 +387,42 @@ impl<T: Copy> Menu<T> {
                     ui.visuals().window_stroke,
                 );
             }
-            let (rect, response) = ui.allocate_exact_size(vec2(width, 31.), Sense::click());
-            let is_panel = matches!(entry.choice, Choice::Panel(_));
-            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &*entry.label)
+            let enabled = !matches!(entry.choice, Choice::Action(None));
+            let response = ui.add_enabled(enabled, |ui: &mut Ui| {
+                ui.allocate_response(vec2(width, 31.), Sense::click())
             });
-            chrome::icon(ui, entry.icon, rect.left_center() + vec2(18., 0.), weak);
-            let end = if is_panel { 30. } else { 10. };
+            let rect = response.rect;
+            let is_panel = matches!(entry.choice, Choice::Panel(_));
+            let (response, fg, weak) = if enabled {
+                (
+                    response.on_hover_cursor(egui::CursorIcon::PointingHand),
+                    fg,
+                    weak,
+                )
+            } else {
+                response.surrender_focus();
+                (
+                    response,
+                    ui.visuals().disable(fg),
+                    ui.visuals().disable(weak),
+                )
+            };
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &*entry.label)
+            });
+            let center = rect.left_center() + vec2(18., 0.);
+            if let Some(image) = entry.image {
+                let size = vec2(21., 21.);
+                egui::Image::new((image, size))
+                    .corner_radius(11)
+                    .paint_at(ui, egui::Rect::from_center_size(center, size));
+            } else {
+                chrome::icon(ui, entry.icon, center, weak);
+            }
+            let end = if is_panel || entry.selected { 30. } else { 10. };
+            if entry.selected {
+                chrome::icon(ui, "Complete", rect.right_center() - vec2(15., 0.), fg);
+            }
             if is_panel {
                 let popup = flyout(&response);
                 let left = popup.get_popup_rect().map_or_else(
@@ -405,7 +455,7 @@ fn paint_selection(
     mark: egui::layers::ShapeIdx,
     index: Option<usize>,
 ) {
-    if let Some(button) = index.and_then(|i| buttons.get(i)) {
+    if let Some(button) = index.and_then(|i| buttons.get(i)).filter(|b| b.enabled()) {
         ui.painter().set(
             mark,
             egui::Shape::rect_filled(button.rect, 4., ui.visuals().widgets.hovered.weak_bg_fill),
@@ -424,13 +474,19 @@ fn navigate(ui: &Ui, buttons: &[Response], first: bool, reset: bool) -> Option<u
     let next = ui.input_mut(|input| {
         let mut pressed = |key| input.consume_key(Modifiers::NONE, key);
         if first || pressed(Key::Home) {
-            Some(0)
+            buttons.iter().position(Response::enabled)
         } else if pressed(Key::End) {
-            Some(count - 1)
+            buttons.iter().rposition(Response::enabled)
         } else if pressed(Key::ArrowDown) {
-            Some(current.map_or(0, |i| (i + 1) % count))
+            let start = current.map_or(0, |i| i + 1);
+            (0..count)
+                .map(|n| (start + n) % count)
+                .find(|&i| buttons[i].enabled())
         } else if pressed(Key::ArrowUp) {
-            Some(current.map_or(count - 1, |i| (i + count - 1) % count))
+            let start = current.unwrap_or(0) + count - 1;
+            (0..count)
+                .map(|n| (start - n) % count)
+                .find(|&i| buttons[i].enabled())
         } else {
             None
         }

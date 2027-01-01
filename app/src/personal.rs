@@ -101,7 +101,30 @@ impl Key {
     }
 }
 
+impl Moment {
+    pub(super) fn portable(&self) -> bool {
+        self.video.portable()
+    }
+    pub(super) fn for_sync(&self) -> Self {
+        Self {
+            video: self.video.for_sync(),
+            ..self.clone()
+        }
+    }
+}
 impl Video {
+    pub(super) fn portable(&self) -> bool {
+        self.id().is_some_and(|id| id != 0)
+    }
+    pub(super) fn for_sync(&self) -> Self {
+        Self {
+            cover: super::profile_sync::cover(&self.cover),
+            mal: 0,
+            catalog_only: true,
+            ..self.clone()
+        }
+    }
+
     fn from_anime(a: &Anime, key: Key) -> Self {
         Self {
             key,

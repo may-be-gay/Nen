@@ -46,6 +46,8 @@ mod preferences;
 mod preparation;
 #[path = "profile_access.rs"]
 mod profile_access;
+#[path = "profile_sync.rs"]
+mod profile_sync;
 #[path = "schedule.rs"]
 pub(crate) mod schedule;
 #[path = "settings_search.rs"]
@@ -237,6 +239,7 @@ pub struct App {
     lib: Library,
     profiles: crate::library::Profiles,
     gate: profile_access::Gate,
+    profile_sync: profile_sync::State,
     accounts: accounts::Accounts,
     offline: catalog::offline::Store,
     next_catalog_check: Instant,
@@ -360,6 +363,7 @@ impl App {
             offline: catalog::offline::Store::new(&root),
             next_catalog_check: Instant::now(),
             gate: profile_access::Gate::load(&root, &profiles),
+            profile_sync: Default::default(),
             root,
             parent,
             repaint: Context::default(),
@@ -1199,17 +1203,20 @@ impl App {
         .iter()
         .any(|prefix| url.starts_with(prefix))
     }
+    fn decode_image(b: &[u8]) -> Option<image::DynamicImage> {
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(b))
+            .with_guessed_format()
+            .ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        reader.limits(limits);
+        reader.decode().ok()
+    }
     fn read_picture(dir: &std::path::Path, id: u64, url: &str) -> Option<image::RgbaImage> {
         let path = dir.join(format!("{}.jpg", id & !(1u64 << 62)));
         let decode = |b: &[u8]| {
-            let mut reader = image::ImageReader::new(std::io::Cursor::new(b))
-                .with_guessed_format()
-                .ok()?;
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(4096);
-            limits.max_image_height = Some(4096);
-            reader.limits(limits);
-            let img = reader.decode().ok()?;
+            let img = Self::decode_image(b)?;
             let img = if id & (1u64 << 62) != 0 {
                 img.thumbnail(28, 16).blur(2.6)
             } else if id & (1u64 << 63) != 0 {
@@ -3131,8 +3138,17 @@ impl App {
 
     fn change_profile(&mut self, ctx: &Context, id: u32) -> std::io::Result<()> {
         use crate::library::Profiles;
+        if self.profile_sync.block_switch() {
+            return Err(std::io::Error::other(
+                "Finish account sync before switching profiles.",
+            ));
+        }
         self.lib
             .save(&Profiles::path(&self.root, self.profiles.active))?;
+        self.activate_saved_profile(ctx, id)
+    }
+    fn activate_saved_profile(&mut self, ctx: &Context, id: u32) -> std::io::Result<()> {
+        use crate::library::Profiles;
         let mut profiles = self.profiles.clone();
         let lib = Library::read(&Profiles::path(&self.root, id))?;
         profiles.active = id;
@@ -3150,6 +3166,7 @@ impl App {
         self.discord = Default::default();
         self.profiles = profiles;
         self.accounts = Default::default();
+        self.profile_sync = Default::default();
         self.credits = Default::default();
         self.access = Default::default();
         self.picks = Default::default();
@@ -3344,6 +3361,7 @@ impl eframe::App for App {
         self.tick(ctx);
         self.sample_watch_time();
         self.account_tick(ctx);
+        self.profile_sync_tick(ctx);
         self.update_tick(ctx);
         self.session_tick(ctx);
         self.companion_tick(ctx);

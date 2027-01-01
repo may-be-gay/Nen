@@ -1,4 +1,6 @@
 use super::*;
+#[path = "profile_picture.rs"]
+mod picture;
 #[path = "sync_preview.rs"]
 mod preview;
 use crate::library::Entry;
@@ -31,6 +33,8 @@ pub(super) const CLIENT: &str = match option_env!("mal_app_id") {
 #[derive(Serialize, Deserialize, Default)]
 struct Credentials {
     user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    picture: Option<String>,
     token: String,
     refresh: String,
     expires: u64,
@@ -136,6 +140,17 @@ impl Credentials {
     fn read(path: &Path) -> Result<Self> {
         let b = fs::read(path).map_err(|e| e.to_string())?;
         serde_json::from_slice(&protect(&b, false)?).map_err(|_| "Invalid account data.".into())
+    }
+    fn login_only(&self) -> Self {
+        Self {
+            user: self.user.clone(),
+            picture: self.picture.clone(),
+            token: self.token.clone(),
+            refresh: self.refresh.clone(),
+            expires: self.expires,
+            totals: self.totals,
+            ..Default::default()
+        }
     }
     fn save(&self, path: &Path) -> Result<()> {
         let b = protect(&serde_json::to_vec(self).map_err(|e| e.to_string())?, true)?;
@@ -630,7 +645,7 @@ struct Remote {
 
 fn anilist_viewer(auth: &mut Credentials) -> Result<u64> {
     let v = graph(&auth.token,
-        "query {Viewer{id name statistics{anime{minutesWatched episodesWatched meanScore statuses{status count}}}}}",
+        "query {Viewer{id name avatar{medium large} statistics{anime{minutesWatched episodesWatched meanScore statuses{status count}}}}}",
         json!({}),
     ).or_else(|err| {
         // An unavailable statistics field must not prevent normal list sync.
@@ -648,6 +663,9 @@ fn anilist_viewer(auth: &mut Credentials) -> Result<u64> {
         return Err("The connected account changed. Connect again.".into());
     }
     auth.user = name.to_string();
+    if let Some(avatar) = v["Viewer"].get("avatar") {
+        auth.picture = picture::anilist(avatar);
+    }
     auth.totals = WatchTotals::anilist(&v["Viewer"]);
     v["Viewer"]["id"]
         .as_u64()
@@ -657,7 +675,7 @@ fn anilist_viewer(auth: &mut Credentials) -> Result<u64> {
 
 fn mal_viewer(auth: &mut Credentials) -> Result<()> {
     let user = request(
-        "https://api.myanimelist.net/v2/users/@me?fields=anime_statistics",
+        "https://api.myanimelist.net/v2/users/@me?fields=anime_statistics,picture",
         &auth.token,
         "GET",
         "",
@@ -682,6 +700,7 @@ fn mal_viewer(auth: &mut Credentials) -> Result<()> {
         return Err("The connected account changed. Connect again.".into());
     }
     auth.user = name.to_owned();
+    auth.picture = picture::myanimelist(&user["picture"]);
     auth.totals = WatchTotals::mal(&user);
     Ok(())
 }
@@ -730,13 +749,31 @@ fn mal_catalog(ids: &[u64], cancel: &Cancel) -> Result<BTreeMap<u64, Anime>> {
         .collect())
 }
 
+enum Viewer {
+    AniList(u64),
+    MyAnimeList,
+}
+
+fn viewer(auth: &mut Credentials, provider: &str, cancel: &Cancel) -> Result<Viewer> {
+    active(cancel)?;
+    if provider == ANI {
+        anilist_viewer(auth).map(Viewer::AniList)
+    } else {
+        mal_viewer(auth)?;
+        Ok(Viewer::MyAnimeList)
+    }
+}
+
 fn read_list(auth: &mut Credentials, provider: &str, cancel: &Cancel) -> Result<Remote> {
+    let viewer = viewer(auth, provider, cancel)?;
+    read_entries(auth, viewer, cancel)
+}
+
+fn read_entries(auth: &Credentials, viewer: Viewer, cancel: &Cancel) -> Result<Remote> {
     active(cancel)?;
     let mut rows = BTreeMap::new();
     let mut mal_ids = HashSet::new();
-    if provider == ANI {
-        let id = anilist_viewer(auth)?;
-        active(cancel)?;
+    if let Viewer::AniList(id) = viewer {
         let list = graph(
             &auth.token,
             "query($id:Int!){MediaListCollection(userId:$id,type:ANIME){lists{entries{status progress repeat updatedAt media{id idMal isAdult format title{romaji english} episodes seasonYear status genres startDate{year month day} endDate{year month day} coverImage{large}}}}}}",
@@ -773,7 +810,6 @@ fn read_list(auth: &mut Credentials, provider: &str, cancel: &Cancel) -> Result<
             }
         }
     } else {
-        mal_viewer(auth)?;
         for page in 0..100 {
             active(cancel)?;
             let v = request(
@@ -1049,8 +1085,39 @@ const OPEN_WAIT: Duration = Duration::from_secs(3);
 const EDIT_WAIT: Duration = Duration::from_secs(12);
 const RETRY_WAIT: Duration = Duration::from_secs(60);
 const PERIOD: Duration = Duration::from_secs(300);
+enum SyncIssue {
+    Failed(String),
+    Review,
+    Unverified(usize, Option<String>),
+    InvalidProgress(usize),
+    Unmatched(usize),
+}
+
+impl SyncIssue {
+    fn label(&self) -> String {
+        match self {
+            Self::Failed(_) => "Sync failed".into(),
+            Self::Review => "Review".into(),
+            Self::Unverified(count, _) => format!("{count} unverified"),
+            Self::InvalidProgress(count) | Self::Unmatched(count) => format!("{count} skipped"),
+        }
+    }
+
+    fn detail(&self) -> &str {
+        match self {
+            Self::Failed(reason) => reason,
+            Self::Review => "Sync this list to review conflicting changes.",
+            Self::Unverified(_, Some(title)) => title,
+            Self::Unverified(_, None) => "Waiting for title information.",
+            Self::InvalidProgress(_) => "Progress exceeds the episode count.",
+            Self::Unmatched(_) => "No unique MyAnimeList match.",
+        }
+    }
+}
+
 struct Connected {
     preview: Option<preview::LastCheck>,
+    picture: picture::Portrait,
     totals: Option<WatchTotals>,
     before_import: Option<Arc<HashSet<u64>>>,
     user: String,
@@ -1058,20 +1125,21 @@ struct Connected {
     due: Instant,
     startup: bool,
     retry: bool,
-    message: String,
+    issue: Option<SyncIssue>,
 }
 impl Connected {
-    fn loaded(user: String, synced: u64, at: Instant, totals: Option<WatchTotals>) -> Self {
+    fn loaded(auth: &Credentials, at: Instant) -> Self {
         Self {
-            totals,
+            totals: auth.totals,
+            picture: picture::Portrait::new(auth.picture.clone()),
             preview: None,
-            user,
-            synced,
+            user: auth.user.clone(),
+            synced: auth.synced,
             due: at + OPEN_WAIT,
             startup: true,
             before_import: None,
             retry: false,
-            message: String::new(),
+            issue: None,
         }
     }
     fn queue(&mut self, at: Instant) {
@@ -1082,14 +1150,14 @@ impl Connected {
     fn failed(&mut self, at: Instant, message: String) {
         self.due = at + RETRY_WAIT;
         self.retry = true;
-        self.message = message;
+        self.issue = Some(SyncIssue::Failed(message));
     }
     fn completed(&mut self, at: Instant, synced: u64) {
         self.due = at + PERIOD;
         self.synced = synced;
         self.startup = false;
         self.retry = false;
-        self.message.clear();
+        self.issue = None;
     }
 }
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -1101,14 +1169,25 @@ enum ProfileEdit {
 }
 
 enum AccountPrompt {
+    Connect(&'static str, u32, Box<AccountsResult>),
     Switch(u32),
     Disconnect(&'static str),
     Import(&'static str),
     Restore(Box<Library>),
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum AccountPage {
+    #[default]
+    Overview,
+    Profiles,
+    Preview(&'static str),
+    Data,
+}
+
 #[derive(Default)]
 pub(super) struct Accounts {
+    pub(super) page: AccountPage,
     range: preview::RangeEdit,
     comparing: bool,
     edit: ProfileEdit,
@@ -1123,14 +1202,24 @@ pub(super) struct Accounts {
     pub(super) notice: String,
     review: Option<Review>,
     active: Option<(&'static str, Cancel)>,
+    linking: bool,
     watch_pending: bool,
     background: bool,
 }
 
 impl Accounts {
+    pub(super) fn choosing_profile(&self) -> bool {
+        matches!(self.prompt, Some(AccountPrompt::Connect(..)))
+    }
     pub(super) fn has_connections(&self) -> bool {
         !self.users.is_empty()
     }
+    pub(super) fn connected_user(&self, provider: profile_sync::Provider) -> Option<&str> {
+        self.users
+            .get(provider.label())
+            .map(|account| account.user.as_str())
+    }
+
     pub(super) fn block_switch(&self) -> bool {
         self.busy || self.review.is_some()
     }
@@ -1181,10 +1270,8 @@ impl Accounts {
             if path.exists() {
                 match Credentials::read(&path) {
                     Ok(auth) if !auth.user.is_empty() && valid_token(&auth.token) => {
-                        self.users.insert(
-                            provider,
-                            Connected::loaded(auth.user, auth.synced, Instant::now(), auth.totals),
-                        );
+                        self.users
+                            .insert(provider, Connected::loaded(&auth, Instant::now()));
                     }
                     _ => {
                         self.notice = format!(
@@ -1198,6 +1285,9 @@ impl Accounts {
     pub(super) fn cancel_if_private(&mut self, private: bool) {
         if private {
             self.cancel();
+            if self.choosing_profile() {
+                self.prompt = None;
+            }
             if self.review.take().is_some() {
                 self.notice = "Account review cancelled for private session.".into();
             }
@@ -1250,7 +1340,10 @@ fn repeat_count(v: &Value) -> Result<u32> {
         .ok_or_else(|| "Invalid rewatch count.".into())
 }
 fn watch_label(e: &Entry) -> &'static str {
-    match e.status.as_str() {
+    status_label(&e.status)
+}
+pub(super) fn status_label(status: &str) -> &'static str {
+    match status {
         "CURRENT" => "Watching",
         "COMPLETED" => "Completed",
         "PLANNING" => "Watch Later",
@@ -1989,6 +2082,7 @@ pub(super) struct AccountsResult {
     result: Outcome,
 }
 enum Outcome {
+    Profile(profile_sync::Grant),
     Compared(preview::LastCheck),
     Favorites(BTreeMap<u64, bool>),
     Synced(Box<Pull>),
@@ -2014,6 +2108,7 @@ fn authorize(
     cancel: &Cancel,
 ) -> Result<Credentials> {
     active(cancel)?;
+    let saved_login = login.is_none();
     let mut auth = if let Some(login) = login {
         login.finish(cancel)?
     } else {
@@ -2027,13 +2122,16 @@ fn authorize(
         ])?;
         active(cancel)?;
         renewed.user = auth.user;
+        renewed.picture = auth.picture;
         renewed.synced = auth.synced;
         renewed.baseline = auth.baseline;
         renewed.favorites = auth.favorites;
         renewed.totals = auth.totals;
         auth = renewed;
         // A renewal may invalidate the previous refresh token.
-        auth.save(path)?;
+        if saved_login {
+            auth.save(path)?;
+        }
     }
     Ok(auth)
 }
@@ -2141,6 +2239,7 @@ fn perform(
     login: Option<Login>,
     cancel: Cancel,
 ) -> Result<AccountsResult> {
+    let connecting = login.is_some();
     let mut auth = authorize(&path, provider, login, &cancel)?;
     let result = match task {
         Task::Favorites(edits) => {
@@ -2174,7 +2273,23 @@ fn perform(
             });
         }
         Task::Sync(mut input) => {
-            let Remote { rows, mal_ids } = read_list(&mut auth, provider, &cancel)?;
+            let viewer = viewer(&mut auth, provider, &cancel)?;
+            active(&cancel)?;
+            // Check only on an explicit sign-in. A match lets the user choose
+            // the destination before fetching a list or calculating any changes.
+            // The tracker still works when the profile service is unavailable.
+            if connecting
+                && let Some(p) = profile_sync::Provider::named(provider)
+                && let Ok(Some(grant)) =
+                    profile_sync::Grant::find(p, &auth.token, &auth.user, false)
+            {
+                active(&cancel)?;
+                return Ok(AccountsResult {
+                    auth,
+                    result: Outcome::Profile(grant),
+                });
+            }
+            let Remote { rows, mal_ids } = read_entries(&auth, viewer, &cancel)?;
             // A build without a stored baseline always initializes in read-only
             // mode, even if it already had a protected sign-in.
             if auth.baseline.is_none() && input.mode == Mode::Automatic {
@@ -2283,6 +2398,91 @@ fn account_file(root: &Path, id: u32, provider: &str) -> PathBuf {
     root.join(format!("{provider}-{id}.bin"))
 }
 
+// Keep the sign-in in memory until the user chooses a destination. No
+// watch list baseline or favorite edits can follow it into another profile.
+pub(super) struct ProfileLogin {
+    pub provider: profile_sync::Provider,
+    auth: Credentials,
+    source: Option<u32>,
+}
+
+impl ProfileLogin {
+    pub fn saved(
+        root: &Path,
+        slot: u32,
+        provider: profile_sync::Provider,
+        user: &str,
+    ) -> Result<Self> {
+        let path = account_file(root, slot, provider.label());
+        let auth = authorize(&path, provider.label(), None, &Cancel::default())?;
+        if auth.user != user || user.is_empty() || !valid_token(&auth.token) {
+            return Err(format!("Refresh {} and try again.", provider.label()));
+        }
+        Ok(Self {
+            provider,
+            auth: auth.login_only(),
+            source: Some(slot),
+        })
+    }
+    pub fn find(&self) -> Result<profile_sync::Grant> {
+        profile_sync::Grant::find(self.provider, &self.auth.token, &self.auth.user, true)?
+            .ok_or_else(|| "Could not verify this account.".into())
+    }
+    pub fn user(&self) -> &str {
+        &self.auth.user
+    }
+    pub fn moves_anilist(&self, slot: u32) -> bool {
+        self.source == Some(slot) && self.provider.label() == ANI
+    }
+    pub fn install(
+        &self,
+        root: &Path,
+        slot: u32,
+        lib: &mut Library,
+        register: impl FnOnce(&Library) -> Result<()>,
+    ) -> Result<()> {
+        let target = account_file(root, slot, self.provider.label());
+        let changed = "The linked account changed. Check it again.";
+        if target.try_exists().map_err(|_| changed)? {
+            return Err(changed.into());
+        }
+        let source = self
+            .source
+            .map(|id| account_file(root, id, self.provider.label()));
+        // Move a previously connected list only after an explicit import.
+        // Keep the old protected file until the new profile is on disk.
+        let parked = if let Some(source) = source {
+            let auth = Credentials::read(&source)?;
+            if auth.user != self.auth.user || auth.token != self.auth.token {
+                return Err(changed.into());
+            }
+            let backup = tempfile::NamedTempFile::new_in(root)
+                .map_err(|e| e.to_string())?
+                .into_temp_path();
+            fs::rename(&source, &backup)
+                .map_err(|_| "Could not move the connected list. Try again.")?;
+            Some((source, backup))
+        } else {
+            None
+        };
+        if self.provider.label() == ANI {
+            lib.public_user.clone_from(&self.auth.user);
+        }
+        if let Err(e) = self.auth.save(&target).and_then(|_| register(lib)) {
+            let _ = fs::remove_file(&target);
+            if let Some((source, backup)) = parked
+                && let Err(e) = backup.persist_noclobber(source)
+            {
+                // Do not discard the original on a second disk error.
+                let _ = e.path.keep();
+                return Err("Could not restore the connection. Reconnect your list.".into());
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
 fn account_heading(ui: &mut Ui, label: &str) {
     ui.label(
         egui::RichText::new(label)
@@ -2299,9 +2499,14 @@ fn account_rule(ui: &mut Ui) {
 }
 
 fn account_separator(ui: &mut Ui) {
-    ui.add_space(15.);
+    let gap = if ui.clip_rect().height() < 360. {
+        8.
+    } else {
+        15.
+    };
+    ui.add_space(gap);
     account_rule(ui);
-    ui.add_space(15.);
+    ui.add_space(gap);
 }
 
 fn local_sync_time(seconds: u64) -> Option<windows_sys::Win32::Foundation::SYSTEMTIME> {
@@ -2329,7 +2534,7 @@ fn local_sync_time(seconds: u64) -> Option<windows_sys::Win32::Foundation::SYSTE
     Some(local)
 }
 
-fn sync_stamp(seconds: u64) -> Option<String> {
+pub(super) fn sync_stamp(seconds: u64) -> Option<String> {
     let local = local_sync_time(seconds)?;
     let month = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -2660,7 +2865,12 @@ fn review_merge(ui: &mut Ui, review: &mut Review, source: &str) {
 }
 impl App {
     pub(super) fn account_tick(&mut self, ctx: &Context) {
-        if self.dialog != Some(Dialog::Settings) || self.tab != "Account" || self.lib.private {
+        if self.dialog != Some(Dialog::Settings)
+            || self.tab != "Account"
+            || !matches!(self.accounts.page, AccountPage::Preview(_))
+            || !self.find_setting.query.trim().is_empty()
+            || self.lib.private
+        {
             self.accounts.comparing = false;
         }
         if self.lib.private {
@@ -2680,6 +2890,7 @@ impl App {
         if self.accounts.busy
             || self.accounts.review.is_some()
             || self.accounts.prompt.is_some()
+            || self.profile_sync.block_switch()
             || crate::network::status().is_err()
         {
             return;
@@ -2754,6 +2965,12 @@ impl App {
         }
     }
 
+    pub(super) fn connect_for_sync(&mut self, ctx: &Context, provider: profile_sync::Provider) {
+        if !self.accounts.users.contains_key(provider.label()) {
+            self.sync_request(ctx, provider.label(), Mode::Refresh);
+        }
+    }
+
     fn sync_request(&mut self, ctx: &Context, provider: &'static str, mode: Mode) {
         self.account_request(ctx, provider, Task::Sync(self.sync_input(provider, mode)));
     }
@@ -2770,6 +2987,7 @@ impl App {
         self.accounts.busy = false;
         self.accounts.watch_pending = false;
         let background = std::mem::take(&mut self.accounts.background);
+        let linking = std::mem::take(&mut self.accounts.linking);
         let at = Instant::now();
         if self
             .accounts
@@ -2786,15 +3004,36 @@ impl App {
                 "Account request cancelled. Refresh to check any changes already sent.".into();
             return;
         }
+        // The browser on a shared PC may still be signed into another
+        // person's tracker. Confirm the identities before storing the login.
+        if linking
+            && (matches!(&result, Ok(r) if matches!(r.result, Outcome::Profile(_)))
+                || self.profiles.names.len() > 1
+                || self.profiles.sync_ids.contains_key(&self.profiles.active))
+            && let Ok(data) = result
+        {
+            self.accounts.notice.clear();
+            self.accounts.prompt = Some(AccountPrompt::Connect(
+                provider,
+                self.profiles.active,
+                Box::new(data),
+            ));
+            if self.dialog != Some(Dialog::Settings) || self.tab != "Account" {
+                self.notice = format!("Confirm {provider} in Settings › Account.");
+            }
+            return;
+        }
         let Err(error) =
             result.and_then(|v| self.apply_account_result(provider, v, background, at))
         else {
             return;
         };
         if let Some(account) = self.accounts.users.get_mut(provider) {
-            account.failed(at, error.clone());
-        }
-        if !background {
+            account.failed(at, error);
+            if !background {
+                self.accounts.notice.clear();
+            }
+        } else if !background {
             self.accounts.notice = error;
         }
     }
@@ -2817,6 +3056,10 @@ impl App {
                 return Err("Account changed.".into());
             }
             account.preview = Some(comparison);
+            account.picture.update(auth.picture);
+            if matches!(account.issue, Some(SyncIssue::Failed(_))) {
+                account.issue = None;
+            }
             account.retry = false;
             self.accounts.notice.clear();
             return Ok(());
@@ -2832,7 +3075,10 @@ impl App {
                     })
             }
             Outcome::Applied { downloads, .. } => !current(downloads, &self.lib.entries, true),
-            Outcome::Compared(_) | Outcome::Merge(..) | Outcome::Favorites(_) => false,
+            Outcome::Compared(_)
+            | Outcome::Merge(..)
+            | Outcome::Favorites(_)
+            | Outcome::Profile(_) => false,
         };
         let path = self.account_path(provider);
         if stale {
@@ -2844,7 +3090,7 @@ impl App {
                 auth.save(&path)?;
                 self.accounts
                     .users
-                    .insert(provider, Connected::loaded(auth.user, 0, at, auth.totals));
+                    .insert(provider, Connected::loaded(&auth, at));
             }
             return Err("The local library changed. Refresh to compare again.".into());
         }
@@ -2873,9 +3119,10 @@ impl App {
             .accounts
             .users
             .entry(provider)
-            .or_insert_with(|| Connected::loaded(auth.user, auth.synced, at, auth.totals));
+            .or_insert_with(|| Connected::loaded(&auth, at));
+        account.picture.update(auth.picture);
         account.totals = auth.totals;
-        if !matches!(result, Outcome::Favorites(_)) {
+        if !matches!(result, Outcome::Favorites(_) | Outcome::Profile(_)) {
             account.completed(at, auth.synced);
         }
         if !background {
@@ -2883,6 +3130,11 @@ impl App {
         }
         match result {
             Outcome::Compared(_) => return Ok(()),
+            Outcome::Profile(_) => {
+                // Connect only. Read the list on the normal startup path.
+                account.startup = true;
+                account.due = at;
+            }
             Outcome::Favorites(edits) => {
                 self.accounts
                     .favorite_edits
@@ -2921,8 +3173,7 @@ impl App {
                 }
                 if !plan.conflicts.is_empty() {
                     if background {
-                        account.message =
-                            format!("Some {provider} changes need review. Use Refresh.");
+                        account.issue = Some(SyncIssue::Review);
                     } else {
                         let changes = plan
                             .conflicts
@@ -2945,29 +3196,23 @@ impl App {
                     }
                 } else if !plan.unverified.is_empty() {
                     let count = plan.unverified.len();
-                    account.message = if count == 1 {
+                    let title = if count == 1 {
                         plan.unverified
                             .iter()
                             .next()
                             .and_then(|id| self.lib.entries.get(id))
                             .filter(|e| !e.anime.adult || self.lib.show_adult)
-                            .map_or_else(
-                                || "1 title needs verification.".into(),
-                                |e| format!("Could not verify {}", e.anime.title),
-                            )
+                            .map(|e| e.anime.title.clone())
                     } else {
-                        format!("{count} titles need verification.")
+                        None
                     };
+                    account.issue = Some(SyncIssue::Unverified(count, title));
                 } else if plan.invalid_progress > 0 {
-                    account.message = format!(
-                        "{} skipped. Progress exceeds the episode count.",
-                        plan.invalid_progress
-                    );
+                    account.issue = Some(SyncIssue::InvalidProgress(plan.invalid_progress));
                 } else if plan.skipped > 0 {
-                    account.message =
-                        format!("{} skipped. No unique MyAnimeList match.", plan.skipped);
+                    account.issue = Some(SyncIssue::Unmatched(plan.skipped));
                 } else if !background {
-                    self.accounts.notice = format!("{provider} refreshed.");
+                    self.notice = format!("{provider} refreshed.");
                 }
                 self.accounts.observed = snapshot(&self.lib);
                 // A download from one service can release completed edits for both.
@@ -3015,7 +3260,7 @@ impl App {
     }
 
     fn account_request(&mut self, ctx: &Context, provider: &'static str, task: Task) {
-        if self.accounts.busy || self.lib.private {
+        if self.accounts.busy || self.lib.private || self.profile_sync.block_switch() {
             return;
         }
         let path = self.account_path(provider);
@@ -3053,6 +3298,7 @@ impl App {
             self.accounts.observed = snapshot(&self.lib);
         }
         self.accounts.background = background;
+        self.accounts.linking = login.is_some();
         if !background {
             self.accounts.notice = if login.is_some() {
                 "Finish signing in in your browser."
@@ -3070,6 +3316,9 @@ impl App {
         });
     }
     pub(super) fn account_confirmation(&mut self, ctx: &Context) -> bool {
+        if self.profile_sync.block_switch() {
+            return false;
+        }
         if let Some(id) = self.delete_profile {
             let Some(name) = self.profiles.names.get(&id) else {
                 self.delete_profile = None;
@@ -3154,7 +3403,79 @@ impl App {
             }
             return false;
         };
+        let mut import_profile = false;
         let decision = match &prompt {
+            AccountPrompt::Connect(provider, slot, data) => {
+                if *slot != self.profiles.active || self.lib.private || self.gate.is_guest() {
+                    return true;
+                }
+                if let Outcome::Profile(grant) = &data.result
+                    && let Some(profile) = &grant.profile
+                    && self.profiles.sync_ids.get(slot) != Some(profile)
+                {
+                    let user = &data.auth.user;
+                    let local = self
+                        .profiles
+                        .sync_ids
+                        .iter()
+                        .find_map(|(id, p)| (p == profile).then_some(*id));
+                    if let Some(id) = local {
+                        let name = self.profiles.names[&id].clone();
+                        if let Some(yes) = self.confirm_settings_action(
+                            ctx,
+                            "Profile already here",
+                            &[&format!("{provider} · {user} is linked to {name}.")],
+                            "Switch profile",
+                        ) {
+                            if yes {
+                                self.switch_profile(ctx, id);
+                            }
+                        } else {
+                            self.accounts.prompt = Some(prompt);
+                        }
+                        return true;
+                    }
+                    let separate = !self.empty_default_profile();
+                    let local_name = self.profiles.names[slot].clone();
+                    let error = self.accounts.notice.clone();
+                    self.settings_prompt(ctx, "Import synced profile?", |ui| {
+                        ui.label(format!("{provider}  ·  {user}"));
+                        if separate {
+                            ui.weak(format!("The {local_name} profile will stay separate."));
+                        }
+                        if !error.is_empty() {
+                            ui.colored_label(ui.visuals().warn_fg_color, error);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if profile_sync::primary(ui, "Import profile").clicked() {
+                                import_profile = true;
+                                Some(true)
+                            } else if ui
+                                .button("Connect only")
+                                .on_hover_text(format!(
+                                    "Use {provider} for the watch list in {local_name}."
+                                ))
+                                .clicked()
+                            {
+                                Some(true)
+                            } else {
+                                None
+                            }
+                        })
+                        .inner
+                    })
+                } else {
+                    self.confirm_settings_action(
+                        ctx,
+                        &format!("Connect {provider}?"),
+                        &[&format!(
+                            "Import {}’s watch list into the {} profile?",
+                            data.auth.user, self.profiles.names[slot]
+                        )],
+                        "Connect",
+                    )
+                }
+            }
             AccountPrompt::Switch(_) => {
                 let leaving = if self.together.connected() {
                     "leave Watch together"
@@ -3170,8 +3491,12 @@ impl App {
             }
             AccountPrompt::Disconnect(provider) => self.confirm_settings_action(
                 ctx,
-                &format!("Disconnect {provider}?"),
-                &["Your lists and watch history will stay on this device."],
+                &format!("Disconnect {provider} on this device?"),
+                &[if self.profile_sync.import_enabled(provider) {
+                    "This disconnects the watch list. Profile sync stays on."
+                } else {
+                    "Your lists and watch history will stay on this device."
+                }],
                 "Disconnect",
             ),
             AccountPrompt::Import(source) => {
@@ -3198,6 +3523,29 @@ impl App {
             None => self.accounts.prompt = Some(prompt),
             Some(false) => {}
             Some(true) => match prompt {
+                AccountPrompt::Connect(provider, slot, data) => {
+                    if self.accounts.users.contains_key(provider)
+                        || self.account_path(provider).try_exists().unwrap_or(true)
+                    {
+                        self.accounts.notice = "The linked account changed. Check it again.".into();
+                    } else if import_profile && let Outcome::Profile(grant) = &data.result {
+                        let login = ProfileLogin {
+                            provider: grant.provider,
+                            auth: data.auth.login_only(),
+                            source: None,
+                        };
+                        if let Err(error) = self.import_synced_profile(ctx, grant.clone(), login) {
+                            self.accounts.notice = error;
+                        }
+                        // Switching to the new profile drops the pending login. On
+                        // failure keep the choice available without another sign-in.
+                        self.accounts.prompt = Some(AccountPrompt::Connect(provider, slot, data));
+                    } else if let Err(error) =
+                        self.apply_account_result(provider, *data, false, Instant::now())
+                    {
+                        self.accounts.notice = error;
+                    }
+                }
                 AccountPrompt::Switch(id) => self.switch_profile(ctx, id),
                 AccountPrompt::Disconnect(provider) => {
                     if self.accounts.busy {
@@ -3228,6 +3576,11 @@ impl App {
                     );
                 }
                 AccountPrompt::Restore(lib) => {
+                    if self.profiles.sync_ids.contains_key(&self.profiles.active) {
+                        self.accounts.notice =
+                            "Use Import profile to open a backup separately.".into();
+                        return true;
+                    }
                     self.accounts.library_imported();
                     for (k, v) in lib.entries {
                         self.lib.entries.entry(k).or_insert(v);
@@ -3265,7 +3618,7 @@ impl App {
         if self.gate.is_guest() || self.gate.busy() {
             return;
         }
-        if self.accounts.block_switch() {
+        if self.accounts.block_switch() || self.profile_sync.block_switch() {
             self.notice = "Finish account sync before switching profiles.".into();
         } else if self.waiting.is_some()
             || self.playing.is_some()
@@ -3428,6 +3781,9 @@ impl App {
                 .get_mut(&id)
                 .ok_or_else(|| Error::other("Profile not found."))? = name;
             profiles.save(&self.root)?;
+            if id == profiles.active {
+                self.profile_sync.changed();
+            }
         } else {
             // Creation only adds a profile. Switch is a separate user action.
             let lib = if self.accounts.edit == ProfileEdit::FromFile {
@@ -3435,22 +3791,7 @@ impl App {
             } else {
                 Library::default()
             };
-            let mut id = profiles.names.keys().next_back().copied().unwrap_or(0);
-            loop {
-                id = id
-                    .checked_add(1)
-                    .ok_or_else(|| Error::other("Too many profiles."))?;
-                let [library, ani, mal, smart, group, pin] = Profiles::files(&self.root, id);
-                if !library.try_exists()?
-                    && !ani.try_exists()?
-                    && !mal.try_exists()?
-                    && !smart.try_exists()?
-                    && !group.try_exists()?
-                    && !pin.try_exists()?
-                {
-                    break;
-                }
-            }
+            let id = profiles.next_id(&self.root)?;
             let new_path = Profiles::path(&self.root, id);
             lib.save(&new_path)?;
             profiles.names.insert(id, name.clone());
@@ -3471,28 +3812,26 @@ impl App {
 
     fn profile_row(&mut self, ui: &mut Ui, id: u32, name: &str) {
         let active = id == self.profiles.active;
-        let text = if active {
-            ui.visuals().hyperlink_color
-        } else {
-            ui.visuals().text_color()
-        };
-        let font = chrome::bold(13.);
+        let linked = self.profiles.sync_ids.contains_key(&id);
         let protected = self.gate.protected(id);
+        let status = if active {
+            "Current profile"
+        } else if protected {
+            "PIN required"
+        } else if linked {
+            "Linked profile"
+        } else {
+            ""
+        };
         let actions = match (active, protected) {
             (true, true) => 286.,
             (true, false) => 170.,
-            (false, true) => 173.,
-            (false, false) => 229.,
+            (false, _) => 120.,
         };
-        let stack = ui.available_width()
-            < actions
-                + 11.
-                + ui.painter()
-                    .layout_no_wrap(name.to_owned(), font.clone(), text)
-                    .size()
-                    .x;
+        let stack = ui.available_width() < actions + 148.;
         ui.add_space(10.);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.;
             let width = if stack {
                 ui.available_width()
             } else {
@@ -3500,24 +3839,31 @@ impl App {
             };
             ui.allocate_ui_with_layout(
                 egui::vec2(width, 36.),
-                egui::Layout::top_down(egui::Align::Min),
+                egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.set_width(width);
-                    if active {
-                        ui.add_space(1.);
+                    let picture = self.profile_picture(ui, id, 28.);
+                    let title = egui::Label::new(egui::RichText::new(name).font(chrome::bold(13.)))
+                        .truncate();
+                    if status.is_empty() {
+                        ui.add(title);
                     } else {
-                        ui.add_space(9.);
-                    }
-                    ui.label(egui::RichText::new(name).font(font).color(text));
-                    if active {
-                        ui.add_space(2.);
-                        ui.weak(egui::RichText::new("Current profile").size(11.));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.;
+                            ui.add(title);
+                            if let Some(picture) = picture {
+                                let change = ui.add(egui::Link::new(
+                                    egui::RichText::new("Change picture").size(11.),
+                                ));
+                                self.picture_menu(ui, picture.union(change));
+                            } else {
+                                ui.weak(egui::RichText::new(status).size(11.));
+                            }
+                        });
                     }
                 },
             );
             if stack {
                 ui.end_row();
-                ui.add_space(5.);
             }
             ui.with_layout(
                 egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
@@ -3525,15 +3871,27 @@ impl App {
                     ui.spacing_mut().item_spacing = egui::vec2(7., 7.);
                     if active {
                         self.pin_actions(ui);
-                    } else if !protected && ui.button("Delete").clicked() {
-                        self.delete_profile = Some(id);
+                        if ui.button("Rename").clicked() {
+                            self.start_profile_edit(ProfileEdit::Rename(id));
+                        }
+                        return;
                     }
-                    if !active && protected {
-                        ui.weak("PIN required");
-                    } else if ui.button("Rename").clicked() {
-                        self.start_profile_edit(ProfileEdit::Rename(id));
+                    if protected {
+                        ui.add_space(43.);
+                    } else {
+                        let mut menu = Menu::new();
+                        menu.add("rename", "Edit", "Rename");
+                        if !linked {
+                            menu.divide();
+                            menu.add("delete", "Remove", "Delete profile");
+                        }
+                        match menu.more(ui, &format!("{name} options"), true, 32.) {
+                            Some("rename") => self.start_profile_edit(ProfileEdit::Rename(id)),
+                            Some("delete") => self.delete_profile = Some(id),
+                            _ => {}
+                        }
                     }
-                    if !active && ui.button("Switch").clicked() {
+                    if ui.button("Switch").clicked() {
                         if self.together.connected() {
                             self.accounts.prompt = Some(AccountPrompt::Switch(id));
                         } else {
@@ -3547,6 +3905,26 @@ impl App {
         account_rule(ui);
     }
 
+    pub(super) fn open_account_section(&mut self, key: &str) {
+        self.profile_sync
+            .account_page(key == "profile_sync" && !self.lib.private);
+        self.accounts.comparing = false;
+        self.profile_name = None;
+        self.accounts.page = match key {
+            "profiles" | "pin" => AccountPage::Profiles,
+            "sync" if !self.lib.private => self
+                .accounts
+                .users
+                .keys()
+                .next()
+                .map_or(AccountPage::Overview, |&provider| {
+                    AccountPage::Preview(provider)
+                }),
+            "backup" => AccountPage::Data,
+            _ => AccountPage::Overview,
+        };
+    }
+
     pub(super) fn account_settings(&mut self, ui: &mut Ui) {
         if self.gate.is_guest() {
             self.guest_settings(ui);
@@ -3555,28 +3933,130 @@ impl App {
         ui.spacing_mut().button_padding = egui::vec2(14., 9.);
         ui.spacing_mut().interact_size.y = 36.;
         ui.spacing_mut().item_spacing.y = 0.;
-        ui.add_space(1.);
+        if self.profile_sync_page(ui) {
+            return;
+        }
+        self.accounts.load(&self.root, self.profiles.active);
+        if let AccountPage::Preview(provider) = self.accounts.page
+            && (self.lib.private || !self.accounts.users.contains_key(provider))
+        {
+            self.open_account_section("overview");
+        }
+        let page = self.accounts.page;
+        let title = match page {
+            AccountPage::Overview => return self.account_overview(ui),
+            AccountPage::Profiles => "Profiles",
+            AccountPage::Preview(_) => "Sync preview",
+            AccountPage::Data => "Data and backups",
+        };
+        let back = ui
+            .horizontal(|ui| {
+                ui.label(egui::RichText::new(title).font(chrome::bold(17.)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    chrome::quiet_button(ui, "Back", false)
+                })
+                .inner
+            })
+            .inner;
+        if back {
+            self.open_account_section("overview");
+            return;
+        }
+        ui.add_space(9.);
+        account_rule(ui);
+        match page {
+            AccountPage::Profiles => self.profile_settings(ui),
+            AccountPage::Preview(provider) => {
+                settings_search::anchor(ui, "sync");
+                ui.add_space(12.);
+                self.sync_preview(ui, provider);
+            }
+            AccountPage::Data => self.account_data(ui),
+            AccountPage::Overview => unreachable!(),
+        }
+    }
+
+    fn account_overview(&mut self, ui: &mut Ui) {
+        let active = self.profiles.active;
         ui.horizontal(|ui| {
-            ui.set_row_height(30.);
-            account_heading(ui, "Profiles");
+            ui.set_row_height(42.);
+            ui.spacing_mut().item_spacing.x = 12.;
+            if let Some(picture) = self.profile_picture(ui, active, 36.) {
+                self.picture_menu(ui, picture);
+            }
+            let name = &self.profiles.names[&active];
+            ui.scope(|ui| {
+                ui.set_max_width((ui.available_width() - 140.).max(36.));
+                ui.add(
+                    egui::Label::new(egui::RichText::new(name).font(chrome::bold(17.))).truncate(),
+                );
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.guest_action(ui)
+                if chrome::quiet_button(ui, "Manage profiles", true) {
+                    self.accounts.page = AccountPage::Profiles;
+                }
             });
         });
+        ui.add_space(9.);
+        settings_search::anchor(ui, "profile_sync");
+        self.profile_sync_row(ui);
+        account_separator(ui);
+        ui.horizontal(|ui| {
+            ui.set_row_height(32.);
+            account_heading(ui, "Anime lists");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.lib.private {
+                    ui.weak("Private session");
+                } else if self.accounts.has_connections()
+                    && chrome::quiet_button(ui, "Sync preview", true)
+                {
+                    self.open_account_section("sync");
+                }
+            });
+        });
+        for provider in [ANI, MAL] {
+            ui.add_space(8.);
+            if provider == MAL {
+                account_rule(ui);
+                ui.add_space(8.);
+            }
+            settings_search::anchor(ui, if provider == ANI { "anilist" } else { "mal" });
+            ui.push_id(provider, |ui| self.account_panel(ui, provider));
+        }
+        if !self.accounts.notice.is_empty() {
+            ui.add_space(6.);
+            ui.label(&self.accounts.notice);
+        }
+        account_separator(ui);
+        ui.horizontal(|ui| {
+            account_heading(ui, "Data and backups");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if chrome::quiet_button(ui, "Manage", true) {
+                    self.accounts.page = AccountPage::Data;
+                }
+            });
+        });
+    }
+
+    fn profile_settings(&mut self, ui: &mut Ui) {
         let active = self.profiles.active;
-        self.accounts.load(&self.root, active);
         let profiles = self.profiles.names.clone();
-        crate::app::settings_search::anchor(ui, "pin");
-        self.profile_row(ui, active, &profiles[&active]);
+        settings_search::anchor(ui, "pin");
+        ui.push_id(active, |ui| {
+            self.profile_row(ui, active, &profiles[&active])
+        });
+        if self.pin_editor(ui) {
+            return;
+        }
         for (id, name) in profiles {
             if id != active {
-                self.profile_row(ui, id, &name);
+                ui.push_id(id, |ui| self.profile_row(ui, id, &name));
             }
         }
         ui.add_space(11.);
         if self.profile_name.is_some() {
             self.profile_editor(ui);
-        } else if !self.pin_editor(ui) {
+        } else {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(7., 7.);
                 ui.spacing_mut().interact_size.y = 36.;
@@ -3590,83 +4070,73 @@ impl App {
                 {
                     self.start_profile_edit(ProfileEdit::FromFile);
                 }
+                if ui.available_size_before_wrap().x < 140. {
+                    ui.end_row();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.guest_action(ui)
+                });
             });
         }
-        account_separator(ui);
-        ui.spacing_mut().item_spacing.y = 8.;
-        if !self.accounts.notice.is_empty() {
-            ui.label(&self.accounts.notice);
-        }
-        if self.lib.private {
-            ui.weak("End the private session to sync your accounts.");
-        }
-        ui.spacing_mut().item_spacing.y = 0.;
-        crate::app::settings_search::anchor(ui, "sync");
-        self.sync_preview(ui);
-        account_heading(ui, "Accounts");
-        ui.add_space(4.);
-        for provider in [ANI, MAL] {
-            if provider == MAL {
-                ui.add_space(8.);
-                account_rule(ui);
-            }
-            ui.add_space(8.);
-            settings_search::anchor(ui, if provider == ANI { "anilist" } else { "mal" });
-            ui.push_id(provider, |ui| self.account_panel(ui, provider));
-        }
-        account_separator(ui);
-        crate::app::settings_search::anchor(ui, "backup");
-        account_heading(ui, "Local data");
-        ui.add_space(13.);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().button_padding.x = 13.;
-            for (action, width) in [
-                ("Clear downloaded cache", 167.),
-                ("Clear watch history", 136.),
-            ] {
-                if ui
-                    .add(egui::Button::new(action).min_size(egui::vec2(width, 36.)))
-                    .clicked()
-                {
-                    self.data_action = Some(action);
-                }
-            }
-        });
-        ui.add_space(11.);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.5;
-            if ui.button("Export backup").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("nen-rust-backup.json")
-                    .save_file()
-            {
-                self.notice = match self.lib.save(&path) {
-                    Ok(()) => format!("Saved backup to {}", path.display()),
-                    Err(e) => e.to_string(),
-                };
-            }
-            if ui.button("Restore backup").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("JSON", &["json"])
-                    .pick_file()
-            {
-                match crate::backup::read(&path) {
-                    Ok(lib) => self.accounts.prompt = Some(AccountPrompt::Restore(Box::new(lib))),
-                    Err(e) => self.notice = e.to_string(),
-                }
-            }
-        });
     }
+
+    fn account_data(&mut self, ui: &mut Ui) {
+        settings_search::anchor(ui, "backup");
+        ui.add_space(12.);
+        ui.horizontal(|ui| {
+            ui.label("Profile backup");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.profiles.sync_ids.contains_key(&self.profiles.active),
+                        egui::Button::new("Restore"),
+                    )
+                    .on_disabled_hover_text("Use Import profile to open a backup separately.")
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("JSON", &["json"])
+                        .pick_file()
+                {
+                    match crate::backup::read(&path) {
+                        Ok(lib) => {
+                            self.accounts.prompt = Some(AccountPrompt::Restore(Box::new(lib)))
+                        }
+                        Err(e) => self.notice = e.to_string(),
+                    }
+                }
+                if ui.button("Export").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("nen-rust-backup.json")
+                        .save_file()
+                {
+                    self.notice = match self.lib.save(&path) {
+                        Ok(()) => format!("Saved backup to {}", path.display()),
+                        Err(e) => e.to_string(),
+                    };
+                }
+            });
+        });
+        for (label, action) in [
+            ("Downloaded cache", "Clear downloaded cache"),
+            ("Watch history", "Clear watch history"),
+        ] {
+            ui.add_space(12.);
+            account_rule(ui);
+            ui.add_space(12.);
+            ui.horizontal(|ui| {
+                ui.label(label);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Clear").on_hover_text(action).clicked() {
+                        self.data_action = Some(action);
+                    }
+                });
+            });
+        }
+    }
+
     fn account_panel(&mut self, ui: &mut Ui, provider: &'static str) {
         let path = self.account_path(provider);
         let connected = path.exists();
-        let reconnect = !connected
-            && (self.accounts.users.contains_key(provider)
-                || self
-                    .profiles
-                    .reconnect
-                    .get(&self.profiles.active)
-                    .is_some_and(|p| p.contains_key(provider)));
         let busy = self.accounts.busy || self.accounts.review.is_some();
         let active = self
             .accounts
@@ -3675,48 +4145,30 @@ impl App {
             .is_some_and(|(name, _)| *name == provider);
         let account = self.accounts.users.get(provider);
         let synced = account.map_or(0, |a| a.synced);
-        let stamp = sync_stamp(synced).map(|date| format!("Last sync · {date}"));
-        let user = account.map(|a| a.user.clone()).unwrap_or_default();
-        let compact = ui.available_width() < 400.;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().interact_size.y = 30.;
-            ui.spacing_mut().button_padding = egui::vec2(8., 5.);
-            ui.spacing_mut().item_spacing.x = 6.;
-            let tools = if connected {
-                if active { 110. } else { 70. }
-            } else {
-                108.
-            };
-            let time_width = if connected && !compact && !active {
-                164.
-            } else {
-                0.
-            };
-            let width = (ui.available_width() - tools - time_width - 8.).max(72.);
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, 40.),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(width);
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    if user.is_empty() {
-                        ui.add_space(10.);
-                    }
-                    ui.label(egui::RichText::new(provider).font(chrome::bold(13.)));
-                    if !user.is_empty() {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(&user).weak().size(12.))
-                                .truncate(),
-                        )
-                        .on_hover_text(&user);
-                    }
-                },
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let previous = self
+            .profiles
+            .reconnect
+            .get(&self.profiles.active)
+            .and_then(|map| map.get(provider));
+        let user = account.map(|a| &a.user).or(previous);
+        let issue = account
+            .and_then(|a| a.issue.as_ref())
+            .filter(|_| connected && !active && !self.lib.private);
+        let source = if provider == ANI { MAL } else { ANI };
+        let can_import = !self.lib.private && self.account_path(source).exists();
+        let mut cancel = false;
+        let mut request = false;
+        let compact = ui.available_width() < 392.;
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 34.),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().interact_size.y = 30.;
+                ui.spacing_mut().button_padding = egui::vec2(8., 5.);
+                ui.spacing_mut().item_spacing.x = 6.;
                 if connected {
-                    let source = if provider == ANI { MAL } else { ANI };
                     let mut menu = Menu::new();
-                    if !self.lib.private && self.account_path(source).exists() {
+                    if can_import {
                         menu.add("import", "Download", format!("Import from {source}"));
                         menu.divide();
                     }
@@ -3732,50 +4184,70 @@ impl App {
                     }
                 }
                 if active {
-                    if ui.button("Cancel").clicked() {
-                        self.accounts.cancel();
-                    }
+                    cancel = ui.button("Cancel").clicked();
                 } else if connected {
-                    let date = stamp.as_deref().unwrap_or("No sync yet");
-                    let full = sync_time(synced).unwrap_or_else(|| "No sync yet".into());
-                    let hint = format!("Sync {provider}\n{full}");
-                    if chrome::square_sized(ui, "Refresh", &hint, !busy && !self.lib.private, 30.)
-                        .clicked()
-                    {
-                        self.sync_request(ui.ctx(), provider, Mode::Refresh);
-                    }
-                    if !compact {
-                        ui.label(egui::RichText::new(date).weak().size(11.5))
-                            .on_hover_text(full);
+                    let date = sync_stamp(synced).map_or_else(
+                        || "No sync yet".into(),
+                        |date| format!("Last sync · {date}"),
+                    );
+                    request = chrome::square_sized(
+                        ui,
+                        "Refresh",
+                        &format!("Sync {provider}\n{date}"),
+                        !busy && !self.lib.private,
+                        30.,
+                    )
+                    .clicked();
+                    if let Some(issue) = issue {
+                        ui.add_space(5.);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(issue.label()).weak().size(12.),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(issue.detail())
+                            .clicked()
+                        {
+                            self.accounts.page = AccountPage::Preview(provider);
+                        }
                     }
                 } else {
-                    let label = if reconnect { "Reconnect" } else { "Connect" };
-                    if ui
+                    let label = if user.is_some() {
+                        "Reconnect"
+                    } else {
+                        "Connect"
+                    };
+                    request = ui
                         .add_enabled(!busy && !self.lib.private, egui::Button::new(label))
-                        .on_hover_text(format!("{label} {provider}"))
-                        .clicked()
-                    {
-                        self.sync_request(ui.ctx(), provider, Mode::Refresh);
-                    }
+                        .on_hover_text(format!(
+                            "{label} {provider} and check for a synced Nen profile"
+                        ))
+                        .clicked();
                 }
-            });
-        });
-        if connected {
-            if let Some(account) = self.accounts.users.get(provider)
-                && !account.message.is_empty()
-            {
-                ui.label(&account.message);
-            }
-        } else if let Some(previous) = self
-            .profiles
-            .reconnect
-            .get(&self.profiles.active)
-            .and_then(|map| map.get(provider))
-        {
-            ui.add_space(4.);
-            ui.weak(format!(
-                "Reconnect {previous}. Your local lists and progress are saved."
-            ));
+                let layout = if compact && user.is_some() {
+                    egui::Layout::top_down(egui::Align::Min)
+                } else {
+                    egui::Layout::left_to_right(egui::Align::Center)
+                };
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.), layout, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    let row = ui.label(egui::RichText::new(provider).font(chrome::bold(13.)));
+                    if let Some(name) = user {
+                        if !compact {
+                            ui.add_space((104. - row.rect.width()).max(0.));
+                        }
+                        ui.add(egui::Label::new(egui::RichText::new(name).weak()).truncate())
+                            .on_hover_text(name);
+                    }
+                });
+            },
+        );
+        if cancel {
+            self.accounts.cancel();
+        } else if request {
+            self.sync_request(ui.ctx(), provider, Mode::Refresh);
         }
     }
 

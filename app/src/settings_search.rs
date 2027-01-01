@@ -212,7 +212,7 @@ const INDEX: &[Hit] = &[
     (
         "Account",
         "Profiles",
-        "new rename create delete change user",
+        "new rename create delete change user manage switch import avatar picture photo pfp",
         "profiles",
     ),
     (
@@ -229,26 +229,32 @@ const INDEX: &[Hit] = &[
     ),
     (
         "Account",
-        "Review sync changes",
-        "compare conflict linked preview lists",
+        "Sync across devices",
+        "profile sync import account anilist myanimelist link cloud",
+        "profile_sync",
+    ),
+    (
+        "Account",
+        "Sync preview",
+        "review changes compare conflict linked lists",
         "sync",
     ),
     (
         "Account",
         "AniList",
-        "connect sign in login sync disconnect",
+        "anime lists tracking connect sign in login sync disconnect",
         "anilist",
     ),
     (
         "Account",
         "MyAnimeList",
-        "mal connect sign in login sync disconnect",
+        "mal anime lists tracking connect sign in login sync disconnect",
         "mal",
     ),
     (
         "Account",
-        "Local data and backups",
-        "export import restore clear watch history cache",
+        "Data and backups",
+        "local export import restore clear watch history cache",
         "backup",
     ),
     (
@@ -333,7 +339,11 @@ fn hits(text: &str) -> Vec<Hit> {
             words.iter().all(|q| field.contains(q))
         })
         .collect();
-    rows.sort_by_key(|(_, label, _, _)| !label.to_lowercase().contains(lower.trim()));
+    let query = lower.trim();
+    rows.sort_by_key(|(_, label, _, _)| {
+        let label = label.to_lowercase();
+        (label != query, !label.contains(query))
+    });
     rows
 }
 
@@ -539,6 +549,9 @@ impl App {
             }
             if r.clicked() || focused && self.find_setting.enter {
                 self.tab = tab;
+                if tab == "Account" {
+                    self.open_account_section(key);
+                }
                 self.shortcuts = Default::default();
                 self.find_setting = Default::default();
                 // Appearance and Network share the first row of App settings.

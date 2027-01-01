@@ -755,6 +755,46 @@ impl Library {
         }
     }
 }
+// Only the choice travels with a profile. Account details stay on the device.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub enum ProfilePicture {
+    #[default]
+    Automatic = 0,
+    AniList = 6,
+    MyAnimeList = 7,
+    UserIcon = 8,
+}
+
+impl TryFrom<u8> for ProfilePicture {
+    type Error = &'static str;
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            // The old six preset pictures all return to automatic selection.
+            0..=5 => Ok(Self::Automatic),
+            6 => Ok(Self::AniList),
+            7 => Ok(Self::MyAnimeList),
+            8 => Ok(Self::UserIcon),
+            _ => Err("Invalid profile picture."),
+        }
+    }
+}
+impl From<ProfilePicture> for u8 {
+    fn from(value: ProfilePicture) -> Self {
+        value as u8
+    }
+}
+impl ProfilePicture {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatic",
+            Self::AniList => "AniList",
+            Self::MyAnimeList => "MyAnimeList",
+            Self::UserIcon => "Default",
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Profiles {
     // Machine-specific. A profile change or a library import must not turn it off.
@@ -764,6 +804,10 @@ pub struct Profiles {
     pub zoom_steps: i8,
     pub active: u32,
     pub names: BTreeMap<u32, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sync_ids: BTreeMap<u32, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub avatars: BTreeMap<u32, ProfilePicture>,
     // Account display names from Electron are only hints. They cannot authorize sync.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reconnect: BTreeMap<u32, BTreeMap<String, String>>,
@@ -778,7 +822,28 @@ fn default_updates() -> bool {
     true
 }
 impl Profiles {
-    pub fn files(root: &Path, id: u32) -> [PathBuf; 6] {
+    pub fn picture(&self, id: u32) -> ProfilePicture {
+        self.avatars.get(&id).copied().unwrap_or_default()
+    }
+
+    pub fn next_id(&self, root: &Path) -> io::Result<u32> {
+        let mut id = self.names.keys().next_back().copied().unwrap_or(0);
+        'slot: loop {
+            id = id
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("Too many profiles."))?;
+            for file in Self::files(root, id) {
+                if file.try_exists()? {
+                    continue 'slot;
+                }
+            }
+            return Ok(id);
+        }
+    }
+    pub fn sync_path(root: &Path, id: u32) -> PathBuf {
+        root.join(format!("sync-{id}.bin"))
+    }
+    pub fn files(root: &Path, id: u32) -> [PathBuf; 7] {
         [
             Self::path(root, id),
             root.join(format!("AniList-{id}.bin")),
@@ -786,9 +851,15 @@ impl Profiles {
             root.join(format!("smart-{id}.json")),
             root.join(format!("group-{id}.bin")),
             root.join(format!("pin-{id}.bin")),
+            Self::sync_path(root, id),
         ]
     }
     pub fn delete(&mut self, root: &Path, id: u32) -> io::Result<()> {
+        if self.sync_ids.contains_key(&id) {
+            return Err(io::Error::other(
+                "Disconnect this profile from sync before deleting it.",
+            ));
+        }
         if self.active == id || self.names.len() < 2 || !self.names.contains_key(&id) {
             return Err(io::Error::other("Select a different profile first."));
         }
@@ -806,6 +877,8 @@ impl Profiles {
         // while credentials or a library file from that ID are still present.
         let mut next = self.clone();
         next.names.remove(&id);
+        next.sync_ids.remove(&id);
+        next.avatars.remove(&id);
         next.reconnect.remove(&id);
         next.save(root)?;
         *self = next;
@@ -837,6 +910,8 @@ impl Profiles {
                     0
                 },
                 names: BTreeMap::from([(0, "Default".into())]),
+                sync_ids: BTreeMap::new(),
+                avatars: BTreeMap::new(),
                 reconnect: BTreeMap::new(),
                 auto_updates: true,
             }),

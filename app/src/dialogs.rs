@@ -67,6 +67,7 @@ impl App {
         self.shortcuts = Default::default();
         if dialog == Dialog::Settings {
             self.find_setting = Default::default();
+            self.open_account_section("overview");
             self.network.open(self.profiles.network.clone());
         }
         self.delete_profile = None;
@@ -508,6 +509,9 @@ impl App {
                                 self.find_setting = Default::default();
                                 settings_search::reset(ctx);
                                 self.tab = tabs[index];
+                                if self.tab == "Account" {
+                                    self.open_account_section("overview");
+                                }
                                 buttons[index].request_focus();
                                 buttons[index].scroll_to_me(None);
                             }
@@ -564,6 +568,8 @@ impl App {
                 }
                 if dialog == Dialog::Settings && !self.find_setting.query.trim().is_empty() {
                     scroll = scroll.id_salt("found settings");
+                } else if dialog == Dialog::Settings && self.tab == "Account" {
+                    scroll = scroll.id_salt((self.tab, self.accounts.page));
                 }
                 if editor || matches!(dialog, Dialog::Panel(_)) {
                     scroll = scroll.id_salt((dialog, &self.page));
@@ -790,7 +796,13 @@ impl App {
     fn privacy_options(&mut self, ui: &mut Ui) {
         panels::heading(ui, "Privacy & content");
         ui.add_space(4.);
-        if !self.gate.is_guest() && switch(ui, "Private session", &mut self.lib.private) {
+        if !self.gate.is_guest()
+            && ui
+                .add_enabled_ui(!self.profile_sync.block_switch(), |ui| {
+                    switch(ui, "Private session", &mut self.lib.private)
+                })
+                .inner
+        {
             self.change_search_privacy(ui.ctx());
             self.playback = Default::default();
             self.dirty = true;

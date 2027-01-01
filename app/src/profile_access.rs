@@ -258,12 +258,13 @@ impl Gate {
 
 impl App {
     pub(super) fn lock_profile(&mut self, id: u32, cancel: bool) {
-        if self.gate.busy() || !self.gate.protected(id) {
+        if self.gate.busy() || self.profile_sync.block_switch() || !self.gate.protected(id) {
             return;
         }
         self.gate.clear();
         self.gate.target = Some(id);
         self.gate.cancel = cancel;
+        self.profile_sync = Default::default();
         self.dialog = None;
         self.phone = Default::default();
         self.group = Default::default();
@@ -275,6 +276,7 @@ impl App {
     fn can_pause_profile(&self) -> bool {
         !self.gate.busy()
             && !self.accounts.block_switch()
+            && !self.profile_sync.block_switch()
             && !self.together.connecting()
             && !self.downloads.busy()
             && self.waiting.is_none()
@@ -310,6 +312,7 @@ impl App {
         if self.gate.editing != Some(active) {
             return false;
         }
+        ui.add_space(11.);
         let protected = self.gate.protected(active);
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8., 8.);
@@ -512,6 +515,7 @@ impl App {
             && (id != self.profiles.active
                 || self.dialog != Some(Dialog::Settings)
                 || self.tab != "Account"
+                || self.accounts.page != accounts::AccountPage::Profiles
                 || self.profile_name.is_some()
                 || !self.find_setting.query.trim().is_empty())
         {

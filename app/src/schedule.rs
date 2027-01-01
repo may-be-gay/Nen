@@ -60,6 +60,24 @@ pub(crate) struct Reminder {
 }
 
 impl Reminder {
+    pub(super) fn for_sync(&self) -> Self {
+        Self {
+            anime: super::profile_sync::portable_title(&self.anime),
+            since: self.since,
+            kind: self.kind,
+            recent: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn apply_sync(&mut self, other: Self, id: u64) {
+        if self.anime.id != id {
+            self.anime = super::profile_sync::portable_title(&other.anime);
+            self.anime.id = id;
+        }
+        self.kind = other.kind;
+        self.since = other.since;
+    }
+
     fn pending(&self, item: Observation) -> bool {
         (self.kind != Kind::Dub && !item.episode) || (self.kind != Kind::Episode && !item.dub)
     }

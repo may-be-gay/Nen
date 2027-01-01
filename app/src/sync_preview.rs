@@ -648,58 +648,42 @@ impl App {
         false
     }
 
-    pub(super) fn sync_preview(&mut self, ui: &mut Ui) {
-        let Some(&first_provider) = self.accounts.users.keys().next() else {
-            return;
-        };
-        if self.lib.private {
-            return;
-        }
+    pub(super) fn sync_preview(&mut self, ui: &mut Ui, mut provider: &'static str) {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing = vec2(6., 5.);
             ui.spacing_mut().interact_size.y = 30.;
             ui.spacing_mut().button_padding = vec2(6., 4.);
-            let id = ui.id().with("sync preview provider");
             // A cached preview is passive. Hold automatic sync only when the
             // user explicitly selects a list or requests a fresh comparison.
-            let mut provider = ui
-                .data(|d| d.get_temp::<&'static str>(id))
-                .filter(|p| self.accounts.users.contains_key(p))
-                .unwrap_or(first_provider);
             let check = ui
                 .horizontal_wrapped(|ui| {
                     ui.set_row_height(32.);
-                    account_heading(ui, "Sync preview");
-                    let controls = if self.accounts.users.len() == 1 {
-                        126.
-                    } else {
-                        204.
-                    };
-                    if ui.available_size_before_wrap().x < controls {
-                        ui.end_row();
-                    }
                     if self.accounts.users.len() == 1 {
-                        ui.weak(RichText::new(provider).size(12.));
+                        ui.label(RichText::new(provider).font(chrome::bold(13.)));
                     } else {
                         for &name in self.accounts.users.keys() {
                             if chrome::tab(ui, name, name == provider) {
                                 self.accounts.comparing = true;
                                 provider = name;
-                                ui.data_mut(|d| d.insert_temp(id, name));
+                                self.accounts.page = AccountPage::Preview(name);
                             }
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let mut hint = format!("Check {provider} without syncing");
-                        if let Some(when) = self.accounts.users[provider]
+                        let last_check = self.accounts.users[provider]
                             .preview
                             .as_ref()
-                            .and_then(|v| sync_time(v.time))
-                        {
+                            .and_then(|v| sync_time(v.time));
+                        if let Some(when) = last_check {
                             hint.push_str(&format!("\nLast checked {when}"));
+                            chrome::square_sized(ui, "Refresh", &hint, !self.accounts.busy, 30.)
+                                .clicked()
+                        } else {
+                            ui.add_enabled(!self.accounts.busy, egui::Button::new("Check now"))
+                                .on_hover_text(hint)
+                                .clicked()
                         }
-                        chrome::square_sized(ui, "Refresh", &hint, !self.accounts.busy, 30.)
-                            .clicked()
                     })
                     .inner
                 })
@@ -711,17 +695,15 @@ impl App {
             let Some(user) = self.accounts.users.get(provider) else {
                 return;
             };
+            if !self.accounts.notice.is_empty() {
+                ui.label(&self.accounts.notice);
+            }
+            if let Some(issue) = &user.issue
+                && self.accounts.notice != issue.detail()
+            {
+                ui.label(format!("{} · {}", issue.label(), issue.detail()));
+            }
             let Some(view) = &user.preview else {
-                if !self.accounts.busy {
-                    caption(
-                        ui,
-                        if user.retry {
-                            "Check failed"
-                        } else {
-                            "Not checked"
-                        },
-                    );
-                }
                 return;
             };
             let rows = view.differences.get_or_init(|| {
@@ -733,14 +715,12 @@ impl App {
                 )
             });
             let fresh = !user.retry && now().saturating_sub(view.time) < 300;
-            if user.retry {
-                caption(ui, "Check failed");
-            } else if !fresh && !rows.is_empty() {
+            if !fresh && !rows.is_empty() {
                 caption(ui, "Refresh to review");
-            } else if rows.is_empty() && view.unmapped == 0 {
+            } else if rows.is_empty() && view.unmapped == 0 && user.issue.is_none() {
                 caption(ui, "No changes");
             }
-            if view.unmapped > 0 {
+            if view.unmapped > 0 && !matches!(user.issue, Some(SyncIssue::Unmatched(_))) {
                 caption(ui, format!("{} unmatched", view.unmapped));
             }
             if rows.is_empty() {
@@ -748,7 +728,7 @@ impl App {
             }
 
             const PAGE: usize = 5;
-            let page_id = id.with((provider, view.time));
+            let page_id = ui.id().with((provider, view.time));
             let mut page = ui
                 .data(|d| d.get_temp::<usize>(page_id))
                 .unwrap_or_default()
@@ -826,7 +806,6 @@ impl App {
                 self.edit_range(&anime, n);
             }
         });
-        account_separator(ui);
     }
 }
 
