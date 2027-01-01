@@ -201,17 +201,13 @@ pub(super) const ORDER_HEADER: f32 = 70.;
 const ROW_HEIGHT: f32 = 78.;
 
 impl App {
-    pub(super) fn order_link(&mut self, ui: &mut Ui, a: &Anime) {
-        if !guide::available(a, self.lib.show_adult) {
-            return;
-        }
-        if ui.layout().is_vertical() {
-            ui.add_space(5.);
-        }
-        if chrome::quiet_button(ui, "Watch order", true) {
-            self.watch_order.jump = true;
-            self.open_dialog(Dialog::WatchOrder);
-        }
+    pub(super) fn has_watch_order(&self, a: &Anime) -> bool {
+        guide::available(a, self.lib.show_adult)
+    }
+
+    pub(super) fn open_watch_order(&mut self) {
+        self.watch_order.jump = true;
+        self.open_dialog(Dialog::WatchOrder);
     }
 
     pub(super) fn order_art_visible(&self, id: u64) -> bool {
@@ -684,19 +680,11 @@ fn path_picker(ui: &mut Ui, view: &mut View, data: &Guide) {
 }
 
 impl App {
-    pub(super) fn series_link(&mut self, ui: &mut Ui, a: &Anime) {
-        if !guide::available(a, self.lib.show_adult) {
-            if a.is_series() && !a.catalog_only {
-                self.follow_series(ui, a);
-            }
-            return;
-        }
-        if chrome::quiet_button(ui, "Series", true) {
-            self.watch_order.series_filter.clear();
-            self.watch_order.revealed.clear();
-            self.watch_order.expanded_arcs = None;
-            self.open_dialog(Dialog::Panel(Panel::Series));
-        }
+    pub(super) fn open_series(&mut self) {
+        self.watch_order.series_filter.clear();
+        self.watch_order.revealed.clear();
+        self.watch_order.expanded_arcs = None;
+        self.open_dialog(Dialog::Panel(Panel::Series));
     }
     pub(super) fn series_panel(&mut self, ui: &mut Ui) -> bool {
         let Some(a) = self.visible_series().cloned() else {
@@ -718,7 +706,11 @@ impl App {
                     width - 154.
                 },
             );
-            self.follow_series(ui, &a);
+            if let Some((icon, label, follow)) = self.follow_action(&a)
+                && panels::action(ui, icon, label, false).clicked()
+            {
+                self.set_following(&a, follow);
+            }
         });
         let q = self.watch_order.series_filter.trim().to_lowercase();
         ui.separator();

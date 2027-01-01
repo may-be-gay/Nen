@@ -47,6 +47,11 @@ local function action(name)
     end
     mp.commandv("script-message", "nen-control", name)
 end
+function session.set_cursor(mode)
+    if session.cursor==mode then return end
+    session.cursor=mode
+    action(mode)
+end
 mp.register_script_message("nen-session",function(sleep,seconds,clock,available)
     session.clock=tonumber(clock) or 0
     if not solo then return end
@@ -104,6 +109,7 @@ mp.register_script_message("nen-episodes",function(data)
 end)
 local numeric
 local function change_menu(next_menu)
+    session.pan=nil
     if menu=="episodes" and next_menu~="episodes" then
         clear_stills(0)
         action("episodes-closed")
@@ -154,6 +160,30 @@ local function page_episodes(amount)
     if first~=episodes.start then
         if session.queue then action("queue:page:"..(first-1)) else request_episodes(first) end
     end
+end
+-- The player draws its own lists over the video. Move whole rows here, or
+-- one page at a time in tools that show a page counter.
+function session.advance_scroll(now,height)
+    local pan=session.pan
+    if not pan then return end
+    pan.visible=false
+    local dy=pan.dy
+    local distance=math.max(0,math.abs(dy)-8)
+    local room=dy>0 and height-pan.y-dy or pan.y+dy
+    local edge=math.min(1,math.max(0,1-room/48))
+    local speed=math.min(30000,distance*(4+distance*(.07+.45*edge*edge)))
+    local step=menu=="tools" and 320 or menu=="episodes" and 60 or 45
+    if distance==0 or dy*pan.amount<0 then pan.amount=0 end
+    pan.amount=pan.amount+math.min(.1,now-pan.time)*speed*(dy<0 and -1 or 1)/step
+    pan.time=now
+    local n=math.modf(pan.amount)
+    if n==0 then return end
+    pan.amount=pan.amount-n
+    if menu=="episodes" then page_episodes(n)
+    elseif menu=="tools" then
+        tools.key(n<0 and "wheel-up" or "wheel-down")
+        tools.keyboard=false
+    else scroll=scroll+n end
 end
 local function select_episode(n)
     if not episodes or n<1 or n>episodes.total or not can_control then return end
@@ -800,6 +830,7 @@ render=function()
     session.nav,session.gather={},false
     buttons = {}
     local now=mp.get_time()
+    session.advance_scroll(now,h)
     local loading=not mp.get_property_native("video-params") or mp.get_property_native("paused-for-cache") or mp.get_property_native("seeking")
     local pos=preview_time or mp.get_property_number("time-pos",0)
     local total=mp.get_property_number("duration",0)
@@ -827,12 +858,12 @@ render=function()
     local target=visible and 1 or 0
     if fade_target~=target then
         fade_start,fade_target,fade_time=opacity,target,now
-        action(visible and "show-cursor" or "hide-cursor")
     end
+    if not visible then session.set_cursor("hide-cursor") end
     local elapsed=math.min(1,(now-fade_time)/.18)
     if reduced_motion or elapsed>=1 then opacity=target
     else opacity=fade_start+(target-fade_start)*ease(elapsed) end
-    if timer then timer.timeout = opacity~=target and 1/60 or (opacity==0 and .25 or .1) end
+    if timer then timer.timeout = (session.pan or opacity~=target) and 1/60 or (opacity==0 and .25 or .1) end
     tools.safe_margin(h,opacity>0)
     if opacity==0 and not current and not near_end then
         if prior>0 or overlay.data~="" then overlay:remove();overlay.data="";show_preview(nil) end
@@ -994,6 +1025,8 @@ render=function()
         end
     end
     local function publish()
+        if session.pan and not session.pan.visible then session.pan=nil end
+        if visible then session.set_cursor(session.pan and "scroll-cursor" or "show-cursor") end
         if session.focus and #session.nav>0 then
             -- Reading order also keeps the duplicated fullscreen button at the far right.
             table.sort(session.nav,function(a,b)
@@ -1331,8 +1364,13 @@ render=function()
     elseif menu then
         local right=w-(small and 12 or 38)
         local bottom=h-((small or h<450) and 91 or 120)
-        local function panel(l,t,edge)
+        local function panel(l,t,edge,tracks)
             local b=edge or bottom
+            local pan=session.pan
+            if pan and pan.x>=l and pan.x<right and pan.y>=t and pan.y<b then
+                pan.visible=tracks or menu=="episodes" and episodes and episodes.total>visible_rows
+                    or menu=="tools" and (tools.pages or 1)>1 and not tools.typing
+            end
             shadow(l,t,right,b,7,6,16)
             round(l,t,right,b,7,"524045")
             round(l+1,t+1,right-1,b-1,6,"3F2D30")
@@ -1816,7 +1854,7 @@ render=function()
             local height=math.min(max_height,math.max(subtitles and 236 or 0,(subtitles and 72 or 65)+step*math.max(1,count)+(pages and 36 or 0)))
             local top=bottom-height
             local left=l+18
-            panel(l,top)
+            panel(l,top,nil,pages)
             if subtitles then
                 local mid=l+math.min(187,math.floor((right-l)*.46))
                 rect(mid,top+18,mid+1,bottom-18,"524045")
@@ -1872,11 +1910,31 @@ render=function()
     publish()
 end
 mp.register_script_message("nen-pointer",function(phase,nx,ny)
+    if phase=="cancel-scroll" then
+        if session.pan then session.pan=nil;render() end
+        return
+    end
     local w,h=mp.get_osd_size()
     if not w or w<2 or h<2 then return end
     pointer_x,pointer_y=tonumber(nx),tonumber(ny)
     local x,y=pointer_x*w,pointer_y*h
     activity=mp.get_time()
+    if session.pan then
+        local pan=session.pan
+        pan.dy=y-pan.y
+        pan.moved=pan.moved or math.abs(pan.dy)>8
+        if phase~="move" then
+            if phase~="middle-up" or pan.moved then session.pan=nil end
+            render();return
+        end
+    elseif phase=="middle-down" then
+        if menu and not drag and not numeric then
+            session.focus,tools.keyboard=false,false
+            session.pan={x=x,y=y,dy=0,time=activity,amount=0}
+            render()
+        end
+        return
+    elseif phase=="middle-up" then return end
     -- Coalesce high-frequency pointer movement into one draw per frame.
     -- Button transitions and drag endpoints must always run immediately.
     if phase=="move" or phase=="down" or phase=="context" then
@@ -1927,6 +1985,7 @@ local function cancel_scrub()
     return true
 end
 mp.add_forced_key_binding("ESC","nen-back",function()
+    if session.pan then session.pan=nil;render();return end
     if cancel_scrub() then return end
     if menu then close_panel() else action("back") end
 end)
@@ -2020,6 +2079,10 @@ function session.navigate(key)
 end
 
 local function player_key(key,raw)
+    if session.pan then
+        session.pan=nil
+        if key=="escape" then render();return end
+    end
     if key=="escape" and cancel_scrub() then return end
     if key=="backspace" and not menu and not drag and tools.return_to and mp.get_time()<tools.return_until then
         tools.back()

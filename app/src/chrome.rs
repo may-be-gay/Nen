@@ -1,10 +1,24 @@
 use super::*;
 use egui::{Align, Align2, FontFamily, FontId, Pos2, Rect, StrokeKind, vec2};
 
-pub(super) fn vertical_scroll() -> egui::ScrollArea {
-    use egui::scroll_area::ScrollSource;
-    egui::ScrollArea::vertical().scroll_source(ScrollSource::MOUSE_WHEEL | ScrollSource::SCROLL_BAR)
+const ICON_ATLAS: &str = "icon atlas";
+
+pub(super) fn clear_profile_data(ctx: &Context) {
+    // Keep only the bundled artwork. Clear text undo, selection and scroll state.
+    if let Some(scroll) = ctx.plugin_opt::<super::scroll::AutoScroll>() {
+        *scroll.lock() = Default::default();
+    }
+    ctx.data_mut(|data| {
+        let id = egui::Id::new(ICON_ATLAS);
+        let atlas = data.get_temp::<egui::TextureHandle>(id);
+        data.clear();
+        if let Some(atlas) = atlas {
+            data.insert_temp(id, atlas);
+        }
+    });
 }
+
+pub(super) use super::scroll::vertical_scroll;
 
 // Match CSS ease, cubic-bezier(.25,.1,.25,1). First solve for time,
 // then evaluate progress on the same curve.
@@ -84,7 +98,7 @@ pub(super) fn fonts(ctx: &Context) {
         .insert(FontFamily::Name("heading".into()), bold);
     ctx.set_fonts(defs);
     let texture = icon_atlas(ctx, "Nen icons", include_bytes!("ui-icons.png"));
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("icon atlas"), texture));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(ICON_ATLAS), texture));
 }
 
 // Each cell contains a monochrome 48px icon. The renderer applies the theme colour.
@@ -590,6 +604,43 @@ pub(super) fn icon(ui: &Ui, key: &str, c: Pos2, color: Color32) {
         ));
     };
     match key {
+        "Settings" | "App" => {
+            for side in [-1., 1.] {
+                let knob = c + vec2(2.25 * side, 3.75 * side);
+                p.hline((c.x - 6.)..=(c.x + 6.), knob.y, (1.25, color));
+                p.circle_filled(knob, 2.5, color);
+            }
+        }
+        "Hide filler" | "Show filler" => {
+            line(&[
+                (-7., -5.5),
+                (7., -5.5),
+                (1.5, 1.),
+                (1.5, 5.),
+                (-1.5, 6.5),
+                (-1.5, 1.),
+                (-7., -5.5),
+            ]);
+            if key == "Show filler" {
+                line(&[(-7., -7.), (7., 7.)]);
+            }
+        }
+        "Refresh" => {
+            // Keep the two arrows apart even at the smallest menu scale.
+            for s in [-1., 1.] {
+                let at = |x: f32, y: f32| c + vec2(s * x, s * y);
+                p.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    [at(-6.4, -1.8), at(-4.5, -7.7), at(2., -8.3), at(6.4, -2.2)],
+                    false,
+                    Color32::TRANSPARENT,
+                    pen,
+                ));
+                p.add(egui::Shape::line(
+                    vec![at(6.4, -6.3), at(6.4, -2.2), at(2.3, -2.2)],
+                    pen,
+                ));
+            }
+        }
         "Add" => {
             line(&[(-5.5, 0.), (5.5, 0.)]);
             line(&[(0., -5.5), (0., 5.5)]);
@@ -604,13 +655,10 @@ pub(super) fn icon(ui: &Ui, key: &str, c: Pos2, color: Color32) {
             line(&[(-3., -3.5), (3.5, -3.5), (3.5, 3.)]);
         }
         "Compare" => {
-            for x in [-4.5, 4.5] {
-                p.rect_stroke(
-                    Rect::from_center_size(c + vec2(x, 0.), vec2(6., 12.)),
-                    1.5,
-                    pen,
-                    StrokeKind::Middle,
-                );
+            for (x, height) in [(-4.5, 4.), (4.5, 8.)] {
+                let bar = Rect::from_center_size(c + vec2(x, 0.), vec2(6., 12.));
+                p.rect_filled(bar.with_min_y(bar.bottom() - height), 1., color);
+                p.rect_stroke(bar, 1.5, pen, StrokeKind::Middle);
             }
         }
         "Copy" => {
@@ -876,13 +924,11 @@ fn atlas_or_control_icon(ui: &Ui, key: &str, c: Pos2, color: Color32) {
         "Close" => 8,
         "Previous" => 9,
         "Next" => 10,
-        "Refresh" => 11,
         "Home" => 12,
         "Lists" => 13,
         "Help" | "FAQ" => 14,
         "Changelog" => 15,
         "Browse" => 16,
-        "Settings" | "App" => 17,
         "Local files" => 18,
         "Bookmark" => 19,
         "Saved" => 20,
@@ -892,7 +938,7 @@ fn atlas_or_control_icon(ui: &Ui, key: &str, c: Pos2, color: Color32) {
     };
     if let Some(atlas) = ui
         .ctx()
-        .data(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("icon atlas")))
+        .data(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new(ICON_ATLAS)))
     {
         let count = atlas.size()[0] as f32 / 48.;
         let uv = Rect::from_min_max(
@@ -944,7 +990,7 @@ pub(super) fn input(edit: egui::TextEdit<'_>) -> impl egui::Widget + '_ {
         response
     }
 }
-pub(super) fn edit_pencil(ui: &Ui, cover: &egui::Response, opacity: f32) -> bool {
+pub(super) fn poster_edit(ui: &Ui, cover: &egui::Response, opacity: f32) -> bool {
     if opacity <= 0. {
         return false;
     }
@@ -953,8 +999,9 @@ pub(super) fn edit_pencil(ui: &Ui, cover: &egui::Response, opacity: f32) -> bool
         .interact(rect, cover.id.with("edit"), egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("Edit");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Edit"));
     let mut painter = ui.painter().clone();
-    painter.set_opacity(opacity);
+    painter.multiply_opacity(opacity);
     painter.rect(
         rect,
         4.,
@@ -966,7 +1013,12 @@ pub(super) fn edit_pencil(ui: &Ui, cover: &egui::Response, opacity: f32) -> bool
         ui.visuals().window_stroke,
         StrokeKind::Inside,
     );
-    pencil_icon(&painter, rect.center(), ui.visuals().text_color());
+    icon(
+        ui,
+        "Settings",
+        rect.center(),
+        ui.visuals().text_color().gamma_multiply(opacity),
+    );
     response.clicked()
 }
 pub(super) fn square(ui: &mut Ui, key: &str, label: &str, enabled: bool) -> egui::Response {
@@ -983,22 +1035,33 @@ pub(super) fn square_sized(
         .add_enabled(
             enabled,
             egui::Button::new("")
-                .min_size(vec2(side, side))
-                .fill(Color32::TRANSPARENT)
-                .stroke(ui.visuals().widgets.inactive.bg_stroke),
+                .frame(false)
+                .small()
+                .min_size(vec2(side, side)),
         )
         .on_hover_text(label);
+    let enabled = r.enabled();
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    let hot = enabled && (r.hovered() || r.has_focus() || r.is_pointer_button_down_on());
+    let hot = enabled
+        && (r.hovered()
+            || r.has_focus()
+            || r.is_pointer_button_down_on()
+            || r.context_menu_opened());
     let hover = transition(ui.ctx(), r.id.with(("square", key)), hot, 0.14);
-    if hover > 0. && enabled {
-        ui.painter().rect_filled(
-            r.rect.shrink(1.),
-            4.,
-            ui.visuals().widgets.hovered.bg_fill.gamma_multiply(hover),
-        );
-    }
-    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = ui.visuals().widgets.hovered.bg_fill;
+    let mut stroke = ui.visuals().widgets.inactive.bg_stroke;
+    stroke.color = if enabled {
+        stroke.color.lerp_to_gamma(fill, hover)
+    } else {
+        stroke.color.gamma_multiply(0.45)
+    };
+    ui.painter().rect(
+        r.rect,
+        4.,
+        fill.gamma_multiply(hover),
+        stroke,
+        StrokeKind::Inside,
+    );
     icon(
         ui,
         key,
@@ -1013,7 +1076,11 @@ pub(super) fn square_sized(
             ui.visuals().weak_text_color().gamma_multiply(0.45)
         },
     );
-    r
+    if enabled {
+        r.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        r
+    }
 }
 
 fn nav(ui: &mut Ui, name: &str, active: bool) -> bool {
@@ -1419,7 +1486,12 @@ pub(super) fn select_value<'a, T: Copy + PartialEq>(
         ui.visuals().window_stroke,
         StrokeKind::Inside,
     );
-    let max_text = (rect.width() - 43.).max(1.);
+    let (inset, arrow, padding) = if rect.width() < 84. {
+        (7., 11., 28.)
+    } else {
+        (12., 18., 43.)
+    };
+    let max_text = (rect.width() - padding).max(1.);
     let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, fg);
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_text);
     let galley = ui.fonts_mut(|f| f.layout_job(job));
@@ -1427,11 +1499,11 @@ pub(super) fn select_value<'a, T: Copy + PartialEq>(
         button.clone().on_hover_text(text);
     }
     ui.painter().galley(
-        rect.left_center() + vec2(12., -galley.size().y * 0.5),
+        rect.left_center() + vec2(inset, -galley.size().y * 0.5),
         galley,
         fg,
     );
-    chevron(ui, id, rect.right_center() - vec2(18., 0.), open, fg);
+    chevron(ui, id, rect.right_center() - vec2(arrow, 0.), open, fg);
     if !open {
         return None;
     }
@@ -1490,15 +1562,19 @@ pub(super) fn select_value<'a, T: Copy + PartialEq>(
         .max(bounds.bottom() - rect.bottom())
         .clamp(66., 298.)
         - 18.; // Include the popup gap and frame so it fits above or below the field.
+    let menu_width = rect
+        .width()
+        .max(ui.spacing().combo_width)
+        .min(bounds.width());
     egui::Popup::from_response(&button)
         .id(id)
         .open_memory(None)
         .frame(frame)
         .gap(4.5)
         .layout(egui::Layout::top_down(Align::Min))
-        .width(rect.width())
+        .width(menu_width)
         .show(|ui| {
-            ui.set_width((rect.width() - 12.).max(1.));
+            ui.set_width((menu_width - 12.).max(1.));
             ui.spacing_mut().item_spacing.y = 0.;
             ui.spacing_mut().scroll.bar_width = 6.;
             vertical_scroll().max_height(max_height).show(ui, |ui| {

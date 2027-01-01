@@ -447,13 +447,59 @@ impl Updates {
             ..Default::default()
         }
     }
-    pub(super) fn build_label(&self) -> String {
+    pub(super) fn build_footer(&self, ui: &Ui, origin: egui::Pos2) {
         let local = !self
             .current
             .as_ref()
             .is_some_and(|m| m["run"].as_u64().is_some_and(|v| v > 0));
+        let font = FontId::proportional(11.5);
+        let muted = ui.visuals().weak_text_color();
         let short = COMMIT.get(..7).unwrap_or("dev");
-        format!("Nen · Build {short}{}", if local { " (local)" } else { "" })
+        let suffix = if local { " (local)" } else { "" };
+        let label = ui.painter().layout_no_wrap(
+            format!("Nen · Build {short}{suffix}"),
+            font.clone(),
+            muted,
+        );
+        let rect = Align2::LEFT_CENTER.anchor_size(origin, label.size());
+        if COMMIT.is_empty() {
+            ui.painter().galley(rect.min, label, muted);
+            return;
+        }
+        let id = ui.id().with("copy-build");
+        let button = ui
+            .interact(rect.expand(4.), id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        button.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.text())
+        });
+        let now = ui.input(|i| i.time);
+        if button.clicked() {
+            let (value, message) = if ui.input(|i| i.modifiers.shift) {
+                (COMMIT, "Commit copied")
+            } else {
+                (short, "Build ID copied")
+            };
+            ui.ctx().copy_text(value.to_owned());
+            ui.data_mut(|d| d.insert_temp(id, (now + 1.5, message)));
+        }
+        let fg = ui.visuals().text_color();
+        if let Some((until, message)) = ui.data(|d| d.get_temp::<(f64, &'static str)>(id))
+            && until > now
+        {
+            ui.painter()
+                .text(origin, Align2::LEFT_CENTER, message, font, fg);
+            ui.ctx().request_repaint_after_secs((until - now) as f32);
+            return;
+        }
+        let color = if button.hovered() || button.has_focus() {
+            fg
+        } else {
+            muted
+        };
+        ui.painter()
+            .galley_with_override_text_color(rect.min, label, color);
+        button.on_hover_text("Copy build ID\nShift+click for full hash");
     }
     fn start(&mut self, root: PathBuf, automatic: bool) {
         if self.task.is_some() || self.ready.is_some() {

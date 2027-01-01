@@ -173,7 +173,6 @@ impl App {
         } else {
             187.
         };
-        let guide_below = ui.available_width() < poster_width + 150.;
         let (rect, back) = ui.allocate_exact_size(vec2(52., 32.), Sense::click());
         let color = if back.hovered() || back.has_focus() {
             ui.visuals().text_color()
@@ -213,21 +212,13 @@ impl App {
                 let cover = self.cover(ui, &a, vec2(poster_width, (poster_width * 1.5).round()));
                 self.card_menu(&cover, &a, "");
                 ui.add_space(8.);
-                ui.horizontal_wrapped(|ui| {
-                    let trailer = !a.trailer.is_empty()
-                        && a.trailer
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                ui.horizontal(|ui| {
                     let settings = !self.lib.private && a.id != 0;
-                    let count = 2.
-                        + f32::from(!self.lib.private)
-                        + f32::from(settings)
-                        + f32::from(trailer);
-                    let gap = ((poster_width - 33. * count) / (count - 1.))
+                    let count = 3. + f32::from(settings);
+                    let side = ((poster_width - 3. * (count - 1.)) / count)
                         .floor()
-                        .clamp(4., 7.);
-                    let side = ((poster_width + gap) / count - gap).floor().clamp(25., 33.);
-                    ui.spacing_mut().item_spacing.x = gap;
+                        .min(33.);
+                    ui.spacing_mut().item_spacing.x = (poster_width - side * count) / (count - 1.);
                     let button =
                         |ui: &mut Ui, key, label| chrome::square_sized(ui, key, label, true, side);
                     let entry = self.lib.entries.get(&a.id);
@@ -255,22 +246,10 @@ impl App {
                             .favorite_changed(a.id, !favorite, self.lib.private);
                         self.dirty = true;
                     }
-                    if !self.lib.private && button(ui, "Note", "Personal note").clicked() {
-                        self.open_note(&a, 0);
-                    }
                     if settings && button(ui, "Settings", "Anime settings").clicked() {
                         self.open_anime_settings(&a);
                     }
-                    if trailer {
-                        let trailer = button(ui, "Player", "View trailer");
-                        self.card_menu(&trailer, &a, "");
-                        if trailer.clicked() {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
-                                "https://www.youtube.com/watch?v={}",
-                                a.trailer
-                            )));
-                        }
-                    }
+                    self.title_options(ui, &a, side);
                 });
             });
             ui.vertical(|ui| {
@@ -351,36 +330,22 @@ impl App {
                 if !text.is_empty() {
                     ui.label(galley);
                 }
-                let show_toggle = hide_synopsis || truncated || self.description_open;
-                let inline_order = show_toggle && !guide_below && ui.available_width() >= 445.;
-                if show_toggle {
+                if hide_synopsis || truncated || self.description_open {
                     ui.add_space(6.);
                     let (collapsed, expanded) = if hide_synopsis {
                         ("Show synopsis", "Hide synopsis")
                     } else {
                         ("Show more", "Show less")
                     };
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 15.;
-                        if chrome::disclosure(ui, collapsed, expanded, self.description_open) {
-                            self.description_open = !self.description_open;
-                        }
-                        if inline_order {
-                            self.title_links(ui, &a);
-                        }
-                    });
+                    if chrome::disclosure(ui, collapsed, expanded, self.description_open) {
+                        self.description_open = !self.description_open;
+                    }
                 }
                 ui.add_space(14.);
                 ui.label(RichText::new(a.genres.join(" / ")).weak().size(10.));
-                if !guide_below && !inline_order {
-                    self.title_links(ui, &a);
-                }
             });
         });
 
-        if guide_below {
-            self.title_links(ui, &a);
-        }
         ui.add_space(if narrow { 50. } else { 39. });
         let edition = edits::name(a.id);
         let tv_arcs = edition.is_some() && !self.edition.shown && a.row_count() > 0;
@@ -394,21 +359,7 @@ impl App {
             // An explicit jump from an edited episode takes priority.
             self.watch_order.arc = None;
         }
-        let batch = self.offers_batch(&a);
         let width = ui.available_width();
-        let show_filter = !self.edition.shown
-            && !a.original
-            && (self.episode_data.labels.has_filler()
-                || self.episode_data.rows.values().any(|row| row.filler));
-        // Keep the edition tabs in the same place when switching versions.
-        // Move downloads up first so the arc, sort and filler controls stay together.
-        let separate_batch = batch && width < if edition.is_some() { 615. } else { 510. };
-        let edition_width = if a.id == edits::BLEACH { 895. } else { 825. };
-        let stack_controls = separate_batch
-            || (edition.is_some() && width < edition_width)
-            || (show_filter && width < 355.);
-        let compact_selector = edition.is_some() && width < 466.;
-        let split_filters = show_filter && tv_arcs && width < 355.;
         if a.row_count() == 0 && edition.is_none() {
             ui.weak(if a.format.is_empty() {
                 "Loading series…"
@@ -417,84 +368,35 @@ impl App {
             });
         } else {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().button_padding = vec2(14., 8.);
-                ui.spacing_mut().item_spacing = vec2(7., 11.);
+                let tight = edition.is_some() && width < 530.;
+                ui.spacing_mut().item_spacing = vec2(if tight { 4. } else { 7. }, 6.);
+                let film = a.format == "MOVIE";
                 ui.add_sized(
-                    vec2(if a.format == "MOVIE" { 42. } else { 80. }, 36.),
-                    egui::Label::new(
-                        RichText::new(if a.format == "MOVIE" {
-                            "Film"
+                    vec2(
+                        if film {
+                            42.
+                        } else if tight {
+                            70.
                         } else {
-                            "Episodes"
-                        })
-                        .font(chrome::bold(21.))
-                        .extra_letter_spacing(-0.5),
+                            80.
+                        },
+                        36.,
+                    ),
+                    egui::Label::new(
+                        RichText::new(if film { "Film" } else { "Episodes" })
+                            .font(chrome::bold(if tight { 18. } else { 21. }))
+                            .extra_letter_spacing(-0.5),
                     )
                     .extend(),
                 );
-                if !compact_selector && let Some(name) = edition {
-                    ui.add_space(12.);
+                if let Some(name) = edition {
+                    if !tight {
+                        ui.add_space(12.);
+                    }
                     self.edition_selector(ui, &a, name);
                 }
-                if stack_controls {
-                    if separate_batch {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            self.batch_button(ui, &a);
-                        });
-                    }
-                    ui.end_row();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if episode_toggle(ui, self.episodes_open) {
-                        self.episodes_open = !self.episodes_open;
-                    }
-                    if show_filter && !split_filters {
-                        self.filler_filter(ui);
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(if self.descending {
-                                "Descending"
-                            } else {
-                                "Ascending"
-                            })
-                            .min_size(vec2(89., 36.)),
-                        )
-                        .clicked()
-                    {
-                        self.descending = !self.descending;
-                        self.episode_data.scroll_to = None;
-                    }
-                    if self.edition.shown {
-                        self.arc_selector(ui, a.id, if separate_batch { 0. } else { 137. });
-                    } else if tv_arcs {
-                        self.tv_arc_selector(
-                            ui,
-                            &a,
-                            if batch && !separate_batch { 157. } else { 0. },
-                        );
-                    }
-                    if batch && !separate_batch {
-                        self.batch_button(ui, &a);
-                    }
-                });
+                self.episode_controls(ui, &a);
             });
-            if compact_selector {
-                ui.add_space(5.);
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(name) = edition {
-                        self.edition_selector(ui, &a, name);
-                    }
-                    if split_filters {
-                        if ui.available_width() < 100. {
-                            ui.end_row();
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            self.filler_filter(ui);
-                        });
-                    }
-                });
-            }
             ui.add_space(12.);
             ui.painter().hline(
                 ui.available_rect_before_wrap().x_range(),
@@ -524,6 +426,7 @@ impl App {
                 self.episode_rows(ui, &a, open);
             }
         }
+        let card_size = vec2(ui.available_width().min(256.), 91.);
         for (direct, heading) in [(true, "Related Titles"), (false, "Other titles")] {
             let mut edges: Vec<_> = a
                 .related
@@ -548,12 +451,17 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(11., 11.);
                 for (kind, other) in edges {
-                    let cover = !other.cover.is_empty()
+                    let (rect, resp) = ui.allocate_exact_size(card_size, Sense::click());
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    self.card_menu(&resp, other, "");
+                    let cover = rect.width() >= 155.
+                        && !other.cover.is_empty()
                         && !self.failed.contains(&other.id)
                         && (kind == "PREQUEL" || self.order_art_visible(other.id));
                     let inset = if cover { 55. } else { 0. };
-                    let width = ui.max_rect().width().min(256.);
-                    let text_width = (width - inset - 34.).max(1.);
+                    let text_width = (rect.width() - inset - 34.).max(1.);
                     let caption = format!(
                         "{} · {}",
                         kind.replace('_', " "),
@@ -566,20 +474,24 @@ impl App {
                         text_width,
                     );
                     job.sections[0].format.extra_letter_spacing = 0.55;
-                    let label = ui.fonts_mut(|fonts| fonts.layout_job(job));
-                    let title = ui.painter().layout(
+                    job.wrap.max_rows = 1;
+                    let label = ui.painter().layout_job(job);
+                    let mut job = egui::text::LayoutJob::simple(
                         other.title.clone(),
                         FontId::proportional(13.),
                         ui.visuals().text_color(),
                         text_width,
                     );
-                    let text_height = label.size().y + 7. + title.size().y;
-                    let height = text_height.max(if cover { 64. } else { 0. }) + 27.;
-                    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-                    if !ui.is_rect_visible(rect) {
-                        continue;
+                    job.sections[0].format.line_height = Some(16.);
+                    job.wrap.max_rows = 3;
+                    let title = ui.painter().layout_job(job);
+                    if label.elided || title.elided || title.size().x > text_width {
+                        resp.clone()
+                            .on_hover_text(format!("{}\n{}", other.title, label.text()));
                     }
-                    self.card_menu(&resp, other, "");
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &other.title)
+                    });
                     let fill = if resp.hovered() || resp.has_focus() {
                         ui.visuals().widgets.hovered.bg_fill
                     } else {
@@ -603,12 +515,12 @@ impl App {
                             1.,
                         );
                     }
+                    let text_height = label.size().y + 7. + title.size().y;
                     let origin = rect.left_center() + vec2(17. + inset, -text_height * 0.5);
                     let text_top = origin + vec2(0., label.size().y + 7.);
-                    ui.painter()
-                        .galley(origin, label, ui.visuals().weak_text_color());
-                    ui.painter()
-                        .galley(text_top, title, ui.visuals().text_color());
+                    let painter = ui.painter().with_clip_rect(rect.shrink(8.));
+                    painter.galley(origin, label, ui.visuals().weak_text_color());
+                    painter.galley(text_top, title, ui.visuals().text_color());
                     if resp
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
@@ -693,20 +605,111 @@ impl App {
         self.episode_preview(ui, rect, id, &url, watched);
     }
 
-    fn filler_filter(&mut self, ui: &mut Ui) {
-        if ui
-            .add(
-                egui::Button::new(if self.hide_filler {
+    fn episode_controls(&mut self, ui: &mut Ui, a: &Arc<Anime>) {
+        let filter = !self.edition.shown
+            && !a.original
+            && (self.episode_data.labels.has_filler()
+                || self.episode_data.rows.values().any(|row| row.filler));
+        let arcs = self.edition.shown || (edits::name(a.id).is_some() && a.row_count() > 0);
+        let batch = self.offers_batch(a);
+        let buttons = 2. + f32::from(batch) + f32::from(filter);
+        let gaps = buttons - 1. + f32::from(arcs);
+        let required = |side, gap, arc| buttons * side + gaps * gap + f32::from(arcs) * arc;
+        // Measure the actual space left by the title and edition tabs. Only wrap
+        // when even the icon buttons and the shortest arc label cannot fit.
+        if ui.available_size_before_wrap().x < required(26., 4., 66.) {
+            ui.end_row();
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let width = ui.available_width();
+            let download = if self.edition.shown || self.tv_arc_bounds(a).is_some() {
+                127.
+            } else {
+                147.
+            };
+            let full = required(36., 7., 84.)
+                + (94. - 36.)
+                + f32::from(filter) * (84. - 36.)
+                + f32::from(batch) * (download - 36.);
+            let (side, gap, sort, filler) = if width >= full {
+                (36., 7., 94., 84.)
+            } else if width >= required(32., 5., 84.) {
+                (32., 5., 80., 72.)
+            } else {
+                (26., 4., 80., 72.)
+            };
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.spacing_mut().button_padding = vec2(6., 4.);
+            // Reserve one square per action, then spend the remaining width on labels.
+            let mut spare = width - required(side, gap, 84.);
+            let mut fit = |label_width: f32| {
+                if spare >= label_width - side {
+                    spare -= label_width - side;
+                    label_width
+                } else {
+                    side
+                }
+            };
+            let filter_width = if filter { fit(filler) } else { 0. };
+            let sort_width = fit(sort);
+            let download_width = if !batch {
+                0.
+            } else {
+                let full_width = fit(if side < 36. { download - 12. } else { download });
+                if full_width == side {
+                    fit(92.)
+                } else {
+                    full_width
+                }
+            };
+            if episode_toggle(ui, self.episodes_open, side) {
+                self.episodes_open = !self.episodes_open;
+            }
+            let action = |ui: &mut Ui, icon, label, width| {
+                if width == side {
+                    return chrome::square_sized(ui, icon, label, true, side).clicked();
+                }
+                let size = if side < 36. { 12. } else { 13. };
+                ui.add(
+                    egui::Button::new(RichText::new(label).size(size)).min_size(vec2(width, side)),
+                )
+                .clicked()
+            };
+            if filter {
+                let label = if self.hide_filler {
                     "Show filler"
                 } else {
                     "Hide filler"
-                })
-                .min_size(vec2(84., 36.)),
-            )
-            .clicked()
-        {
-            self.hide_filler = !self.hide_filler;
-        }
+                };
+                if action(ui, label, label, filter_width) {
+                    self.hide_filler = !self.hide_filler;
+                }
+            }
+            let (icon, label) = if self.descending {
+                ("Queue down", "Descending")
+            } else {
+                ("Queue up", "Ascending")
+            };
+            if action(ui, icon, label, sort_width) {
+                self.descending = !self.descending;
+                self.episode_data.scroll_to = None;
+            }
+            if arcs {
+                ui.spacing_mut().combo_width = 230.;
+                let arc = vec2(
+                    (84. + spare).min(if self.edition.shown { 184. } else { 215. }),
+                    side,
+                );
+                if self.edition.shown {
+                    self.arc_selector(ui, a.id, arc);
+                } else {
+                    self.tv_arc_selector(ui, a, arc);
+                }
+            }
+            if batch {
+                self.batch_button(ui, a, vec2(download_width, side));
+            }
+        });
     }
 
     pub(super) fn episode_badge(
@@ -1443,8 +1446,8 @@ fn source_tools(
     submit
 }
 
-fn episode_toggle(ui: &mut Ui, expanded: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(35., 36.), Sense::click());
+fn episode_toggle(ui: &mut Ui, expanded: bool, side: f32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
     let c = rect.center();
     let line = egui::Stroke::new(1.5_f32, ui.visuals().text_color());
     let fill = if response.hovered() || response.has_focus() {

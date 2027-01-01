@@ -533,33 +533,18 @@ impl App {
         }
     }
 
-    pub(super) fn follow_series(&mut self, ui: &mut Ui, a: &Anime) {
+    pub(super) fn follow_action(&self, a: &Anime) -> Option<(&'static str, &'static str, bool)> {
         if self.lib.private || !followable(&self.lib, a) {
-            return;
+            return None;
         }
-        let following = self.lib.interests.sequels.contains_key(&a.id);
-        let label = if following {
-            "Unfollow sequels"
+        if self.lib.interests.sequels.contains_key(&a.id) {
+            Some(("Mute bell", "Unfollow sequels", false))
         } else {
-            "Follow sequels"
-        };
-        let changed = if self.dialog == Some(Dialog::Panel(Panel::Series)) {
-            panels::action(
-                ui,
-                if following { "Mute bell" } else { "Bell" },
-                label,
-                false,
-            )
-            .clicked()
-        } else {
-            chrome::quiet_button(ui, label, false)
-        };
-        if changed {
-            self.set_following(a, !following);
+            Some(("Bell", "Follow sequels", true))
         }
     }
 
-    fn set_following(&mut self, a: &Anime, enabled: bool) {
+    pub(super) fn set_following(&mut self, a: &Anime, enabled: bool) {
         if self.lib.private || enabled && !followable(&self.lib, a) {
             return;
         }

@@ -572,7 +572,7 @@ impl Default for Library {
             skip_filler: Default::default(),
             watch_millis: Default::default(),
             title_millis: Default::default(),
-            cache_limit_gb: 0,
+            cache_limit_gb: 5,
             saved_downloads: Default::default(),
             download_folder: None,
             close_to_tray: false,

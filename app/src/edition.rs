@@ -68,7 +68,6 @@ pub(super) fn download_label(id: u64, source: usize) -> String {
 enum RowAction {
     Watched(bool),
     Compare,
-    Share,
     Note,
     Download(usize),
     Queue(personal::QueueAction),
@@ -132,7 +131,6 @@ fn download_menu(
         }
         if !app.lib.private {
             more.add(RowAction::Note, "Note", "Personal note");
-            more.add(RowAction::Share, "Share", "Recommend");
         }
         menu.divide();
         menu.panel("More", "More", more);
@@ -559,27 +557,23 @@ impl App {
         self.open_dialog(Dialog::Panel(Panel::Cuts));
     }
 
-    pub(super) fn arc_selector(&mut self, ui: &mut Ui, id: u64, reserve: f32) {
+    pub(super) fn arc_selector(&mut self, ui: &mut Ui, id: u64, size: Vec2) {
         let arcs =
             std::iter::once((None, "All arcs")).chain(edits::arcs(id).map(|arc| (Some(arc), arc)));
-        ui.allocate_ui_with_layout(
-            vec2((ui.available_width() - reserve).clamp(72., 184.), 36.),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                if let Some(arc) = chrome::select_value(
-                    ui,
-                    "Arc",
-                    self.edition.arc.unwrap_or("All arcs"),
-                    FontId::proportional(12.),
-                    36.,
-                    arcs,
-                    self.edition.arc,
-                ) {
-                    self.edition.arc = arc;
-                    self.edition.scroll_to = None;
-                }
-            },
-        );
+        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+            if let Some(arc) = chrome::select_value(
+                ui,
+                "Arc",
+                self.edition.arc.unwrap_or("All arcs"),
+                FontId::proportional(12.),
+                size.y,
+                arcs,
+                self.edition.arc,
+            ) {
+                self.edition.arc = arc;
+                self.edition.scroll_to = None;
+            }
+        });
     }
 
     pub(super) fn edit_key(url: &str) -> u64 {
@@ -718,7 +712,6 @@ impl App {
                         self.edition.comparison = Comparison::Edit(listing);
                         self.open_dialog(Dialog::Panel(Panel::Cuts));
                     }
-                    Some(RowAction::Share) => self.recommend(a, None, Some(edit)),
                     Some(RowAction::Note) => self.open_edit_note(a, edit),
                     Some(RowAction::Download(source)) => self.download_edit(a.id, edit, source),
                     Some(RowAction::Queue(place)) => {

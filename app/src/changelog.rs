@@ -63,15 +63,6 @@ fn heading(iso: &str) -> String {
 impl App {
     pub(super) fn changelog_tab(&mut self, ui: &mut Ui) {
         let history = &self.changes;
-        let mut load = history.page == 0 && history.error.is_none();
-        if history.loading {
-            ui.weak("Loading commits…");
-        } else if let Some(message) = &history.error {
-            ui.weak(message);
-            load = ui.button("Try again").clicked();
-        } else if history.page > 0 && history.entries.is_empty() {
-            ui.label("No commits found.");
-        }
         for (index, day) in history
             .entries
             .chunk_by(|a, b| a.date == b.date)
@@ -141,16 +132,23 @@ impl App {
                     .on_hover_text(format!("View commits for {label} on GitHub"));
             }
         }
-        if history.more && history.error.is_none() {
-            ui.add_space(9.);
-            load = ui
-                .add_enabled(
-                    !history.loading,
-                    egui::Button::new("Load more").min_size(vec2(0., 36.)),
-                )
-                .clicked();
+        // Keep the current entries in place while fetching the next page.
+        if history.loading {
+            ui.weak(format!("{}  Loading", dialogs::loading_marker(ui.ctx())));
+            return;
         }
-        if load && !history.loading {
+        let load = if let Some(message) = &history.error {
+            ui.weak(message);
+            ui.button("Try again").clicked()
+        } else if history.page == 0 || history.more {
+            ui.next_widget_position().y < ui.clip_rect().bottom() + 180.
+        } else {
+            if history.entries.is_empty() {
+                ui.label("No commits found.");
+            }
+            false
+        };
+        if load {
             let page = history.page + 1;
             self.changes.loading = true;
             self.work(ui.ctx(), move || Msg::Changes(catalog::changelog(page)));

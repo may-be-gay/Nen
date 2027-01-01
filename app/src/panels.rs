@@ -458,19 +458,58 @@ impl App {
             Panel::Advisory => self.advisory_panel(ui),
         }
     }
-    pub(super) fn title_links(&mut self, ui: &mut Ui, a: &Anime) {
-        let mut row = |ui: &mut Ui| {
-            ui.spacing_mut().item_spacing.x = 15.;
-            self.series_link(ui, a);
-            self.order_link(ui, a);
-            if a.id != 0 && !a.adult && chrome::quiet_button(ui, "Cast and extras", true) {
-                self.show_credits(ui.ctx(), a);
-            }
-        };
-        if ui.layout().is_vertical() {
-            ui.horizontal_wrapped(&mut row);
+    pub(super) fn title_options(&mut self, ui: &mut Ui, a: &Anime, side: f32) {
+        #[derive(Clone, Copy)]
+        enum Action {
+            Series,
+            Order,
+            Follow(bool),
+            Credits,
+            Trailer,
+        }
+        let guide = self.has_watch_order(a);
+        let follow = if !guide && a.is_series() {
+            self.follow_action(a)
         } else {
-            row(ui);
+            None
+        };
+        let credits = a.id != 0 && !a.adult;
+        let trailer = !a.trailer.is_empty()
+            && a.trailer
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let enabled = guide || follow.is_some() || credits || trailer;
+        let button = chrome::square_sized(ui, "More", "More options", enabled, side);
+        if !button.clicked() && !button.context_menu_opened() {
+            return;
+        }
+        let mut menu = Menu::new();
+        if guide {
+            menu.add(Action::Series, "Smart lists", "Series");
+            menu.add(Action::Order, "Lists", "Watch order");
+        } else if let Some((icon, label, follow)) = follow {
+            menu.add(Action::Follow(follow), icon, label);
+        }
+        if credits {
+            menu.add(Action::Credits, "Watch together", "Cast and extras");
+        }
+        if trailer {
+            menu.divide();
+            menu.add(Action::Trailer, "Player", "View trailer");
+        }
+        let popup = egui::Popup::menu(&button)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(5.);
+        match menu.show(popup, None) {
+            Some(Action::Series) => self.open_series(),
+            Some(Action::Order) => self.open_watch_order(),
+            Some(Action::Follow(follow)) => self.set_following(a, follow),
+            Some(Action::Credits) => self.show_credits(ui.ctx(), a),
+            Some(Action::Trailer) => ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                "https://www.youtube.com/watch?v={}",
+                a.trailer
+            ))),
+            None => {}
         }
     }
 }

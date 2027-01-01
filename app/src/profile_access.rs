@@ -424,7 +424,7 @@ impl App {
             self.refresh_home(ctx);
             self.notice = "Guest session · Leave in Settings".into();
         }
-        ctx.memory_mut(|m| m.data.clear());
+        chrome::clear_profile_data(ctx);
         ctx.request_repaint();
         Ok(())
     }

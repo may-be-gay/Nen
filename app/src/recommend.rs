@@ -170,22 +170,6 @@ impl Link {
 }
 
 impl App {
-    pub(in crate::app) fn recommend(
-        &mut self,
-        a: &Anime,
-        episode: Option<u32>,
-        edit: Option<&Edit>,
-    ) {
-        self.compose_share(
-            a,
-            Link {
-                id: a.id,
-                episode,
-                edit: edit.map(|e| e.id.clone()),
-                ..Default::default()
-            },
-        );
-    }
     fn compose_share(&mut self, a: &Anime, link: Link) {
         if self.lib.private {
             return;

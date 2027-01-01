@@ -2,7 +2,7 @@
 use super::*;
 #[path = "watch_statistics.rs"]
 mod watch_statistics;
-use crate::library::{Entry, PersonalNote};
+use crate::library::Entry;
 use egui::{Align2, FontId, RichText, Sense, vec2};
 
 // The number shown beside an edit can change with a catalog update.
@@ -299,21 +299,10 @@ impl App {
         if self.lib.private {
             return;
         }
-        let note = self
-            .lib
-            .notes
-            .get(&key)
-            .cloned()
-            .unwrap_or_else(|| PersonalNote {
-                title: anime.title.clone(),
-                adult: anime.adult,
-                ..Default::default()
-            });
         self.watch = watch::Action::Note {
             id: anime.id,
-            key,
             scope,
-            note,
+            draft: watch::NoteDraft::load(&self.lib, anime, key),
         };
         self.open_dialog(Dialog::Watch);
     }
@@ -684,9 +673,11 @@ impl App {
             if response.clicked() {
                 self.watch = watch::Action::Note {
                     id: *id,
-                    key: key.clone(),
                     scope: *scope,
-                    note: note.clone(),
+                    draft: watch::NoteDraft {
+                        key: key.clone(),
+                        note: note.clone(),
+                    },
                 };
                 self.open_dialog(Dialog::Watch);
             }

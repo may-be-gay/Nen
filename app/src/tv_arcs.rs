@@ -3,7 +3,7 @@
 //! One Piece uses the Crunchyroll arc ranges and one-piece.com/story.
 //! Bleach follows the 16 TV groups at aniplex.co.jp/bleach/dvd.
 use super::*;
-use egui::{FontId, vec2};
+use egui::FontId;
 
 // Each entry starts one episode after the preceding range. The last expands
 // with the catalog on a continuing series. Keep broadcast interruptions
@@ -142,7 +142,7 @@ impl App {
             .map(|(first, last, _)| (first, last))
     }
 
-    pub(in crate::app) fn tv_arc_selector(&mut self, ui: &mut Ui, a: &Anime, reserve: f32) {
+    pub(in crate::app) fn tv_arc_selector(&mut self, ui: &mut Ui, a: &Anime, size: Vec2) {
         let reveal = if self.lib.spoiler_protection && !completed(&self.lib, a.id) {
             self.lib
                 .entries
@@ -158,24 +158,20 @@ impl App {
             .iter()
             .find(|(n, _)| *n == view.arc)
             .map_or("All arcs", |(_, name)| name.as_str());
-        ui.allocate_ui_with_layout(
-            vec2((ui.available_width() - reserve).clamp(90., 215.), 36.),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                if let Some(arc) = chrome::select_value(
-                    ui,
-                    "TV arc",
-                    selected,
-                    FontId::proportional(12.),
-                    36.,
-                    choices.iter().map(|(n, label)| (*n, label.as_str())),
-                    view.arc,
-                ) {
-                    view.arc = arc;
-                    self.episode_data.scroll_to = None;
-                    self.episodes_open = true;
-                }
-            },
-        );
+        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+            if let Some(arc) = chrome::select_value(
+                ui,
+                "TV arc",
+                selected,
+                FontId::proportional(12.),
+                size.y,
+                choices.iter().map(|(n, label)| (*n, label.as_str())),
+                view.arc,
+            ) {
+                view.arc = arc;
+                self.episode_data.scroll_to = None;
+                self.episodes_open = true;
+            }
+        });
     }
 }

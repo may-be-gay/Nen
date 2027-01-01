@@ -5,7 +5,9 @@ use std::{cell::Cell, ptr::null_mut, sync::mpsc::Sender};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     UI::{
-        Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus},
+        Input::KeyboardAndMouse::{
+            ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+        },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -18,11 +20,20 @@ struct VideoInput {
     typing: Cell<bool>,
     high_surrogate: Cell<Option<u16>>,
     episode_menu: Cell<bool>,
+    middle_scroll: Cell<bool>,
     boosting: Cell<bool>,
     commands: Sender<Value>,
     keys: std::collections::BTreeMap<u16, &'static str>,
 }
 impl VideoInput {
+    fn cancel_scroll(&self) {
+        if self.middle_scroll.replace(false) {
+            let _ = self
+                .commands
+                .send(json!(["script-message", "nen-pointer", "cancel-scroll"]));
+        }
+    }
+
     fn character(&self, unit: u16) -> Option<char> {
         let lead = self.high_surrogate.take();
         match unit {
@@ -57,6 +68,12 @@ unsafe extern "system" fn video_input(
     data: usize,
 ) -> isize {
     let input = unsafe { &*(data as *const VideoInput) };
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    if matches!(msg, WM_MOUSELEAVE | WM_CANCELMODE | WM_KILLFOCUS)
+        || (msg == WM_ACTIVATEAPP && wp == 0)
+    {
+        input.cancel_scroll();
+    }
     if msg == WM_KILLFOCUS {
         input.high_surrogate.set(None);
     }
@@ -74,7 +91,8 @@ unsafe extern "system" fn video_input(
         }
     } else if input.ready.get() {
         let command = match msg {
-            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_MBUTTONUP => {
                 let r = input.bounds.get();
                 let x = (lp as i16 as i32 - r.left) as f64 / (r.right - r.left) as f64;
                 let y = ((lp >> 16) as i16 as i32 - r.top) as f64 / (r.bottom - r.top) as f64;
@@ -82,9 +100,27 @@ unsafe extern "system" fn video_input(
                     && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() }
                         != hwnd
                 {
+                    input.cancel_scroll();
                     return unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
                 }
                 let phase = match msg {
+                    WM_MBUTTONDOWN | WM_MBUTTONDBLCLK if input.episode_menu.get() => {
+                        // The embedded player consumes movement before the window library
+                        // sees it. Ask Windows to notify us when the pointer leaves.
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        unsafe { TrackMouseEvent(&mut track) };
+                        input.middle_scroll.set(true);
+                        "middle-down"
+                    }
+                    WM_MBUTTONUP if input.middle_scroll.get() => "middle-up",
+                    WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_MBUTTONUP => {
+                        return unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
+                    }
                     WM_LBUTTONDOWN => {
                         unsafe {
                             SetFocus(hwnd);
@@ -252,6 +288,7 @@ impl VideoHost {
             typing: Cell::new(false),
             high_surrogate: Cell::new(None),
             episode_menu: Cell::new(false),
+            middle_scroll: Cell::new(false),
             boosting: Cell::new(false),
             commands,
             keys: settings.keymap(),
@@ -280,6 +317,7 @@ impl VideoHost {
     }
     // Stop forwarding input immediately, even if the mouse is still down.
     pub fn suspend_input(&self) {
+        self.input.cancel_scroll();
         self.input.release_boost();
         self.input.ready.set(false);
         self.input.keyboard.set(false);
@@ -304,6 +342,9 @@ impl VideoHost {
     ) {
         if !keyboard || !ready {
             self.input.release_boost();
+        }
+        if !episode_menu || !ready {
+            self.input.cancel_scroll();
         }
         self.input.episode_menu.set(episode_menu);
         self.input.keyboard.set(keyboard);

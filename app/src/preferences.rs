@@ -461,40 +461,8 @@ impl App {
     }
     pub(super) fn series_preferences(&mut self, ui: &mut Ui, id: u64, series: bool, filler: bool) {
         let mut audio = self.lib.anime_audio(id).map(str::to_owned);
-        let local = self.lib.anime_choices(id);
-        let can_reset = local.is_some()
-            || audio.is_some()
-            || self.lib.skip_filler.contains(&id)
-            || (id == edits::ONE_PIECE && !self.lib.player.one_pace.is_default());
-        let mut settings = local.cloned().unwrap_or_default();
+        let mut settings = self.lib.anime_choices(id).cloned().unwrap_or_default();
         ui.spacing_mut().item_spacing = vec2(16., 6.);
-        let reset = ui
-            .horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.;
-                for tab in ["Playback", "Subtitles"] {
-                    if chrome::tab(ui, tab, self.tab == tab) {
-                        self.tab = tab;
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let reset = ui.add_enabled_ui(can_reset, |ui| {
-                        chrome::quiet_button(ui, "Reset to defaults", false)
-                    });
-                    reset
-                        .response
-                        .on_hover_text("Reset only this anime to your player defaults.");
-                    reset.inner
-                })
-                .inner
-            })
-            .inner;
-        if reset {
-            self.lib.reset_anime_choices(id);
-            self.dirty = true;
-            settings = Choices::default();
-            audio = None;
-        }
-        ui.add_space(7.);
         let changed = if self.tab == "Subtitles" {
             self.anime_subtitles(ui, &mut settings)
         } else {

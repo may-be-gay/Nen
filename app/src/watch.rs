@@ -1,5 +1,6 @@
 //! Watch records and custom lists. A favorite can exist without a watch record.
 use super::*;
+use crate::library::PersonalNote;
 use egui::{Key, Response, RichText, vec2};
 
 pub(super) fn episode_status<T: Copy>(menu: &mut Menu<T>, action: T, watched: bool) {
@@ -10,6 +11,8 @@ pub(super) fn episode_status<T: Copy>(menu: &mut Menu<T>, action: T, watched: bo
     }
 }
 
+const WATCH_STATUS: &str = "Watch status";
+const NOTES: &str = "Notes";
 const STATUS_LABELS: [(&str, &str); 6] = [
     ("CURRENT", "Watching"),
     ("REPEATING", "Rewatching"),
@@ -27,19 +30,15 @@ pub(super) enum Action {
         anime: Anime,
         status: String,
         progress: String,
+        initial_status: String,
+        initial_progress: u32,
+        note: Option<NoteDraft>,
     },
     Save(Anime),
     Note {
         id: u64,
-        key: String,
         scope: library_tools::NoteScope,
-        note: crate::library::PersonalNote,
-    },
-    Preferences {
-        id: u64,
-        title: String,
-        series: bool,
-        filler: bool,
+        draft: NoteDraft,
     },
     DeleteList(String),
     Mapping {
@@ -54,8 +53,7 @@ impl Action {
             Self::Rewatch => "Start a full rewatch?".into(),
             Self::Edit { anime, .. } => anime.title.clone(),
             Self::Save(_) => "Save".into(),
-            Self::Note { note, .. } => note.title.clone(),
-            Self::Preferences { title, .. } => title.clone(),
+            Self::Note { draft, .. } => draft.note.title.clone(),
             Self::DeleteList(name) => format!("Delete {name}?"),
             Self::Mapping { .. } => "Episode mapping".into(),
         }
@@ -65,13 +63,100 @@ impl Action {
             658.,
             match self {
                 Self::Rewatch | Self::DeleteList(_) => 190.,
-                Self::Edit { .. } => 350.,
+                Self::Edit { anime, .. } if anime.id == 0 => 350.,
+                Self::Edit { anime, .. } if anime.id == edits::ONE_PIECE => 406.,
+                Self::Edit { .. } => 378.,
                 Self::Save(_) => 326.,
                 Self::Note { .. } => 284.,
-                Self::Preferences { .. } => 378.,
                 Self::Mapping { .. } => 321.,
             },
         )
+    }
+}
+
+pub(super) struct NoteDraft {
+    pub(super) key: String,
+    pub(super) note: PersonalNote,
+}
+
+impl NoteDraft {
+    pub(super) fn load(lib: &Library, anime: &Anime, key: String) -> Self {
+        let note = lib
+            .notes
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| PersonalNote {
+                title: anime.title.clone(),
+                adult: anime.adult,
+                ..Default::default()
+            });
+        Self { key, note }
+    }
+
+    fn show(&mut self, ui: &mut Ui, profile: u32, lib: &mut Library, dirty: &mut bool) -> bool {
+        let hint = ui.visuals().text_color().gamma_multiply(0.58);
+        let id = ("personal note", profile, self.key.as_str());
+        // Scroll only the text so the field border and actions stay in place.
+        let style = ui.visuals().widgets.inactive;
+        let frame = egui::Frame::NONE
+            .fill(ui.visuals().text_edit_bg_color())
+            .stroke(style.bg_stroke)
+            .corner_radius(style.corner_radius)
+            .inner_margin(egui::Margin::symmetric(0, 6));
+        let height = (ui.available_height() - 54.).clamp(72., 240.) - frame.total_margin().sum().y;
+        let field = frame
+            .show(ui, |ui| {
+                let edit = egui::TextEdit::multiline(&mut self.note.text)
+                    .id_salt(id)
+                    .frame(false)
+                    .font(egui::FontId::proportional(13.))
+                    .min_size(vec2(0., height))
+                    .desired_rows(1)
+                    .char_limit(8000)
+                    .hint_text(RichText::new("Write a note").color(hint))
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(11, 3));
+                chrome::vertical_scroll()
+                    .id_salt(("scroll", id))
+                    .max_height(height)
+                    .show(ui, |ui| ui.add(edit))
+                    .inner
+            })
+            .inner;
+        if !egui::Popup::is_any_open(ui.ctx()) && ui.memory(|m| m.focused().is_none()) {
+            field.request_focus();
+        }
+        ui.add_space(16.);
+        let shortcut = field.has_focus()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
+        let existing = lib.notes.contains_key(&self.key);
+        let has_text = !self.note.text.trim().is_empty();
+        let (save, cancel, delete) = ui
+            .horizontal_wrapped(|ui| {
+                ui.spacing_mut().interact_size.y = 36.;
+                (
+                    ui.add_enabled(has_text, primary_button(ui, "Save note", 87.))
+                        .clicked(),
+                    ui.button("Cancel").clicked(),
+                    existing && ui.button("Delete note").clicked(),
+                )
+            })
+            .inner;
+        if cancel || lib.private {
+            return true;
+        }
+        if delete {
+            lib.notes.remove(&self.key);
+        } else if has_text && (save || shortcut) {
+            lib.notes.insert(
+                std::mem::take(&mut self.key),
+                std::mem::take(&mut self.note),
+            );
+        } else {
+            return false;
+        }
+        *dirty = true;
+        true
     }
 }
 
@@ -183,6 +268,39 @@ fn progress_limit(anime: &Anime) -> u32 {
     anime.episode_total().unwrap_or(100_000).min(100_000)
 }
 
+fn anime_tabs(ui: &mut Ui, tab: &mut &'static str, lib: &Library, id: u64) -> bool {
+    let reset = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6., 6.);
+        for name in [WATCH_STATUS, "Playback", "Subtitles", NOTES] {
+            if chrome::tab(ui, name, *tab == name) {
+                *tab = name;
+            }
+        }
+        if matches!(*tab, WATCH_STATUS | NOTES) {
+            return false;
+        }
+        let can_reset = lib.anime_choices(id).is_some()
+            || lib.anime_audio(id).is_some()
+            || lib.skip_filler.contains(&id)
+            || (id == edits::ONE_PIECE && !lib.player.one_pace.is_default());
+        if ui.available_size_before_wrap().x < 118. {
+            ui.end_row();
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let reset = ui.add_enabled_ui(can_reset, |ui| {
+                chrome::quiet_button(ui, "Reset to defaults", false)
+            });
+            reset
+                .response
+                .on_hover_text("Reset only this anime to your player defaults.");
+            reset.inner
+        })
+        .inner
+    });
+    ui.add_space(13.);
+    reset.inner
+}
+
 impl App {
     pub(super) fn list_actions(&mut self, ui: &mut Ui, shelf: &str) {
         if self.page != "Lists" || !self.lib.lists.iter().any(|n| n == shelf) {
@@ -211,35 +329,40 @@ impl App {
     }
 
     pub(super) fn edit_watch(&mut self, a: &Anime) {
+        self.open_anime_editor(a, WATCH_STATUS);
+    }
+
+    pub(super) fn open_anime_settings(&mut self, a: &Anime) {
+        if a.id != 0 {
+            self.open_anime_editor(a, "Playback");
+        }
+    }
+
+    fn open_anime_editor(&mut self, a: &Anime, tab: &'static str) {
+        if self.lib.private {
+            return;
+        }
         let entry = self.lib.entries.get(&a.id);
+        let status = entry
+            .map(|e| e.status.as_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or("PLANNING");
+        let progress = entry.map_or(0, |e| e.progress);
         self.watch = Action::Edit {
             anime: a.clone(),
-            status: entry
-                .map(|e| e.status.clone())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "PLANNING".into()),
-            progress: entry.map_or(0, |e| e.progress).to_string(),
+            status: status.into(),
+            progress: progress.to_string(),
+            initial_status: status.into(),
+            initial_progress: progress,
+            note: None,
         };
         self.open_dialog(Dialog::Watch);
+        self.tab = tab;
     }
 
     pub(super) fn save_to_list(&mut self, a: &Anime) {
         self.watch = Action::Save(a.clone());
         self.open_dialog(Dialog::Watch);
-    }
-
-    pub(super) fn open_anime_settings(&mut self, a: &Anime) {
-        if self.lib.private || a.id == 0 {
-            return;
-        }
-        self.watch = Action::Preferences {
-            id: a.id,
-            title: a.title.clone(),
-            series: a.is_series(),
-            filler: a.supports_filler_skip(),
-        };
-        self.open_dialog(Dialog::Watch);
-        self.tab = "Playback";
     }
 
     pub(super) fn card_menu(&mut self, target: &Response, a: &Anime, shelf: &str) {
@@ -253,7 +376,6 @@ impl App {
             Complete,
             Remove,
             Edit,
-            Share,
             Note,
             Preferences,
             Reminders,
@@ -283,15 +405,17 @@ impl App {
             menu.add(Item::HideSuggestion, "Close", "Not interested");
         }
         let mut status = Menu::new();
-        status.add(Item::Edit, "Edit", "Edit progress");
-        if !self.lib.private && a.row_count() > 1 {
-            status.add(Item::Range, "Lists", "Edit episodes");
-        }
-        if !done {
-            status.add(Item::Complete, "Complete", "Mark as completed");
-        }
-        if shelf == "Continue watching" {
-            status.add(Item::Remove, "Remove", "Remove from Continue watching");
+        if !self.lib.private {
+            status.add(Item::Edit, "Settings", "Edit progress");
+            if a.row_count() > 1 {
+                status.add(Item::Range, "Lists", "Edit episodes");
+            }
+            if !done {
+                status.add(Item::Complete, "Complete", "Mark as completed");
+            }
+            if shelf == "Continue watching" {
+                status.add(Item::Remove, "Remove", "Remove from Continue watching");
+            }
         }
         menu.panel("Changelog", "Watch status", status);
         if a.format == "MOVIE" && !a.upcoming(1, now()) {
@@ -300,9 +424,6 @@ impl App {
         let mut more = Menu::new();
         if !self.lib.private {
             more.add(Item::Note, "Note", "Personal note");
-            if a.id != 0 {
-                more.add(Item::Share, "Share", "Recommend");
-            }
             if self.can_remind(a) {
                 let icon = if self.lib.reminders.contains_key(&a.id) {
                     "Mute bell"
@@ -348,7 +469,7 @@ impl App {
                 self.dirty = true;
             }
             Item::Edit => self.edit_watch(a),
-            Item::Share => self.recommend(a, None, None),
+            Item::Note if a.id != 0 => self.open_anime_editor(a, NOTES),
             Item::Note => self.open_note(a, 0),
             Item::Reminders => self.toggle_reminder(a),
             Item::HideSuggestion => self.hide_suggestion(a),
@@ -379,7 +500,6 @@ impl App {
             Compare,
             Range,
             Source,
-            Share,
             Note,
             Queue,
             SoloQueue(personal::QueueAction),
@@ -427,9 +547,6 @@ impl App {
         }
         if !self.lib.private {
             more.add(Item::Note, "Note", "Personal note");
-            if a.id != 0 && aired {
-                more.add(Item::Share, "Share", "Recommend");
-            }
         }
         menu.panel("More", "More", more);
         let Some(action) = menu.context(target) else {
@@ -449,7 +566,6 @@ impl App {
                 self.lib.entry(a).reset_time(n);
                 self.dirty = true;
             }
-            Item::Share => self.recommend(a, Some(n), None),
             Item::Note => self.open_note(a, n),
             Item::Queue => self.queue_episode(a, n),
             Item::SoloQueue(place) => {
@@ -469,25 +585,31 @@ impl App {
             anime,
             status,
             progress,
+            initial_status,
+            initial_progress,
+            ..
         } = std::mem::take(&mut self.watch)
         else {
             return;
         };
-        let original = self.lib.entries.get(&anime.id);
-        let old_status = original
-            .map(|e| e.status.as_str())
-            .filter(|v| !v.is_empty())
-            .unwrap_or("PLANNING");
-        let old_progress = original.map_or(0, |e| e.progress);
-        let total = progress_limit(&anime);
-        let count = progress.parse::<u32>().unwrap_or(old_progress).min(total);
-        if old_status != status || count != old_progress {
+        // Keep untouched fields intact if a sync or the episode total changed.
+        let count = progress
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n != initial_progress)
+            .map(|n| n.min(progress_limit(&anime)));
+        if !self.lib.private && (status != initial_status || count.is_some()) {
             let e = self.lib.entry(&anime);
-            e.set_status(&status);
-            if count != old_progress {
-                e.edit_progress(count);
+            if status != initial_status || e.status.is_empty() {
+                e.set_status(&status);
+                self.dirty = true;
             }
-            self.dirty = true;
+            if let Some(count) = count
+                && count != e.progress
+            {
+                e.edit_progress(count);
+                self.dirty = true;
+            }
         }
     }
 
@@ -496,57 +618,8 @@ impl App {
         ui.spacing_mut().button_padding = vec2(14., 8.);
         let message = |text: &str| RichText::new(text).size(12.).line_height(Some(18.));
         match &mut self.watch {
-            Action::Preferences {
-                id, series, filler, ..
-            } => {
-                let (id, series, filler) = (*id, *series, *filler);
-                self.series_preferences(ui, id, series, filler);
-            }
-            Action::Note { key, note, .. } => {
-                let hint = ui.visuals().text_color().gamma_multiply(0.58);
-                let field = ui.add(chrome::input(
-                    egui::TextEdit::multiline(&mut note.text)
-                        .id_salt(("personal note", self.profiles.active, key.as_str()))
-                        .font(egui::FontId::proportional(13.))
-                        .desired_rows(7)
-                        .char_limit(8000)
-                        .hint_text(RichText::new("Write a note").color(hint))
-                        .desired_width(f32::INFINITY)
-                        .margin(egui::Margin::symmetric(12, 10)),
-                ));
-                if !egui::Popup::is_any_open(ui.ctx()) && ui.memory(|m| m.focused().is_none()) {
-                    field.request_focus();
-                }
-                ui.add_space(16.);
-                let shortcut = field.has_focus()
-                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
-                let existing = self.lib.notes.contains_key(key);
-                let has_text = !note.text.trim().is_empty();
-                let (save, cancel, delete) = ui
-                    .horizontal_wrapped(|ui| {
-                        (
-                            ui.add_enabled(has_text, primary_button(ui, "Save note", 87.))
-                                .clicked(),
-                            ui.button("Cancel").clicked(),
-                            existing && ui.button("Delete note").clicked(),
-                        )
-                    })
-                    .inner;
-                if cancel || self.lib.private {
-                    return true;
-                }
-                if delete {
-                    self.lib.notes.remove(key);
-                    self.dirty = true;
-                    return true;
-                }
-                if has_text && (save || shortcut) {
-                    self.lib
-                        .notes
-                        .insert(std::mem::take(key), std::mem::take(note));
-                    self.dirty = true;
-                    return true;
-                }
+            Action::Note { draft, .. } => {
+                return draft.show(ui, self.profiles.active, &mut self.lib, &mut self.dirty);
             }
             Action::Mapping { id, offset } => {
                 ui.label(message("Set the offset for AniFillerPedia's continuous numbering. For example, an offset of 12 maps episode 1 to episode 13."));
@@ -620,14 +693,39 @@ impl App {
                 anime,
                 status,
                 progress,
+                note,
+                ..
             } => {
+                if anime.id != 0 {
+                    if anime_tabs(ui, &mut self.tab, &self.lib, anime.id) {
+                        self.lib.reset_anime_choices(anime.id);
+                        self.dirty = true;
+                    }
+                    if self.tab == NOTES {
+                        let draft = note.get_or_insert_with(|| {
+                            NoteDraft::load(&self.lib, anime, format!("{}:0", anime.id))
+                        });
+                        return draft.show(
+                            ui,
+                            self.profiles.active,
+                            &mut self.lib,
+                            &mut self.dirty,
+                        );
+                    }
+                    if self.tab != WATCH_STATUS {
+                        let id = anime.id;
+                        let series = anime.is_series();
+                        let filler = anime.supports_filler_skip();
+                        self.series_preferences(ui, id, series, filler);
+                        return false;
+                    }
+                }
                 ui.add_space(2.);
                 let label = STATUS_LABELS
                     .iter()
                     .find(|(id, _)| id == status)
                     .map_or("Planning", |v| v.1);
-                if let Some(next) = choice(ui, "Watch status", label, &STATUS_LABELS, Some(status))
-                {
+                if let Some(next) = choice(ui, "Status", label, &STATUS_LABELS, Some(status)) {
                     *status = next;
                 }
                 ui.add_space(17.);

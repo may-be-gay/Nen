@@ -212,7 +212,9 @@ impl App {
                     None => "Personal note".to_owned(),
                 })
             }
-            (watch::Action::Preferences { .. }, Dialog::Watch) => Some("Anime settings".to_owned()),
+            (watch::Action::Edit { anime, .. }, Dialog::Watch) if anime.id != 0 => {
+                Some("Anime settings".to_owned())
+            }
             _ => None,
         };
         let compact_heading = record_label.is_some() || batch;
@@ -512,41 +514,8 @@ impl App {
                         });
                     left = nav.right();
                     ui.painter().hline(r.x_range(), bottom, line);
-                    let label = ui.painter().layout_no_wrap(
-                        self.updates.build_label(),
-                        FontId::proportional(11.5),
-                        ui.visuals().weak_text_color(),
-                    );
-                    ui.painter().galley(
-                        pos2(
-                            r.left() + 27.,
-                            bottom + footer_height * 0.5 - label.size().y / 2.,
-                        ),
-                        label,
-                        fg,
-                    );
-                    if dialog == Dialog::Help {
-                        let area = Rect::from_min_max(
-                            pos2(r.left() + 150., bottom),
-                            r.max - vec2(27., 0.),
-                        );
-                        let mut footer = ui.new_child(
-                            UiBuilder::new()
-                                .max_rect(area)
-                                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                        );
-                        footer.spacing_mut().item_spacing.x = 5.;
-                        let credit = |s: &str| egui::RichText::new(s).size(11.5).weak();
-                        footer.hyperlink_to(
-                            credit("ODbL 1.0"),
-                            "https://opendatacommons.org/licenses/odbl/1-0/",
-                        );
-                        footer.weak("·");
-                        footer.hyperlink_to(
-                            credit("Anime Offline Database"),
-                            "https://github.com/ipkpjersi/anime-offline-database",
-                        );
-                    }
+                    self.updates
+                        .build_footer(ui, pos2(r.left() + 27., bottom + footer_height * 0.5));
                 }
                 if !finding && !library && !order && !cast {
                     ui.painter().hline(r.x_range(), top, line);
@@ -706,7 +675,11 @@ impl App {
                     draw_contents(&mut content);
                     return;
                 }
-                let result = scroll.show(&mut content, draw_contents);
+                let result = if tabbed {
+                    scroll.show_page(&mut content, r.left(), draw_contents)
+                } else {
+                    scroll.show(&mut content, draw_contents)
+                };
                 let content_size = result.content_size;
                 if tabbed && content_size.y > body.height() {
                     for up in [true, false] {

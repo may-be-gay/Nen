@@ -847,14 +847,19 @@ impl Batch {
 }
 
 impl App {
-    pub(in crate::app) fn batch_button(&mut self, ui: &mut Ui, anime: &Arc<Anime>) {
+    pub(in crate::app) fn batch_button(&mut self, ui: &mut Ui, anime: &Arc<Anime>, size: Vec2) {
         let label = if self.edition.shown || self.tv_arc_bounds(anime).is_some() {
             "Download arc"
         } else {
             "Download season"
         };
-        let width = if self.edition.shown { 127. } else { 147. };
-        let (r, response) = ui.allocate_exact_size(vec2(width, 36.), egui::Sense::click());
+        if size.x == size.y {
+            if chrome::square_sized(ui, "Download", label, true, size.y).clicked() {
+                self.open_batch(ui.ctx(), anime);
+            }
+            return;
+        }
+        let (r, response) = ui.allocate_exact_size(size, egui::Sense::click());
         let active = response.hovered() || response.has_focus();
         let t = chrome::transition(ui.ctx(), response.id.with("batch"), active, 0.13);
         let bg = ui
@@ -869,15 +874,26 @@ impl App {
             egui::StrokeKind::Inside,
         );
         let fg = ui.visuals().text_color();
-        chrome::icon(ui, "Download", r.left_center() + vec2(19., 0.), fg);
-        ui.painter().text(
-            r.center() + vec2(11., 0.),
-            egui::Align2::CENTER_CENTER,
-            label,
-            egui::FontId::proportional(13.),
+        let short = size.x < 100.;
+        let text = ui.painter().layout_no_wrap(
+            if short { "Download" } else { label }.to_owned(),
+            egui::FontId::proportional(if size.y < 36. { 12. } else { 13. }),
             fg,
         );
+        let center = r.center() + vec2(11., 0.);
+        chrome::icon(
+            ui,
+            "Download",
+            center - vec2(text.size().x / 2. + 14., 0.),
+            fg,
+        );
+        ui.painter().galley(center - text.size() / 2., text, fg);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        let response = if short {
+            response.on_hover_text(label)
+        } else {
+            response
+        };
         if response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()

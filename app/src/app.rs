@@ -65,6 +65,8 @@ mod watch_order;
 use dialogs::Dialog;
 #[path = "chrome.rs"]
 mod chrome;
+#[path = "scroll.rs"]
+mod scroll;
 pub(crate) fn reduced_motion() -> bool {
     chrome::reduced_motion()
 }
@@ -198,7 +200,7 @@ struct Playing {
     stats_open: bool,
     stats_due: Instant,
     download_complete: bool,
-    cursor_hidden: bool,
+    cursor: egui::CursorIcon,
     window_ready: bool,
     video_ready: bool,
     episode_panel_start: Option<u32>,
@@ -467,6 +469,7 @@ impl App {
         parent: isize,
     ) -> Self {
         chrome::fonts(ctx);
+        ctx.add_plugin(scroll::AutoScroll::default());
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         ctx.set_zoom_factor(chrome::scale(profiles.zoom_steps));
         let mut a = Self::initial(root, lock, lib, profiles, parent);
@@ -1664,7 +1667,8 @@ impl App {
                             .get(&a.id)
                             .is_some_and(|e| !e.status.is_empty()))
                     && !popup_open
-                    && chrome::edit_pencil(ui, &cover, t)
+                    && !self.lib.private
+                    && chrome::poster_edit(ui, &cover, t)
                 {
                     self.edit_watch(a);
                 }
@@ -1726,7 +1730,7 @@ impl App {
                     if !popup_open && !cover.secondary_clicked() {
                         chrome::friend_label(ui, r, &name);
                     }
-                } else if !popup_open {
+                } else if !popup_open && cover.hovered() {
                     cover.clone().on_hover_text(&a.title);
                 }
                 ui.add_space(4.);
@@ -1998,7 +2002,7 @@ impl App {
                     stats_open: false,
                     stats_due: Instant::now(),
                     download_complete: false,
-                    cursor_hidden: false,
+                    cursor: egui::CursorIcon::Default,
                     window_ready: false,
                     video_ready: false,
                     episode_panel_start: None,
@@ -2480,8 +2484,10 @@ impl App {
                             p.stats_due = Instant::now();
                         }
                     }
-                    Update::Action(a) if a == "show-cursor" || a == "hide-cursor" => {
-                        p.cursor_hidden = a == "hide-cursor"
+                    Update::Action(a) if a == "show-cursor" => p.cursor = egui::CursorIcon::Default,
+                    Update::Action(a) if a == "hide-cursor" => p.cursor = egui::CursorIcon::None,
+                    Update::Action(a) if a == "scroll-cursor" => {
+                        p.cursor = egui::CursorIcon::ResizeVertical;
                     }
                     Update::Action(a) if a.starts_with("speed-choice:") => {
                         // Only an explicit control can change the saved speed. A held
@@ -3093,12 +3099,12 @@ impl App {
             .show(ctx, |ui| {
                 if let Some(p) = &self.playing {
                     let rect = ui.max_rect();
-                    if p.cursor_hidden
+                    if p.cursor != egui::CursorIcon::Default
                         && !ctx.wants_keyboard_input()
                         && (!self.together.connected()
                             || ctx.pointer_hover_pos().is_none_or(|p| rect.contains(p)))
                     {
-                        ctx.set_cursor_icon(egui::CursorIcon::None);
+                        ctx.set_cursor_icon(p.cursor);
                     }
                     let ready = p.window_ready && p.video_ready;
                     if ready {
@@ -3131,8 +3137,7 @@ impl App {
         let lib = Library::read(&Profiles::path(&self.root, id))?;
         profiles.active = id;
         profiles.save(&self.root)?;
-        // Text fields retain undo, selection and scroll state under their widget IDs.
-        ctx.memory_mut(|m| m.data.clear());
+        chrome::clear_profile_data(ctx);
         self.find_setting = Default::default();
         self.new_list.clear();
         self.source_query.clear();
@@ -3428,7 +3433,7 @@ impl eframe::App for App {
                         (self.page == "Local files").then_some(&self.local.current),
                         self.visible_series().map(|a| a.id),
                     ))
-                    .show(ui, |ui| {
+                    .show_page(ui, ctx.content_rect().left(), |ui| {
                         ui.set_width(
                             (ui.available_width() - if narrow { 31. } else { 46. }).max(1.),
                         );

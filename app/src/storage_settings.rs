@@ -48,6 +48,32 @@ fn file_name(ui: &mut Ui, path: &Path) {
         .on_hover_text(path.display().to_string());
 }
 
+const CATALOG_CACHE: &str = "Catalog cache";
+
+fn usage_label(ui: &mut Ui, label: &str, value: Option<&str>) {
+    let response = match value {
+        Some(value) => ui.label(format!("{label}  {value}")),
+        None => ui.label(RichText::new(label).size(12.).weak()),
+    };
+    if label == CATALOG_CACHE {
+        let mut tip = egui::Tooltip::for_enabled(&response);
+        tip.popup = tip
+            .popup
+            .anchor(response.rect.center_top())
+            .align(egui::RectAlign::TOP_END);
+        tip.show(|ui| {
+            ui.horizontal(|ui| {
+                ui.hyperlink_to(
+                    "Anime Offline Database",
+                    "https://github.com/ipkpjersi/anime-offline-database",
+                );
+                ui.weak("·");
+                ui.hyperlink_to("ODbL 1.0", "https://opendatacommons.org/licenses/odbl/1-0/");
+            });
+        });
+    }
+}
+
 const LIMITS: [(u32, &str); 8] = [
     (0, "No limit"),
     (1, "1 GB"),
@@ -104,17 +130,17 @@ impl Storage {
                         stats.free.map_or_else(|| "Unknown".into(), bytes),
                     ),
                     ("Stream cache", bytes(stats.streaming)),
-                    ("Catalog cache", bytes(stats.catalog)),
+                    (CATALOG_CACHE, bytes(stats.catalog)),
                 ];
                 if ui.available_width() < 340. {
                     for (label, value) in values {
-                        ui.label(format!("{label}  {value}"));
+                        usage_label(ui, label, Some(&value));
                     }
                 } else {
                     ui.columns(3, |cols| {
                         for (col, (label, value)) in cols.iter_mut().zip(values) {
                             col.spacing_mut().item_spacing.y = 4.;
-                            hint(col, label);
+                            usage_label(col, label, None);
                             col.label(RichText::new(value).font(chrome::bold(15.)));
                         }
                     });
