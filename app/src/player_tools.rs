@@ -367,7 +367,7 @@ impl App {
                     } else {
                         self.pace_cuts().pick(&edits::catalog(a.id)[n as usize - 1])
                     };
-                    let watched = entry.is_some_and(|e| e.edits.finished(edit));
+                    let watched = entry.is_some_and(|e| e.edits.watched(edit));
                     let state = if n == current {
                         "Playing"
                     } else if watched {

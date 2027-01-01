@@ -220,6 +220,12 @@ impl Edit {
         self.id.strip_suffix("-extended").unwrap_or(&self.id)
     }
 
+    fn cut_ids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.id.as_str())
+            .chain(self.extended.as_ref().map(|cut| cut.id.as_str()))
+            .chain(self.standard_seconds.map(|_| self.episode_id()))
+    }
+
     pub fn note_key(&self, id: u64) -> String {
         format!("{id}:edit:{}", self.episode_id())
     }
@@ -324,31 +330,56 @@ impl Edit {
             && delta <= 65_f64.min(expected * 0.1)
             && other.is_none_or(|seconds| delta * 2. < f64::from(self.seconds.abs_diff(seconds)))
     }
+    // mpv can close its pipe after the last frame, before sending end-file.
+    pub fn at_last_frame(&self, position: f64, duration: f64) -> bool {
+        self.matches_duration(duration) && (duration - position).abs() <= 0.05
+    }
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct History {
     pub records: BTreeMap<String, EpisodeProgress>,
+    // Local badges only. Keep the original watched flag for fully finished
+    // files so an older build cannot count a partial cut towards TV progress.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    seen: BTreeSet<String>,
+    // TV credits waiting for a gap, backed by an edit alone.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) pending: BTreeSet<u32>,
     pub last: Option<String>,
     pub protected: bool,
 }
 impl History {
     pub fn empty(&self) -> bool {
-        self.records.is_empty() && !self.protected
+        self.records.is_empty() && self.seen.is_empty() && !self.protected
+    }
+    pub fn watched_cut(&self, key: &str) -> bool {
+        self.seen.contains(key) || self.records.get(key).is_some_and(|row| row.watched)
+    }
+    pub fn watched(&self, edit: &Edit) -> bool {
+        edit.cut_ids().any(|key| self.watched_cut(key))
+    }
+    fn finished_at(&self, edit: &Edit) -> Option<u64> {
+        edit.cut_ids()
+            .filter_map(|key| self.records.get(key))
+            .filter(|row| row.watched)
+            .map(|row| row.updated)
+            .max()
     }
     pub fn finished(&self, edit: &Edit) -> bool {
-        let watched = |key: &str| self.records.get(key).is_some_and(|row| row.watched);
-        watched(&edit.id)
-            || edit.extended.as_deref().is_some_and(|cut| watched(&cut.id))
-            || (edit.standard_seconds.is_some() && watched(edit.episode_id()))
+        self.finished_at(edit).is_some()
+    }
+    // Credit requires every part. No matching parts means no coverage.
+    fn covered_at(&self, id: u64, episode: u32) -> Option<u64> {
+        let mut at = None;
+        for part in catalog(id).iter().filter(|e| e.episodes.contains(&episode)) {
+            at = Some(self.finished_at(part)?.max(at.unwrap_or_default()));
+        }
+        at
     }
     fn covers(&self, id: u64, episode: u32) -> bool {
-        let mut parts = catalog(id)
-            .iter()
-            .filter(|row| row.episodes.contains(&episode))
-            .peekable();
-        parts.peek().is_some() && parts.all(|row| self.finished(row))
+        self.covered_at(id, episode).is_some()
     }
 }
 
@@ -362,8 +393,8 @@ impl Entry {
             .unwrap_or(next)
     }
 
-    // A TV-only viewer (even one who briefly opened an edit) must never
-    // jump over anything. The far side must be complete in this edition.
+    // Only completed edits can use this guide. For regular playback use
+    // the episode labels for that series and its numbering.
     pub(crate) fn completed_after_filler(&self, next: u32) -> Option<u32> {
         if !self.edits.protected || self.watched.is_empty() {
             return None;
@@ -373,23 +404,74 @@ impl Entry {
         (self.watched.contains(&target) && self.edits.covers(id, target)).then_some(target)
     }
 
-    pub(crate) fn restore_edit_progress(&mut self) {
+    pub(crate) fn restore_edit_progress(&mut self) -> bool {
+        let id = self.anime.id;
+        let mut changed = false;
+        for (key, row) in &mut self.edits.records {
+            if row.watched || row.manual || self.edits.seen.contains(key) {
+                continue;
+            }
+            let Some(edit) = lookup(id, key) else {
+                continue;
+            };
+            if !edit.matches_duration(row.duration) || !(0. ..=row.duration).contains(&row.position)
+            {
+                continue;
+            }
+            // Old records lack exit details. Allow only the rounding error
+            // between the final timestamp and the stored millisecond duration.
+            if row.duration - row.position < 0.001 {
+                row.position = 0.;
+                row.watched = true;
+                changed = true;
+            } else if row.position / row.duration > 0.85 {
+                changed |= self.edits.seen.insert(key.clone());
+            }
+        }
+        let imported = self.has_synced_progress();
+        let before = (self.progress, self.watched.len());
+        self.reconcile_edit_credits();
+        if imported {
+            self.device_progress = Some((self.status.clone(), self.progress, self.repeat));
+        }
+        changed || before != (self.progress, self.watched.len())
+    }
+
+    // Saved edit completions and TV credits can get out of step. A later
+    // edit need not include the missing episode, so check all its parts.
+    fn reconcile_edit_credits(&mut self) {
         if !self.edits.protected {
             return;
         }
-        // Older catalogs saved CB 0 as watched without credit for TV 109.
-        if self.anime.id == BLEACH
-            && self.progress < 109
-            && self
-                .edits
-                .records
-                .get("cb-0")
-                .is_some_and(|row| row.updated >= self.count_updated)
-            && self.edits.covers(BLEACH, 109)
-        {
-            self.watched.insert(109);
+        let previous = self.progress;
+        let id = self.anime.id;
+        for edit in catalog(id) {
+            // A local badge, a replay in progress or a record from before
+            // a manual reset cannot create new credit.
+            if !edit.cut_ids().any(|key| {
+                self.edits.records.get(key).is_some_and(|row| {
+                    row.watched
+                        && row.position == 0.
+                        && (self.count_updated == 0 || row.updated > self.count_updated)
+                })
+            }) {
+                continue;
+            }
+            for &n in &edit.episodes {
+                if self.is_watched(n) || self.manual.contains(&n) {
+                    continue;
+                }
+                if let Some(at) = self.edits.covered_at(id, n) {
+                    self.watched.insert(n);
+                    self.edits.pending.insert(n);
+                    self.watched_at.insert(n, at);
+                }
+            }
         }
         self.advance_pending();
+        if self.progress != previous {
+            self.check_completion();
+        }
     }
 
     pub fn edit_progress_protected(&self) -> bool {
@@ -411,20 +493,92 @@ impl Entry {
         }
         Some(last)
     }
-    pub fn record_edit(&mut self, edit: &Edit, position: f64, duration: f64, ended: bool) {
-        let id = self.anime.id;
-        if !edit.matches_duration(duration) || !position.is_finite() || edit.index(id).is_none() {
-            return;
-        }
+    fn touch_edit(&mut self, edit: &Edit) -> &mut EpisodeProgress {
         let updated = self.touch(None);
         self.hidden_continue = false;
         if self.status.is_empty() || self.status == "PLANNING" {
             self.status = "CURRENT".into();
         }
-        self.edits.last = Some(edit.id.clone());
         self.edits.protected = true;
         let state = self.edits.records.entry(edit.id.clone()).or_default();
         state.updated = updated;
+        state
+    }
+    pub fn set_edit_watched(&mut self, edit: &Edit, watched: bool) {
+        let Some(index) = edit.index(self.anime.id) else {
+            return;
+        };
+        if self.edits.watched(edit) == watched {
+            return;
+        }
+        if watched {
+            // Mark the selected cut. Keep a different episode's resume point.
+            if self.last_edit().map_or_else(
+                || self.last_played().is_none(),
+                |last| {
+                    let record = &self.edits.records[&last.id];
+                    last.episode_id() == edit.episode_id()
+                        || record.watched
+                            && record.position == 0.
+                            && last.index(self.anime.id).is_some_and(|i| i < index)
+                },
+            ) {
+                self.edits.last = Some(edit.id.clone());
+            }
+            let state = self.touch_edit(edit);
+            state.watched = true;
+            state.manual = true;
+            state.position = 0.;
+            self.reconcile_edit_credits();
+            return;
+        }
+
+        // Unmarking a row must never rewind the TV list. Withdraw only
+        // outstanding credits that depend on this edit.
+        self.touch(None);
+        for &n in &edit.episodes {
+            // Older clients omit the marker. Keep an independent TV watch
+            // when its timestamp is at or after the credited completion.
+            let from_edit = self.edits.pending.contains(&n)
+                || self.watched_at.get(&n).is_some_and(|at| {
+                    *at > 0 && self.episode_updated.get(&n).is_none_or(|tv| tv < at)
+                });
+            if n > self.progress
+                && self.watched.contains(&n)
+                && !self.manual.contains(&n)
+                && from_edit
+                && self.edits.covers(self.anime.id, n)
+            {
+                self.edits.pending.remove(&n);
+                self.watched.remove(&n);
+                self.watched_at.remove(&n);
+                self.local_pending.remove(&n);
+            }
+        }
+        // The row badge reflects either cut. Preserve partial playback of
+        // the other cut if it did not contribute to the badge.
+        for key in edit.cut_ids() {
+            if self.edits.watched_cut(key) {
+                self.edits.seen.remove(key);
+                self.edits.records.remove(key);
+                if self.edits.last.as_deref() == Some(key) {
+                    self.edits.last = self
+                        .edits
+                        .records
+                        .iter()
+                        .max_by_key(|(_, row)| row.updated)
+                        .map(|(id, _)| id.clone());
+                }
+            }
+        }
+    }
+    pub fn record_edit(&mut self, edit: &Edit, position: f64, duration: f64, ended: bool) {
+        let id = self.anime.id;
+        if !edit.matches_duration(duration) || !position.is_finite() || edit.index(id).is_none() {
+            return;
+        }
+        self.edits.last = Some(edit.id.clone());
+        let state = self.touch_edit(edit);
         state.duration = duration;
         // An edit may contain material from another episode in its last
         // minutes. A paused seek or premature end of stream is not completion.
@@ -434,17 +588,15 @@ impl Entry {
         } else {
             position.clamp(0., duration)
         };
-        if state.watched || !finished {
+        if !finished {
+            if !state.watched && state.position / duration > 0.85 {
+                self.edits.seen.insert(edit.id.clone());
+            }
             return;
         }
+        state.manual = false;
         state.watched = true;
-        for &n in &edit.episodes {
-            if !self.is_watched(n) && !self.manual.contains(&n) && self.edits.covers(id, n) {
-                self.watched.insert(n);
-                self.watched_at.insert(n, updated);
-            }
-        }
-        self.advance_pending();
-        self.check_completion();
+        self.edits.seen.remove(&edit.id);
+        self.reconcile_edit_credits();
     }
 }

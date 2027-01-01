@@ -383,7 +383,7 @@ impl App {
                             && !(self.lib.private && self.lib.spoiler_protection),
                     );
                     let version = edits::name(id).unwrap_or("Edit");
-                    let watched = entry.is_some_and(|e| e.edits.finished(edit));
+                    let watched = entry.is_some_and(|e| e.edits.watched(edit));
                     if let Some((_, title)) = full.split_once(" · ") {
                         (title.to_owned(), format!("{version} · {short}"), watched)
                     } else {

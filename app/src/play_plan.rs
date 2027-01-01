@@ -344,7 +344,7 @@ impl App {
 
     pub(super) fn request_filler(&mut self, ctx: &Context) {
         let Some(a) = &self.selected else { return };
-        if self.episode_data.labels_requested || a.original || a.id == 0 || a.format == "MOVIE" {
+        if self.episode_data.labels_requested || !a.supports_filler_skip() {
             return;
         }
         self.episode_data.labels_requested = true;
@@ -384,25 +384,14 @@ impl App {
                 == "Filler"
     }
 
-    // The list providers accept only a contiguous count. Wait until the
-    // following TV episode is watched before advancing past a filler gap.
-    // A manual change, an ambiguous mapping or a single mixed episode wins.
-    pub(super) fn filler_gap(&self, a: &Anime, n: u32) -> Option<std::ops::Range<u32>> {
-        if self.together.connected()
-            || !self.lib.skip_filler.contains(&a.id)
-            || self.skip_as_filler(a, n)
-            || self.lib.private
+    pub(super) fn check_filler_gap(&mut self, id: u64) {
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|a| a.id == id && a.supports_filler_skip())
         {
-            return None;
+            self.dirty |= self.lib.check_pending_episodes(id, &self.episode_data);
         }
-        let e = self.lib.entries.get(&a.id)?;
-        let start = e.progress.checked_add(1)?;
-        if start >= n || e.manual.range(start..=n).next().is_some() {
-            return None;
-        }
-        (start..n)
-            .all(|gap| self.skip_as_filler(a, gap))
-            .then_some(start..n)
     }
 
     pub(super) fn next_series<'a>(&self, item: &'a Item) -> Option<(&'a Anime, u32)> {

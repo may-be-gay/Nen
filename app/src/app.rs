@@ -482,6 +482,7 @@ impl App {
         a
     }
     fn start_profile(&mut self, ctx: &Context, initial: bool) {
+        self.dirty |= self.lib.restore_pending_progress(&self.root);
         if initial
             && let Some(path) = std::env::args_os()
                 .nth(1)
@@ -823,13 +824,7 @@ impl App {
         if self.together_select() || self.check_advisory(ctx, None) {
             return;
         }
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|a| self.lib.skip_filler.contains(&a.id))
-        {
-            self.request_filler(ctx);
-        }
+        self.request_filler(ctx);
         if self.play_smart_episode() {
             return;
         }
@@ -2061,11 +2056,6 @@ impl App {
                         self.lib.player.save_release(row);
                     }
                 }
-                let gap = if p.end || pos / p.duration > 0.85 {
-                    self.filler_gap(a, *ep)
-                } else {
-                    None
-                };
                 let e = self.lib.entry(a);
                 if let (Some(t), Some(i)) = (&self.torrent, self.file_choice) {
                     e.sources.insert(*ep, (t.hash.clone(), t.download_id, i));
@@ -2081,13 +2071,8 @@ impl App {
                     e.set_episode_title(*ep, row.title.clone());
                 }
                 e.record_episode(*ep, pos, p.duration, p.end);
-                if let Some(gap) = gap
-                    && e.is_watched(*ep)
-                {
-                    for skipped in gap {
-                        e.mark_watched(skipped);
-                    }
-                    e.check_completion();
+                if (p.end || pos / p.duration > 0.85) && e.is_watched(*ep) {
+                    self.check_filler_gap(a.id);
                 }
             }
         }
@@ -2275,10 +2260,23 @@ impl App {
                     }
                     self.request_filler(ctx);
                 }
-                Msg::Labels(id, labels) if self.selected.as_ref().is_some_and(|a| a.id == id) => {
-                    self.episode_data.labels = labels;
-                    self.refresh_batch();
-                    self.refresh_play_plan();
+                Msg::Labels(id, labels) => {
+                    if self.selected.as_ref().is_some_and(|a| a.id == id) {
+                        self.episode_data.labels = labels;
+                        self.episode_data.labels_ready = true;
+                        self.check_filler_gap(id);
+                        self.refresh_batch();
+                        self.refresh_play_plan();
+                    } else {
+                        // The viewer can leave the page before the reply arrives.
+                        self.dirty |= self.lib.check_pending_episodes(
+                            id,
+                            &crate::episodes::State {
+                                labels,
+                                ..Default::default()
+                            },
+                        );
+                    }
                 }
                 Msg::Episodes(id, lookup, data)
                     if Arc::ptr_eq(&lookup, &self.episode_data.lookup)
@@ -2473,6 +2471,7 @@ impl App {
         let mut completed = None;
         let can_recover = self.recovery_allowed();
         if let Some(p) = &mut self.playing {
+            let exit = p.player.exit_status();
             for event in p.player.events.try_iter() {
                 match event {
                     Update::Action(a) if a == "stats" || a == "close-stats" => {
@@ -2576,7 +2575,21 @@ impl App {
                 || self.source_switch.is_some() && p.buffering)
                 && p.started.elapsed() > startup_limit;
             let mismatched = matches!(p.item,Item::Edit(_,edit,_) if p.duration > 0. && !edit.matches_duration(p.duration));
-            if timeout || mismatched || matches!(p.player.process.0.try_wait(), Ok(Some(_))) {
+            if timeout || mismatched || exit.is_some() {
+                // Accept a missing end-file only at the last frame of a clean
+                // exit. A seek, an interrupted stream or a badge is not enough.
+                if !p.end
+                    && let Item::Edit(_, edit, _) = p.item
+                    && exit.is_some_and(|status| status.success())
+                    && !timeout
+                    && p.video_ready
+                    && !p.paused
+                    && !p.buffering
+                    && p.defer_progress.is_none_or(|until| Instant::now() >= until)
+                    && edit.at_last_frame(p.position, p.duration)
+                {
+                    p.end = true;
+                }
                 if let Item::Edit(_, edit, _) = p.item
                     && (mismatched
                         || timeout
@@ -3151,7 +3164,7 @@ impl App {
         self.profile_name = None;
         self.delete_profile = None;
         self.data_action = None;
-        self.dirty = false;
+        self.dirty = self.lib.restore_pending_progress(&self.root);
         self.cancel_source();
         self.selected = None;
         self.expanded = None;

@@ -114,6 +114,7 @@ pub fn cached_title(root: &Path, id: u64, mut mal: u64, ep: u32, adult: bool) ->
 pub struct State {
     pub requested: bool,
     pub labels_requested: bool,
+    pub labels_ready: bool,
     pub lookup: std::sync::Arc<metadata::Lookup>,
     pub pages: HashSet<(u64, u32)>,
     pub rows: HashMap<u32, Episode>,
@@ -153,10 +154,10 @@ impl State {
         if original {
             return "";
         }
+        if offset.is_none() && self.labels.needs_mapping {
+            return "";
+        }
         if !self.labels.items.is_empty() {
-            if offset.is_none() && self.labels.needs_mapping {
-                return "";
-            }
             return match n
                 .checked_add_signed(offset.unwrap_or_default())
                 .and_then(|key| self.labels.items.get(&key))
@@ -166,11 +167,44 @@ impl State {
                 _ => "",
             };
         }
-        if self.rows.get(&n).is_some_and(|r| r.filler) {
+        if self.labels_ready && self.rows.get(&n).is_some_and(|r| r.filler) {
             "Filler"
         } else {
             ""
         }
+    }
+
+    // Trackers store one consecutive count. The autoplay switch controls
+    // playback only. A viewer can also pick the next episode by hand.
+    pub fn credit_skipped_filler(&self, entry: &mut Entry, offset: Option<i32>) -> bool {
+        if entry.anime.id == 0 || entry.anime.original || entry.anime.format == "MOVIE" {
+            return false;
+        }
+        let before = entry.progress;
+        while let Some(start) = entry.progress.checked_add(1) {
+            let Some(&target) = entry.watched.range(start..).next() else {
+                break;
+            };
+            // Require an actual TV completion after the gap, not a tracker
+            // import, a reset, or a partial cut. Edits have their own guide.
+            if entry.has_synced_progress() && !entry.local_pending.contains(&target)
+                || target > entry.anime.episode_total().unwrap_or(100_000)
+                || !entry.episode_updated.contains_key(&target)
+                || entry.watched_at.get(&target).copied().unwrap_or(0) <= entry.count_updated
+                || entry.manual.range(start..target).next().is_some()
+                || !(start..target).all(|n| self.badge(n, offset, false) == "Filler")
+            {
+                break;
+            }
+            // Do not invent playback timestamps or watch time for skipped rows.
+            entry.progress = target - 1;
+            entry.advance_pending();
+        }
+        if before == entry.progress {
+            return false;
+        }
+        entry.check_completion();
+        true
     }
 }
 
@@ -191,16 +225,21 @@ impl Labels {
     }
 }
 
+pub fn cached_labels(root: &Path, id: u64) -> Option<Labels> {
+    let path = root.join("episodes").join(format!("labels-{id}.json"));
+    if !fresh(&path, 86400) {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
 pub fn labels(root: &Path, id: u64, mal: u64) -> Result<Labels> {
     use serde_json::Value;
-    let dir = root.join("episodes");
-    let path = dir.join(format!("labels-{id}.json"));
-    if fresh(&path, 86400)
-        && let Ok(data) = fs::read(&path)
-        && let Ok(cached) = serde_json::from_slice(&data)
-    {
+    if let Some(cached) = cached_labels(root, id) {
         return Ok(cached);
     }
+    let dir = root.join("episodes");
+    let path = dir.join(format!("labels-{id}.json"));
     let get = |endpoint: &str| -> Result<Value> {
         let raw = fetch(
             &format!("https://anifillerpedia.wiki/api/v1/series{endpoint}"),
@@ -227,8 +266,9 @@ pub fn labels(root: &Path, id: u64, mal: u64) -> Result<Labels> {
             .as_array()
             .or_else(|| data["items"].as_array())
             .ok_or("No episode labels")?;
-        labels.needs_mapping = row["anilist_id"] != id
-            || !series["previous_series"].is_null() && series["previous_series"] != false;
+        let total = series["anilist_episode_count"].as_u64().filter(|&n| n > 0);
+        let previous = !series["previous_series"].is_null() && series["previous_series"] != false;
+        let mut out_of_range = false;
         for item in rows {
             let Some(n) = item["episode_number"]
                 .as_u64()
@@ -236,20 +276,32 @@ pub fn labels(root: &Path, id: u64, mal: u64) -> Result<Labels> {
             else {
                 continue;
             };
+            if n == 0
+                || item["series_id"]
+                    .as_u64()
+                    .is_some_and(|key| key != provider)
+            {
+                continue;
+            }
             let kind = match item["status"].as_str() {
                 Some("canon") => Kind::Canon,
                 Some("mixed") => Kind::Mixed,
                 Some("filler") => Kind::Filler,
                 _ => continue,
             };
-            if series["anilist_episode_count"]
-                .as_u64()
-                .is_some_and(|count| count > 0 && count < u64::from(n))
-            {
-                labels.needs_mapping = true;
-            }
-            labels.items.insert(n, kind);
+            out_of_range |= total.is_some_and(|count| u64::from(n) > count);
+            // Conflicting labels can never authorize skipping an episode.
+            labels
+                .items
+                .entry(n)
+                .and_modify(|k| *k = Kind::Mixed)
+                .or_insert(kind);
         }
+        // A sequel can use its own numbering. Require the exact AniList ID
+        // and a complete 1..=total mapping before using it without an offset.
+        let complete =
+            series["anilist_id"] == id && total == Some(labels.items.len() as u64) && !out_of_range;
+        labels.needs_mapping = row["anilist_id"] != id || out_of_range || (previous && !complete);
     }
     if let Ok(bytes) = serde_json::to_vec(&labels) {
         let _ = fs::create_dir_all(dir);

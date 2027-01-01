@@ -99,6 +99,14 @@ pub struct EpisodeProgress {
 #[serde(default)]
 pub struct Entry {
     pub anime: Anime,
+    // A private profile transfer does not authorize updates to the user's trackers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_progress: Option<(String, u32, u32)>,
+    // Local-only evidence for a completion still waiting for a filler guide.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub local_pending: BTreeSet<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub device_favorite: bool,
     #[serde(skip_serializing_if = "crate::edits::History::empty")]
     pub edits: crate::edits::History,
     pub status: String,
@@ -128,6 +136,19 @@ pub struct Entry {
     pub lists: Vec<String>,
 }
 impl Entry {
+    pub fn set_favorite(&mut self, favorite: bool) {
+        self.favorite = favorite;
+        self.device_favorite = false;
+    }
+
+    pub fn has_synced_progress(&self) -> bool {
+        self.device_progress
+            .as_ref()
+            .is_some_and(|(status, progress, repeat)| {
+                status == &self.status && *progress == self.progress && *repeat == self.repeat
+            })
+    }
+
     // Search can keep a snapshot while playback learns another episode title.
     pub fn set_episode_title(&mut self, n: u32, title: String) {
         std::sync::Arc::make_mut(&mut self.episode_titles).insert(n, title);
@@ -248,6 +269,7 @@ impl Entry {
         self.positions.clear();
         self.durations.clear();
         self.watched.clear();
+        self.local_pending.clear();
         self.progress = 0;
         self.episode = 1;
         self.hidden_continue = false;
@@ -255,6 +277,9 @@ impl Entry {
         true
     }
     pub fn set_status(&mut self, status: &str) {
+        if self.status != status {
+            self.allow_progress_sync();
+        }
         let ms = self.touch(None);
         if status == "COMPLETED" && self.status != "COMPLETED" {
             // A synced completion may have no local timestamp. Playing its
@@ -268,12 +293,16 @@ impl Entry {
         self.status = status.into();
     }
     pub fn edit_progress(&mut self, count: u32) {
+        if self.progress != count {
+            self.allow_progress_sync();
+        }
         // A deliberate reset can lower the count. Raising it to fill a gap
         // also releases any later episodes already completed through edits.
         self.edits.protected &= count >= self.progress;
         self.count_updated = self.touch(None);
         self.progress = count;
         self.watched.retain(|&n| n > count);
+        self.edits.pending.retain(|n| self.watched.contains(n));
         if self.edits.protected {
             self.advance_pending();
         }
@@ -298,10 +327,11 @@ impl Entry {
         }
     }
     pub(crate) fn check_completion(&mut self) {
-        if self
-            .anime
-            .episode_total()
-            .is_some_and(|total| self.progress >= total)
+        if self.status != "COMPLETED"
+            && self
+                .anime
+                .episode_total()
+                .is_some_and(|total| self.progress >= total)
         {
             self.set_status("COMPLETED");
         }
@@ -346,11 +376,23 @@ impl Entry {
     }
     pub fn mark_watched(&mut self, n: u32) {
         if n > self.progress {
-            self.watched.insert(n);
+            self.queue_completion(n);
             self.advance_pending();
         }
     }
+    pub(crate) fn queue_completion(&mut self, n: u32) {
+        // A TV completion stands even if an edit is later unmarked.
+        self.edits.pending.remove(&n);
+        if self.watched.insert(n) && self.has_synced_progress() {
+            self.local_pending.insert(n);
+        }
+    }
+    pub(crate) fn allow_progress_sync(&mut self) {
+        self.device_progress = None;
+        self.local_pending.clear();
+    }
     pub(crate) fn advance_pending(&mut self) {
+        let before = self.progress;
         while let Some(next) = self.progress.checked_add(1) {
             if self.watched.remove(&next) {
                 self.progress = next;
@@ -361,9 +403,13 @@ impl Entry {
                 break;
             }
         }
+        if self.progress != before {
+            self.edits.pending.retain(|n| self.watched.contains(n));
+            self.allow_progress_sync();
+        }
     }
 }
-// Local to a profile. Notes can outlive a list entry and never create a sync record.
+// Notes can outlive a list entry. They never create a tracker record.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersonalNote {
@@ -376,6 +422,8 @@ pub struct PersonalNote {
 #[serde(default)]
 pub struct Library {
     pub version: u32,
+    #[serde(skip)]
+    pub restored_progress: bool,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub preferred_edits: BTreeSet<u64>,
     pub entries: BTreeMap<u64, Entry>,
@@ -477,6 +525,7 @@ impl Default for Library {
     fn default() -> Self {
         Self {
             version: 1,
+            restored_progress: false,
             preferred_edits: Default::default(),
             entries: Default::default(),
             folders: vec![],
@@ -621,10 +670,37 @@ impl Library {
             if let Some(entry) = lib.entries.get_mut(&id)
                 && entry.anime.id == id
             {
-                entry.restore_edit_progress();
+                lib.restored_progress |= entry.restore_edit_progress();
             }
         }
         Ok(lib)
+    }
+    pub fn restore_pending_progress(&mut self, root: &Path) -> bool {
+        let mut changed = std::mem::take(&mut self.restored_progress);
+        if !self.private {
+            for (&id, entry) in &mut self.entries {
+                if entry.anime.id == id
+                    && !entry.watched.is_empty()
+                    && (!entry.has_synced_progress() || !entry.local_pending.is_empty())
+                    && let Some(labels) = crate::episodes::cached_labels(root, id)
+                {
+                    let data = crate::episodes::State {
+                        labels,
+                        ..Default::default()
+                    };
+                    changed |=
+                        data.credit_skipped_filler(entry, self.episode_offsets.get(&id).copied());
+                }
+            }
+        }
+        changed
+    }
+    pub fn check_pending_episodes(&mut self, id: u64, data: &crate::episodes::State) -> bool {
+        !self.private
+            && self.entries.get_mut(&id).is_some_and(|entry| {
+                entry.anime.id == id
+                    && data.credit_skipped_filler(entry, self.episode_offsets.get(&id).copied())
+            })
     }
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let mut tmp = NamedTempFile::new_in(

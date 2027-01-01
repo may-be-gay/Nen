@@ -97,6 +97,7 @@ impl App {
             } else {
                 self.episode_data.merge_fallback(rows);
             }
+            self.check_filler_gap(id);
             self.refresh_batch();
             self.refresh_play_plan();
             self.send_video_heading();
@@ -249,7 +250,7 @@ impl App {
                     );
                     self.card_menu(&heart, &a, "");
                     if heart.clicked() {
-                        self.lib.entry(&a).favorite = !favorite;
+                        self.lib.entry(&a).set_favorite(!favorite);
                         self.accounts
                             .favorite_changed(a.id, !favorite, self.lib.private);
                         self.dirty = true;

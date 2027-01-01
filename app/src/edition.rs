@@ -66,6 +66,7 @@ pub(super) fn download_label(id: u64, source: usize) -> String {
 
 #[derive(Clone, Copy)]
 enum RowAction {
+    Watched(bool),
     Compare,
     Share,
     Note,
@@ -112,6 +113,12 @@ fn download_menu(
     if on_row && (!app.lib.private || !edit.episodes.is_empty()) {
         let mut menu = Menu::new();
         if !app.lib.private {
+            let watched = app
+                .lib
+                .entries
+                .get(&a.id)
+                .is_some_and(|entry| entry.edits.watched(edit));
+            watch::episode_status(&mut menu, RowAction::Watched(!watched), watched);
             app.queue_options(
                 &mut menu,
                 &personal::Video::edited(a, edit),
@@ -341,7 +348,7 @@ impl App {
                 self.lib
                     .entries
                     .get(&id)
-                    .is_some_and(|e| e.edits.finished(edit))
+                    .is_some_and(|e| e.edits.watched(edit))
             })
     }
 
@@ -702,6 +709,11 @@ impl App {
                 }
                 chrome::download_icon(&painter, download.center(), if active { fg } else { weak });
                 match download_menu(&response, &button, self, a, edit) {
+                    Some(RowAction::Watched(watched)) => {
+                        self.lib.entry(a).set_edit_watched(edit, watched);
+                        self.invalidate_lists();
+                        self.dirty = true;
+                    }
                     Some(RowAction::Compare) => {
                         self.edition.comparison = Comparison::Edit(listing);
                         self.open_dialog(Dialog::Panel(Panel::Cuts));
@@ -721,7 +733,7 @@ impl App {
             painter.hline(rect.x_range(), rect.bottom(), ui.visuals().window_stroke);
             let history = self.lib.entries.get(&a.id).map(|e| &e.edits);
             let record = history.and_then(|h| h.records.get(&edit.id));
-            let watched = history.is_some_and(|h| h.finished(listing));
+            let watched = history.is_some_and(|h| h.watched(listing));
             let title = listing.label(self.edit_titles(a.id, edit));
             let time = match record {
                 Some(r) if r.position > 0. => {
@@ -966,12 +978,9 @@ impl App {
     }
 
     fn cut_details(&self, id: u64, version: &Edit) -> (String, String, bool) {
-        let pos = self
-            .lib
-            .entries
-            .get(&id)
-            .and_then(|e| e.edits.records.get(&version.id));
-        let watched = pos.is_some_and(|p| p.watched);
+        let history = self.lib.entries.get(&id).map(|e| &e.edits);
+        let pos = history.and_then(|h| h.records.get(&version.id));
+        let watched = history.is_some_and(|h| h.watched_cut(&version.id));
         let status = if watched {
             "Watched".to_owned()
         } else if let Some(pos) = pos.filter(|p| p.position > 0.) {

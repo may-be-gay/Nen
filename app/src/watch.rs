@@ -2,6 +2,14 @@
 use super::*;
 use egui::{Key, Response, RichText, vec2};
 
+pub(super) fn episode_status<T: Copy>(menu: &mut Menu<T>, action: T, watched: bool) {
+    if watched {
+        menu.add(action, "Remove", "Mark as unwatched");
+    } else {
+        menu.add(action, "Complete", "Mark as watched");
+    }
+}
+
 const STATUS_LABELS: [(&str, &str); 6] = [
     ("CURRENT", "Watching"),
     ("REPEATING", "Rewatching"),
@@ -321,7 +329,7 @@ impl App {
         };
         match action {
             Item::Favorite => {
-                self.lib.entry(a).favorite = !favorite;
+                self.lib.entry(a).set_favorite(!favorite);
                 self.accounts
                     .favorite_changed(a.id, !favorite, self.lib.private);
                 self.dirty = true;
@@ -366,7 +374,7 @@ impl App {
         }
         #[derive(Clone, Copy)]
         enum Item {
-            Complete,
+            ToggleWatched,
             Reset,
             Compare,
             Range,
@@ -384,17 +392,18 @@ impl App {
         let solo = !self.together.connected();
         let aired = !a.upcoming(n, now());
         let mut menu = Menu::new();
-        let mut status = Menu::new();
-        if !watched {
-            status.add(Item::Complete, "Complete", "Mark as completed");
+        let mut more = Menu::new();
+        if !self.lib.private {
+            if aired {
+                episode_status(&mut menu, Item::ToggleWatched, watched);
+            }
+            if aired && a.row_count() > 1 {
+                more.add(Item::Range, "Lists", "Edit episodes");
+            }
+            if time > 0. {
+                more.add(Item::Reset, "Reset", "Reset watch time");
+            }
         }
-        if !self.lib.private && aired && a.row_count() > 1 {
-            status.add(Item::Range, "Lists", "Edit episodes");
-        }
-        if time > 0. {
-            status.add(Item::Reset, "Reset", "Reset watch time");
-        }
-        menu.panel("Changelog", "Watch status", status);
         if aired {
             self.queue_options(&mut menu, &personal::Video::episode(a, n), Item::SoloQueue);
             if self.together.can_queue() {
@@ -427,8 +436,11 @@ impl App {
             return;
         };
         match action {
-            Item::Complete => {
+            Item::ToggleWatched if watched => self.open_episode_range(a, n, true),
+            Item::ToggleWatched => {
                 self.lib.entry(a).complete_episode(n);
+                self.check_filler_gap(a.id);
+                self.invalidate_lists();
                 self.dirty = true;
             }
             Item::Range => self.edit_range(a, n),
@@ -552,6 +564,8 @@ impl App {
                 {
                     self.lib.episode_offsets.insert(*id, value);
                     self.episode_data.offset = value;
+                    let id = *id;
+                    self.check_filler_gap(id);
                     self.dirty = true;
                     return true;
                 }

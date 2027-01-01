@@ -1402,6 +1402,7 @@ enum Mode {
 }
 
 struct SyncInput {
+    from_devices: HashSet<u64>,
     before_import: Option<Arc<HashSet<u64>>>,
     mode: Mode,
     local: WatchList,
@@ -1429,6 +1430,11 @@ impl SyncInput {
     }
     fn for_library(lib: &Library, mode: Mode) -> Self {
         Self {
+            from_devices: lib
+                .entries
+                .iter()
+                .filter_map(|(&id, e)| e.has_synced_progress().then_some(id))
+                .collect(),
             before_import: None,
             mode,
             linked_edits: None,
@@ -1505,7 +1511,7 @@ fn verify_catalog(
                 confirmed.push(row.anime.clone());
             }
         } else if input.favorite_edits.contains_key(&id)
-            || automatic && input.local.contains_key(&id)
+            || automatic && input.local.contains_key(&id) && !input.from_devices.contains(&id)
         {
             missing.push(id);
         }
@@ -1573,6 +1579,9 @@ fn plan_sync(
         baseline.retain(|id, _| !input.local.contains_key(id) || before.contains(id));
     }
     for (&id, row) in remote {
+        if input.from_devices.contains(&id) {
+            continue;
+        }
         if input.unverified.contains_key(&id) || row.anime.id != id || !input.compatible(row) {
             plan.unverified.insert(id);
             continue;
@@ -1691,7 +1700,7 @@ fn plan_sync(
         }
     }
     for (&id, watch) in &input.local {
-        if remote.contains_key(&id) {
+        if remote.contains_key(&id) || input.from_devices.contains(&id) {
             continue;
         }
         if input.unverified.contains_key(&id) {
@@ -1818,12 +1827,16 @@ fn apply_favorites(lib: &mut Library, changes: Favorites, pending: &BTreeMap<u64
             anime,
             ..Default::default()
         });
+        if e.device_favorite {
+            continue;
+        }
         changed |= !e.favorite;
         e.favorite = true;
     }
     for id in changes.remove {
         if !pending.contains_key(&id)
             && let Some(e) = lib.entries.get_mut(&id)
+            && !e.device_favorite
         {
             changed |= e.favorite;
             e.favorite = false;
@@ -1948,6 +1961,7 @@ fn import(lib: &mut Library, row: Entry) -> bool {
         e.start_rewatch();
     }
     e.repeat = row.repeat;
+    e.allow_progress_sync();
     e.status = row.status;
     let advanced = row.progress > e.progress;
     e.progress = row.progress;
@@ -1957,8 +1971,12 @@ fn import(lib: &mut Library, row: Entry) -> bool {
     }
     update_catalog(&mut e.anime, row.anime);
     e.watched.retain(|n| *n > e.progress);
-    if advanced && e.edit_progress_protected() {
+    e.edits.pending.retain(|n| e.watched.contains(n));
+    if advanced && !e.watched.is_empty() {
         e.advance_pending();
+        if e.progress > row.progress {
+            e.check_completion();
+        }
     }
     if e.episode <= e.progress || !e.positions.contains_key(&e.episode) {
         e.episode = e.progress.saturating_add(1)

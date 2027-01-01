@@ -66,7 +66,13 @@ fn limit(a: &Anime) -> u32 {
 
 // Only the consecutive prefix goes to a tracking account. A reset in the
 // middle preserves later watches and the playback positions outside the range.
-fn changed_entry(mut e: Entry, start: u32, end: u32, reset: bool) -> Option<(Entry, usize)> {
+fn changed_entry(
+    mut e: Entry,
+    start: u32,
+    end: u32,
+    reset: bool,
+    labels: Option<(&crate::episodes::State, Option<i32>)>,
+) -> Option<(Entry, usize)> {
     if start == 0 || end < start || end > limit(&e.anime) || e.progress > 100_000 {
         return None;
     }
@@ -103,6 +109,8 @@ fn changed_entry(mut e: Entry, start: u32, end: u32, reset: bool) -> Option<(Ent
         }
         for n in changed {
             e.watched.remove(&n);
+            e.edits.pending.remove(&n);
+            e.local_pending.remove(&n);
             e.manual.remove(&n);
             e.positions.remove(&n);
             e.episode_updated.remove(&n);
@@ -116,12 +124,20 @@ fn changed_entry(mut e: Entry, start: u32, end: u32, reset: bool) -> Option<(Ent
             e.manual.insert(n);
             e.episode_updated.insert(n, time);
             e.watched_at.insert(n, time);
-            e.watched.insert(n);
+            e.queue_completion(n);
         }
         e.advance_pending();
-        e.check_completion();
+        if !labels.is_some_and(|(data, offset)| data.credit_skipped_filler(&mut e, offset)) {
+            e.check_completion();
+        }
+    }
+    if reset && e.edit_progress_protected() {
+        // Resetting an out-of-order episode may leave the count unchanged.
+        // Older completed edits must not put that episode back on startup.
+        e.count_updated = time;
     }
     if e.progress != old {
+        e.allow_progress_sync();
         e.count_updated = time;
         e.episode = e.progress.saturating_add(1);
     }
@@ -202,7 +218,9 @@ fn differences(
             continue;
         }
         let pending = plan.unverified.contains(&id)
-            || (input.unverified.contains_key(&id) && input.local.contains_key(&id));
+            || (input.unverified.contains_key(&id)
+                && (input.favorite_edits.contains_key(&id)
+                    || input.local.contains_key(&id) && !input.from_devices.contains(&id)));
         let action = actions.get(&id).filter(|_| state(here) != state(there));
         // Two identical list counts can still hide finished edits beyond a gap.
         let gap = here
@@ -268,6 +286,7 @@ struct Selection {
     progress: u32,
     updated: u64,
     revision: u64,
+    labels_ready: bool,
 }
 struct Forecast {
     count: usize,
@@ -330,7 +349,12 @@ impl ProgressLine {
 }
 
 // Editing a range must not replace official metadata with an offline search result.
-fn range_entry(local: Option<&Entry>, a: &Anime, key: Selection) -> Option<(Entry, usize)> {
+fn range_entry(
+    local: Option<&Entry>,
+    a: &Anime,
+    key: Selection,
+    labels: Option<(&crate::episodes::State, Option<i32>)>,
+) -> Option<(Entry, usize)> {
     let mut entry = local.cloned().unwrap_or_else(|| Entry {
         anime: a.clone(),
         ..Default::default()
@@ -350,7 +374,7 @@ fn range_entry(local: Option<&Entry>, a: &Anime, key: Selection) -> Option<(Entr
             stored.next_airing = a.next_airing;
         }
     }
-    changed_entry(entry, key.first, key.last, key.reset)
+    changed_entry(entry, key.first, key.last, key.reset, labels)
 }
 
 fn provider_result(after: &Entry, provider: &str, user: &Connected, linked: bool) -> ProgressLine {
@@ -383,6 +407,11 @@ fn provider_result(after: &Entry, provider: &str, user: &Connected, linked: bool
         .map(|v| BTreeMap::from([(id, v.clone())]))
         .unwrap_or_default();
     let input = SyncInput {
+        from_devices: if after.has_synced_progress() {
+            HashSet::from([id])
+        } else {
+            HashSet::new()
+        },
         local: BTreeMap::from([(id, Watch::from_entry(after))]),
         titles: BTreeMap::from([(id, TitleMatch::of(&after.anime))]),
         linked_edits: linked.then(|| HashSet::from([id])),
@@ -417,6 +446,9 @@ fn provider_result(after: &Entry, provider: &str, user: &Connected, linked: bool
 
 impl App {
     pub(in crate::app) fn edit_range(&mut self, a: &Anime, n: u32) {
+        self.open_episode_range(a, n, false);
+    }
+    pub(in crate::app) fn open_episode_range(&mut self, a: &Anime, n: u32, reset: bool) {
         if self.lib.private || a.id == 0 || limit(a) == 0 {
             return;
         }
@@ -425,6 +457,7 @@ impl App {
             anime: a.clone(),
             first: n.to_string(),
             last: n.to_string(),
+            reset,
             ..Default::default()
         };
         self.open_dialog(Dialog::Panel(Panel::Range));
@@ -475,6 +508,16 @@ impl App {
         let first = state.first.parse::<u32>().unwrap_or_default();
         let last = state.last.parse::<u32>().unwrap_or_default();
         let local = self.lib.entries.get(&a.id);
+        let labels = self
+            .selected
+            .as_ref()
+            .filter(|s| s.id == a.id && s.supports_filler_skip())
+            .map(|_| {
+                (
+                    &self.episode_data,
+                    self.lib.episode_offsets.get(&a.id).copied(),
+                )
+            });
         let key = Selection {
             first,
             last,
@@ -483,9 +526,10 @@ impl App {
             progress: local.map_or(0, |e| e.progress),
             updated: local.map_or(0, |e| e.updated),
             revision: local.map_or(0, |e| e.count_updated),
+            labels_ready: labels.is_some_and(|(data, _)| data.labels_ready),
         };
         if state.forecast.as_ref().is_none_or(|(old, _)| *old != key) {
-            let summary = range_entry(local, a, key).map(|(after, count)| Forecast {
+            let summary = range_entry(local, a, key, labels).map(|(after, count)| Forecast {
                 count,
                 progress: after.progress,
                 gaps: availability::ranges(after.watched.iter().copied().collect()),
@@ -587,7 +631,7 @@ impl App {
             return true;
         }
         if apply {
-            let Some((changed, actual)) = range_entry(local, a, key) else {
+            let Some((changed, actual)) = range_entry(local, a, key, labels) else {
                 return false;
             };
             if actual != count || changed.progress != after.progress {

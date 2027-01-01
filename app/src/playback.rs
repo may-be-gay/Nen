@@ -519,7 +519,8 @@ pub struct PlaybackOptions<'a> {
 }
 
 pub struct Player {
-    pub process: Process,
+    process: Process,
+    progress: thread::JoinHandle<()>,
     pub host: crate::video_host::VideoHost,
     commands: mpsc::Sender<Value>,
     scripts: tempfile::TempDir,
@@ -527,6 +528,14 @@ pub struct Player {
     pub events: mpsc::Receiver<Update>,
 }
 impl Player {
+    // Poll before draining events. The process can exit while its pipe still
+    // holds the final position and end-file event. Never block the UI thread.
+    pub fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        if !self.progress.is_finished() {
+            return None;
+        }
+        self.process.0.try_wait().ok().flatten()
+    }
     pub fn preview_dir(&self) -> &Path {
         self.scripts.path()
     }
@@ -733,7 +742,7 @@ impl Player {
         c.arg(format!("--wid={}", host.id()));
         let child = Process(c.arg("--").arg(source).spawn().map_err(|e| e.to_string())?);
         let (tx, events) = mpsc::channel();
-        thread::spawn(move || {
+        let progress = thread::spawn(move || {
             let mut io = None;
             for _ in 0..100 {
                 if let Ok(f) = OpenOptions::new().read(true).write(true).open(&pipe) {
@@ -916,6 +925,7 @@ impl Player {
         });
         Ok(Self {
             process: child,
+            progress,
             scripts,
             _network: network,
             host,
