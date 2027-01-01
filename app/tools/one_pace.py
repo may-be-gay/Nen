@@ -39,6 +39,9 @@ TIMINGS = {
     "704F68EA": 1741, "659EF70C": 1619, "FA5B3DCD": 2734,
     "59510B34": 1450, "B4925314": 1477,  # Fan Letter and Warship Island
     "5D1CA4A2": 1842,  # Arlong Park 05, standard MKV is 10 s longer than the guide
+    "C63FCD71": 1554, "D549B6DF": 2066, "FA5C67B1": 1841,  # Drum Island 06-08
+    "73003149": 1557, "4B8CC4E7": 2185,  # Alabasta 03 and 10
+    "A42DEAED": 2005,  # Egghead 07
     # Extended cuts have their own MKV timings. The guide lists only the standard cut.
     "587689A9": 1884, "4B882BCA": 1548, "7191C79A": 2351, "3B7CBD0F": 2059,
     "6F26FDAB": 1921, "58469AB0": 1994, "425F93B9": 1355, "3EC45BF1": 1888,
@@ -186,15 +189,20 @@ def catalog(arcs, times):
             standard, = [d for d in current if d["cut"] == "$undefined"]
             urls = sources(part, standard)
             crc = urls[0].split("=")[-1]
-            # The site truncates durations to the minute. Use the midpoint
-            # only for new checksums and stand-alone specials missing in the guide.
+            # The site truncates durations to the minute. A stale guide time
+            # can make the player reject the correct file even when its CRC matches.
+            minutes = sum(int(n) * (60 if unit == "hr" else 1)
+                          for n, unit in re.findall(r"(\d+) (hr|min)", part["duration"]))
             seconds = times.get(crc)
             if seconds is None:
-                minutes = sum(int(n) * (60 if unit == "hr" else 1)
-                              for n, unit in re.findall(r"(\d+) (hr|min)", part["duration"]))
                 if not minutes:
                     raise ValueError(part["duration"])
                 seconds = minutes * 60 + 30
+            elif minutes and seconds // 60 != minutes:
+                raise ValueError(
+                    f"Check MKV duration for {part['slug']} [{crc}]: "
+                    f"{seconds}s does not match {part['duration']}"
+                )
             item = dict(id=part["slug"], arc=arc["title"],
                         number=part["slug"].removeprefix(arc["slug"] + "-"),
                         title=part["title"] if part["title"] != "$undefined" else arc["title"],
