@@ -601,16 +601,6 @@ impl App {
     pub(super) fn edition_rows(&mut self, ui: &mut Ui, a: &Anime, open: f32) {
         if !self.room_can_edit() {
             ui.weak("Only the host can start an edit. Everyone needs a compatible version.");
-        } else if let Some(entry) = self.lib.entries.get(&a.id)
-            && !entry.watched.is_empty()
-        {
-            let next = entry.required_tv_episode();
-            if chrome::quiet_button(ui, &format!("Waiting for TV episode {next}"), true) {
-                self.edition.shown = false;
-                self.hide_filler = false;
-                self.show_all_episodes = true;
-                self.episode_data.scroll_to = Some(next);
-            }
         }
         let (offset, rows) = edits::arc_with_offset(a.id, self.edition.arc);
         let descending = self.descending;

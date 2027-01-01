@@ -695,19 +695,27 @@ impl App {
         }
         let guide = self.watch_order.guide.clone();
         let width = ui.available_width();
+        let action = self.follow_action(&a);
+        let reserve = action.map_or(0., |(_, label, _)| {
+            panels::action_width(ui, label) + ui.spacing().item_spacing.x
+        });
+        let inline = width - reserve >= 132.;
         ui.horizontal_wrapped(|ui| {
             panels::filter(
                 ui,
                 &mut self.watch_order.series_filter,
                 "Season, film, special or arc",
-                if self.lib.private || width < 330. {
-                    width
-                } else {
-                    width - 154.
-                },
+                if inline { width - reserve } else { width },
             );
-            if let Some((icon, label, follow)) = self.follow_action(&a)
-                && panels::action(ui, icon, label, false).clicked()
+            if let Some((icon, label, follow)) = action
+                && panels::sized_action(
+                    ui,
+                    icon,
+                    label,
+                    false,
+                    vec2(if inline { 0. } else { width }, 0.),
+                )
+                .clicked()
             {
                 self.set_following(&a, follow);
             }
