@@ -1,4 +1,4 @@
-//! Wire format shared with service/together/server.mjs and installed clients.
+//! Watch Together messages must stay compatible with installed clients.
 use crate::catalog::{Result, valid_hash};
 use eframe::egui::Context;
 use serde::Deserialize;

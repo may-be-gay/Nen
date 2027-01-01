@@ -4,9 +4,9 @@ on:
     # The Windows release workflow builds the Rust app on main.
     branches-ignore: [main]
     tags: ["**"]
-    paths: ["app/**", "service/together/**", "LICENSE", ".github/workflows/**"]
+    paths: ["app/**", "LICENSE", ".github/workflows/**"]
   pull_request:
-    paths: ["app/**", "service/together/**", "LICENSE", ".github/workflows/**"]
+    paths: ["app/**", "LICENSE", ".github/workflows/**"]
   workflow_dispatch:
 permissions:
   contents: read
