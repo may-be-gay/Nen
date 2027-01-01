@@ -1,5 +1,5 @@
 use super::*;
-use crate::options::Choices;
+use crate::options::{AutoSkip, Choices};
 use dialogs::switch;
 use egui::{RichText, vec2};
 use settings_search::anchor;
@@ -51,8 +51,12 @@ fn section(ui: &mut Ui, name: &str) {
 }
 
 fn options(ui: &mut Ui, items: &mut [(&str, &str, &mut bool, &str)]) -> bool {
-    let mut changed = false;
     let columns = if ui.available_width() >= 430. { 2 } else { 1 };
+    option_grid(ui, columns, items)
+}
+
+fn option_grid(ui: &mut Ui, columns: usize, items: &mut [(&str, &str, &mut bool, &str)]) -> bool {
+    let mut changed = false;
     for row in items.chunks_mut(columns) {
         ui.columns(columns, |cols| {
             for (col, (key, label, value, help)) in cols.iter_mut().zip(row) {
@@ -64,6 +68,31 @@ fn options(ui: &mut Ui, items: &mut [(&str, &str, &mut bool, &str)]) -> bool {
                 }
             }
         });
+    }
+    changed
+}
+
+fn skip_options(ui: &mut Ui, current: AutoSkip, settings: &mut Choices) -> bool {
+    let mut skip = current;
+    let columns = if ui.available_width() >= 390. { 3 } else { 1 };
+    let changed = option_grid(
+        ui,
+        columns,
+        &mut [
+            ("intro", "Skip intros", &mut skip.intros, ""),
+            ("outro", "Skip outros", &mut skip.outros, ""),
+            ("recap", "Skip recaps", &mut skip.recaps, ""),
+        ],
+    );
+    // Leave untouched switches inherited from the profile.
+    if skip.intros != current.intros {
+        settings.skip_intros = Some(skip.intros);
+    }
+    if skip.outros != current.outros {
+        settings.skip_outros = Some(skip.outros);
+    }
+    if skip.recaps != current.recaps {
+        settings.skip_recaps = Some(skip.recaps);
     }
     changed
 }
@@ -276,8 +305,6 @@ impl App {
                     &mut lib.prepare_next,
                     "Find the next episode in advance.",
                 ),
-                ("intro", "Skip intros and outros", &mut lib.skip_themes, ""),
-                ("recap", "Skip recaps", &mut lib.skip_recaps, ""),
                 (
                     "story",
                     "Suggest the next season",
@@ -302,6 +329,8 @@ impl App {
         if scope != lib.scoped() {
             lib.player.per_anime = Some(scope);
         }
+
+        self.dirty |= skip_options(ui, lib.auto_skip(None), &mut lib.player.global);
 
         ui.add_space(7.);
         step_row(ui, |ui| {
@@ -556,17 +585,7 @@ impl App {
                 if filler {
                     self.filler_toggle(ui, id);
                 }
-                let mut themes = settings.skip_themes.unwrap_or(self.lib.skip_themes);
-                let mut recaps = settings.skip_recaps.unwrap_or(self.lib.skip_recaps);
-                let intros = switch(ui, "Skip intros and outros", &mut themes);
-                let recap = switch(ui, "Skip recaps", &mut recaps);
-                if intros {
-                    settings.skip_themes = Some(themes);
-                }
-                if recap {
-                    settings.skip_recaps = Some(recaps);
-                }
-                intros || recap
+                skip_options(ui, self.lib.auto_skip(Some(id)), settings)
             },
         );
         if prefer_extended != self.lib.player.one_pace.extended {

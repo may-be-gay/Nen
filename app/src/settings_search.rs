@@ -1,4 +1,5 @@
 use super::*;
+use crate::options::Choices;
 use egui::{Key, Modifiers, Rect, RichText, vec2};
 
 // Each hit points into a real settings page. Search never edits a copy of a value.
@@ -106,12 +107,8 @@ const INDEX: &[Hit] = &[
         "cast interview discussion",
         "extras",
     ),
-    (
-        "Player",
-        "Skip intros and outros",
-        "opening ending op ed themes",
-        "intro",
-    ),
+    ("Player", "Skip intros", "opening op themes", "intro"),
+    ("Player", "Skip outros", "ending ed credits themes", "outro"),
     ("Player", "Skip recaps", "summary", "recap"),
     (
         "Player",
@@ -490,7 +487,8 @@ impl App {
                 "shadow" => choice.is_some_and(|c| c.shadow.is_some()),
                 "delay" => choice.is_some_and(|c| c.delay.is_some()),
                 "style" => choice.is_some_and(|c| c.custom_style.is_some()),
-                "intro" => choice.is_some_and(|c| c.skip_themes.is_some()),
+                "intro" => choice.and_then(Choices::intros).is_some(),
+                "outro" => choice.and_then(Choices::outros).is_some(),
                 "recap" => choice.is_some_and(|c| c.skip_recaps.is_some()),
                 "comments" => self.lib.hide_comments_by_anime.contains_key(&a.id),
                 "provider" => choice.is_some_and(|c| c.provider.is_some()),

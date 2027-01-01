@@ -48,13 +48,31 @@ pub struct Choices {
     pub shadow: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_style: Option<bool>,
+    // Existing profiles can have a single override for both themes.
     pub skip_themes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_intros: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_outros: Option<bool>,
     pub skip_recaps: Option<bool>,
     pub groups: String,
     pub provider: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+pub struct AutoSkip {
+    pub intros: bool,
+    pub outros: bool,
+    pub recaps: bool,
+}
+
 impl Choices {
+    pub fn intros(&self) -> Option<bool> {
+        self.skip_intros.or(self.skip_themes)
+    }
+    pub fn outros(&self) -> Option<bool> {
+        self.skip_outros.or(self.skip_themes)
+    }
     pub fn adjust(&mut self, key: &str, value: f64) -> bool {
         match key {
             "delay" if (-3600.0..=3600.0).contains(&value) => {
@@ -71,6 +89,24 @@ impl Choices {
 }
 
 impl Library {
+    pub fn auto_skip(&self, id: Option<u64>) -> AutoSkip {
+        let global = &self.player.global;
+        let title = id.and_then(|id| self.anime_choices(id));
+        AutoSkip {
+            intros: title
+                .and_then(Choices::intros)
+                .or(global.intros())
+                .unwrap_or(self.skip_themes),
+            outros: title
+                .and_then(Choices::outros)
+                .or(global.outros())
+                .unwrap_or(self.skip_themes),
+            recaps: title
+                .and_then(|c| c.skip_recaps)
+                .or(global.skip_recaps)
+                .unwrap_or(self.skip_recaps),
+        }
+    }
     pub fn scoped(&self) -> bool {
         self.player
             .per_anime

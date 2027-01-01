@@ -2528,8 +2528,11 @@ impl App {
         let can_recover = self.recovery_allowed();
         if let Some(p) = &mut self.playing {
             let exit = p.player.exit_status();
+            let was_ended = p.end;
+            let mut finish_outro = false;
             for event in p.player.events.try_iter() {
                 match event {
+                    Update::Action(a) if a == "finish-outro" => finish_outro = true,
                     Update::Action(a) if a == "stats" || a == "close-stats" => {
                         p.stats_open = a == "stats";
                         if p.stats_open {
@@ -2626,12 +2629,7 @@ impl App {
                     }
                     Update::Position(n) => p.position = n,
                     Update::Duration(n) => p.duration = n,
-                    Update::End => {
-                        if !p.private && !p.end {
-                            self.log.record(Event::PlayerEnd);
-                        }
-                        p.end = true;
-                    }
+                    Update::End => p.end = true,
                     Update::Error(e) => {
                         if !p.private {
                             self.log.record(Event::PlayerFailed);
@@ -2652,7 +2650,22 @@ impl App {
                 || self.source_switch.is_some() && p.buffering)
                 && p.started.elapsed() > startup_limit;
             let mismatched = matches!(p.item,Item::Edit(_,edit,_) if p.duration > 0. && !edit.matches_duration(p.duration));
-            if timeout || mismatched || exit.is_some() {
+            // A skip to the end has no remaining frame for mpv to report.
+            // Use the normal completion path, including sleep and autoplay.
+            let finish_outro = finish_outro
+                && !p.shared
+                && p.video_ready
+                && p.duration > 0.
+                && !mismatched
+                && !timeout;
+            if finish_outro {
+                p.position = p.duration;
+                p.end = true;
+            }
+            if p.end && !was_ended && !p.private {
+                self.log.record(Event::PlayerEnd);
+            }
+            if timeout || mismatched || exit.is_some() || finish_outro {
                 // Accept a missing end-file only at the last frame of a clean
                 // exit. A seek, an interrupted stream or a badge is not enough.
                 if !p.end

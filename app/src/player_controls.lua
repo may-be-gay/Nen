@@ -1,5 +1,5 @@
 local assdraw = require "mp.assdraw"
-local options = {series="false", skip_themes="false", skip_recaps="false", together="false", private="false", next="false", speed_slider="true", seek_seconds=5}
+local options = {series="false", skip_intros="false", skip_outros="false", skip_recaps="false", together="false", private="false", next="false", speed_slider="true", seek_seconds=5}
 require("mp.options").read_options(options, "nen")
 local overlay = mp.create_osd_overlay("ass-events")
 local activity = mp.get_time()
@@ -479,8 +479,25 @@ mp.register_script_message("nen-markers",function(value)
     end
     update_markers()
 end)
+local function skip_name(m)
+    if not m then return nil end
+    if m.kind=="recap" then return "recap" end
+    if m.kind=="op" or m.kind=="mixed-op" then return "intro" end
+    if m.kind=="ed" or m.kind=="mixed-ed" then return "outro" end
+end
+-- Mixed endings may include dialogue over the credits. Keep those manual.
+local auto_skip = {
+    op=options.skip_intros=="true", ["mixed-op"]=options.skip_intros=="true",
+    ed=options.skip_outros=="true", recap=options.skip_recaps=="true"
+}
 local function skip(m)
     skipped[m.kind]=true
+    local duration=mp.get_property_number("duration",0)
+    if solo and skip_name(m)=="outro" and duration>0 and m.stop>=duration-.25 and not session.scene_start then
+        -- Seeking past the last frame may close mpv without a final position.
+        action("finish-outro")
+        return
+    end
     undo=mp.get_property_number("time-pos",0)
     jump(m.stop)
 end
@@ -489,12 +506,7 @@ local function active_marker(time)
     for _,kind in ipairs(kinds) do
         local m=segments_for_playback[kind]
         if m and m.start and m.stop and time>=m.start and time<m.stop and not ignored[kind] then
-            local enabled=(kind=="recap" and options.skip_recaps=="true") or
-                (kind~="recap" and options.skip_themes=="true")
-            if kind=="mixed-ed" or kind=="ed" and not m.manual and m.stop>=mp.get_property_number("duration",0)-.25 then
-                enabled=false
-            end
-            if options.together~="true" and not skipped[kind] and enabled and not mp.get_property_native("pause") then
+            if solo and auto_skip[kind] and not skipped[kind] and not mp.get_property_native("pause") then
                 skip(m)
                 return
             end
@@ -504,12 +516,6 @@ local function active_marker(time)
 end
 -- Only announce the same, currently actionable segment used by the overlay.
 -- In particular, never accept a target time from a paired device.
-local function skip_name(m)
-    if not m then return nil end
-    if m.kind=="recap" then return "recap" end
-    if m.kind=="op" or m.kind=="mixed-op" then return "intro" end
-    if m.kind=="ed" or m.kind=="mixed-ed" then return "outro" end
-end
 local function phone_marker(m)
     if not tools.phone then m=nil end
     if session.phone_marker~=m then

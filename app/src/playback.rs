@@ -591,6 +591,7 @@ impl Player {
         )
         .map_err(|e| e.to_string())?;
         let choice = settings.choices(series_id);
+        let skip = settings.auto_skip(series_id);
         c.env(
             "NEN_PLAYER_OPTIONS",
             json!({
@@ -642,8 +643,8 @@ impl Player {
         .arg(format!("--start={}", start.max(0.)))
         .arg(format!("--script={}", controls.display()))
         .arg(format!(
-            "--script-opts=nen-series={},nen-skip_themes={},nen-skip_recaps={},nen-together={},nen-private={},nen-next={},nen-seek_seconds={},nen-speed_slider={}",
-            series, choice.skip_themes.unwrap_or(settings.skip_themes), choice.skip_recaps.unwrap_or(settings.skip_recaps), together, settings.private, next, settings.seek_seconds, settings.speed_slider
+            "--script-opts=nen-series={series},nen-skip_intros={},nen-skip_outros={},nen-skip_recaps={},nen-together={together},nen-private={},nen-next={next},nen-seek_seconds={},nen-speed_slider={}",
+            skip.intros, skip.outros, skip.recaps, settings.private, settings.seek_seconds, settings.speed_slider
         ))
         .arg(format!("--volume-max={}", settings.max_volume))
         .arg(format!("--volume={}", settings.volume.min(settings.max_volume)))
