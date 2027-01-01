@@ -282,6 +282,7 @@ fn anime_tabs(ui: &mut Ui, tab: &mut &'static str, lib: &Library, id: u64) -> bo
         let can_reset = lib.anime_choices(id).is_some()
             || lib.anime_audio(id).is_some()
             || lib.skip_filler.contains(&id)
+            || lib.hide_comments_by_anime.contains_key(&id)
             || (id == edits::ONE_PIECE && !lib.player.one_pace.is_default());
         if ui.available_size_before_wrap().x < 118. {
             ui.end_row();
@@ -496,6 +497,7 @@ impl App {
         #[derive(Clone, Copy)]
         enum Item {
             ToggleWatched,
+            Comments,
             Reset,
             Compare,
             Range,
@@ -537,7 +539,9 @@ impl App {
         if solo {
             menu.add(Item::Source, "Source", "Choose a source");
         }
-        let mut more = Menu::new();
+        if self.lib.show_comments(a.id) {
+            menu.add(Item::Comments, "Contact", "Comments");
+        }
         if aired
             && edits::catalog(a.id)
                 .iter()
@@ -567,6 +571,7 @@ impl App {
                 self.dirty = true;
             }
             Item::Note => self.open_note(a, n),
+            Item::Comments => self.show_comments(&target.ctx, a, comments::Scope::Episode(n)),
             Item::Queue => self.queue_episode(a, n),
             Item::SoloQueue(place) => {
                 self.queue_from_menu(&target.ctx, personal::Video::episode(a, n), place)

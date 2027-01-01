@@ -214,7 +214,8 @@ impl App {
                 ui.add_space(8.);
                 ui.horizontal(|ui| {
                     let settings = !self.lib.private && a.id != 0;
-                    let count = 3. + f32::from(settings);
+                    let show_comments = self.lib.show_comments(a.id);
+                    let count = 3. + f32::from(show_comments) + f32::from(settings);
                     let side = ((poster_width - 3. * (count - 1.)) / count)
                         .floor()
                         .min(33.);
@@ -245,6 +246,9 @@ impl App {
                         self.accounts
                             .favorite_changed(a.id, !favorite, self.lib.private);
                         self.dirty = true;
+                    }
+                    if show_comments && button(ui, "Contact", "Comments").clicked() {
+                        self.show_comments(ui.ctx(), &a, comments::Scope::Anime);
                     }
                     if settings && button(ui, "Settings", "Anime settings").clicked() {
                         self.open_anime_settings(&a);
@@ -776,6 +780,7 @@ impl App {
         let offset = self.lib.episode_offsets.get(&a.id).copied();
         let compact = self.lib.compact;
         let small_preview = !compact && ui.ctx().content_rect().width() <= 548.;
+        let show_comments = self.episodes_open && self.lib.show_comments(a.id);
         let (height, size) = self.episode_size(ui);
         // A long series needs only the rows in the viewport. The filler filter
         // is the one case where display indices don't map directly to episodes.
@@ -831,8 +836,10 @@ impl App {
             let r = row(i);
             let future = a.upcoming(n, now);
             let enabled = !future && self.episodes_open;
+            let chat = show_comments.then(|| comments::button_rect(r));
+            let play = chat.map_or(r, |area| r.with_max_x(area.left() - 4.));
             let resp = ui.interact(
-                r.intersect(panel),
+                play.intersect(panel),
                 ui.id().with(("ep", a.id, n)),
                 if enabled {
                     Sense::click()
@@ -894,7 +901,7 @@ impl App {
                 && !self.lib.notes.is_empty()
                 && self.lib.notes.contains_key(&format!("{}:{n}", a.id));
             let stacked = small_preview && (!badge.is_empty() || watched || has_note);
-            let mut right = r.right() - 8.;
+            let mut right = play.right() - 8.;
             for text in [
                 badge.as_str(),
                 if watched { "Watched" } else { "" },
@@ -936,7 +943,7 @@ impl App {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, text)
             });
             let y = if stacked {
-                right = r.right() - 8.;
+                right = play.right() - 8.;
                 y - 12.
             } else {
                 y
@@ -966,10 +973,16 @@ impl App {
                     weak,
                 );
             }
+            if future {
+                p.rect_filled(r, 0, ui.visuals().panel_fill.gamma_multiply(0.4));
+            }
+            if let Some(area) = chat
+                && panel.contains_rect(area)
+                && comments::episode_button(ui, area, &resp, popup_open)
+            {
+                self.show_comments(ui.ctx(), a, comments::Scope::Episode(n));
+            }
             if !enabled {
-                if future {
-                    p.rect_filled(r, 0, ui.visuals().panel_fill.gamma_multiply(0.4));
-                }
                 continue;
             }
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);

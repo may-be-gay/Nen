@@ -110,27 +110,31 @@ impl App {
         }
         let tabbed = matches!(dialog, Dialog::Settings | Dialog::Help);
         let editor = dialog == Dialog::Shelves;
-        let cast = dialog == Dialog::Panel(Panel::Credits);
-        let fixed_header = matches!(
-            dialog,
-            Dialog::Panel(Panel::Credits | Panel::Picks | Panel::Series)
-        ) && panels::fixed_header(ctx);
+        let with_subtitle = matches!(dialog, Dialog::Panel(Panel::Credits | Panel::Comments));
+        let fit_comments = dialog == Dialog::Panel(Panel::Comments) && self.comments.fit_contents();
+        let fixed_header = !fit_comments
+            && matches!(
+                dialog,
+                Dialog::Panel(Panel::Credits | Panel::Comments | Panel::Picks | Panel::Series)
+            )
+            && panels::fixed_header(ctx);
         let batch = matches!(dialog, Dialog::Batch | Dialog::Download);
         let record = batch || matches!(dialog, Dialog::Watch | Dialog::NewList);
         let library = editor || record;
         let finding = dialog.is_source();
-        let fit_panel = matches!(
-            dialog,
-            Dialog::Panel(
-                Panel::Group
-                    | Panel::Phone
-                    | Panel::Cuts
-                    | Panel::Story
-                    | Panel::Range
-                    | Panel::Recommend
-                    | Panel::Advisory
-            )
-        );
+        let fit_panel = fit_comments
+            || matches!(
+                dialog,
+                Dialog::Panel(
+                    Panel::Group
+                        | Panel::Phone
+                        | Panel::Cuts
+                        | Panel::Story
+                        | Panel::Range
+                        | Panel::Recommend
+                        | Panel::Advisory
+                )
+            );
         let source_size = egui::Id::new((
             "source-height",
             dialog,
@@ -139,6 +143,9 @@ impl App {
         let source_limit = ctx.content_rect().size() * vec2(0.9, 0.85);
         let size = if let Dialog::Panel(panel) = dialog {
             let mut size = panel.size();
+            if fit_comments {
+                size.x = 586.;
+            }
             if fit_panel {
                 size.y = ctx
                     .data(|d| d.get_temp::<f32>(source_size))
@@ -293,7 +300,7 @@ impl App {
                 let compact_help = dialog == Dialog::Help && size.y < 460.;
                 let short = compact_help || (tabbed && size.y < 300.);
                 let footer_height = if short { 25. } else { 44. };
-                let header_height = if order || cast {
+                let header_height = if order || with_subtitle {
                     watch_order::ORDER_HEADER
                 } else if short {
                     45.
@@ -336,7 +343,9 @@ impl App {
                             ui.visuals().weak_text_color(),
                         );
                     }
-                } else if order || cast {
+                } else if dialog == Dialog::Panel(Panel::Comments) {
+                    self.comments_heading(ui, title_area);
+                } else if order || with_subtitle {
                     self.order_heading(ui, title_area, title);
                 } else if !finding {
                     let inset = if library { 28. } else { 27. };
@@ -445,7 +454,7 @@ impl App {
                             "Changelog",
                         ]
                     } else {
-                        &["FAQ", "Contact", "Donate"]
+                        &["FAQ", "Feedback", "Contact", "Donate"]
                     };
                     let fit_tabs = dialog == Dialog::Settings && nav.height() < 409.;
                     let inset = if short || fit_tabs { 5. } else { 20. };
@@ -521,7 +530,7 @@ impl App {
                     self.updates
                         .build_footer(ui, pos2(r.left() + 27., bottom + footer_height * 0.5));
                 }
-                if !finding && !library && !order && !cast {
+                if !finding && !library && !order && !with_subtitle {
                     ui.painter().hline(r.x_range(), top, line);
                 }
                 let body = if editor {
@@ -584,7 +593,7 @@ impl App {
                         egui::Margin {
                             left: if body.width() < 420. { 16 } else { 27 },
                             right: if body.width() < 420. { 16 } else { 27 },
-                            top: if cast { 4 } else { 15 },
+                            top: if with_subtitle { 4 } else { 15 },
                             bottom: if fixed_header { 12 } else { 22 },
                         }
                     } else if tabbed {
@@ -782,6 +791,7 @@ impl App {
         ui.add_space(4.);
         self.dirty |= switch(ui, "Compact view", &mut self.lib.compact);
         self.dirty |= switch(ui, "Episode names", &mut self.lib.episode_names);
+        self.dirty |= switch(ui, "Hide comments", &mut self.lib.hide_comments);
         for (name, hidden) in [
             ("AniList link", &mut self.lib.hide_anilist),
             ("MyAnimeList link", &mut self.lib.hide_mal),
@@ -804,6 +814,7 @@ impl App {
                 .inner
         {
             self.change_search_privacy(ui.ctx());
+            self.reset_diagnostics();
             self.playback = Default::default();
             self.dirty = true;
             if let Some(p) = &mut self.playing {
@@ -944,7 +955,7 @@ impl App {
             _ => {}
         }
     }
-    fn help_tab(&self, ui: &mut Ui, compact: bool) {
+    fn help_tab(&mut self, ui: &mut Ui, compact: bool) {
         ui.add_space(2.);
         ui.spacing_mut().item_spacing = vec2(7., 9.);
         ui.spacing_mut().button_padding = vec2(14., 8.);
@@ -956,6 +967,7 @@ impl App {
                 .color(muted)
         };
         match self.tab {
+            "Feedback" => self.feedback.show(ui, &self.log, compact),
             "Contact" => {
                 ui.label(egui::RichText::new("Contact support").font(chrome::bold(15.)));
                 ui.label(paragraph("Include your Nen version, the title and episode, and the steps to repeat the problem."));
@@ -1087,6 +1099,7 @@ pub(super) fn switch_response(ui: &mut Ui, label: &str, value: &mut bool) -> egu
             "Share activity on Discord" => "discord",
             "Compact view" => "compact",
             "Episode names" => "names",
+            "Hide comments" => "comments",
             "Blur unwatched episode images" => "blur",
             "Spoiler protection" => "spoilers",
             "Private session" => "private",

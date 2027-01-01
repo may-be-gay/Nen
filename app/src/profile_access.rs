@@ -263,6 +263,8 @@ impl App {
         }
         self.gate.clear();
         self.gate.target = Some(id);
+        self.comments = Default::default();
+        self.feedback = Default::default();
         self.gate.cancel = cancel;
         self.profile_sync = Default::default();
         self.dialog = None;
@@ -419,6 +421,8 @@ impl App {
             self.phone = Default::default();
             self.discord = Default::default();
             self.notice.clear();
+            self.comments = Default::default();
+            self.feedback = Default::default();
             let original = std::mem::replace(self, guest);
             self.gate.guest = Some(Guest {
                 previous: Box::new(original),

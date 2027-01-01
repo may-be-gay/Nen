@@ -1,6 +1,7 @@
 use super::*;
 #[path = "profile_picture.rs"]
 mod picture;
+pub(super) use picture::{comment_avatar, load_comment_avatar};
 #[path = "sync_preview.rs"]
 mod preview;
 use crate::library::Entry;
@@ -1220,6 +1221,10 @@ impl Accounts {
             .map(|account| account.user.as_str())
     }
 
+    pub(super) fn comment_users(&self) -> (Option<String>, Option<String>) {
+        let user = |provider| self.users.get(provider).map(|account| account.user.clone());
+        (user(ANI), user(MAL))
+    }
     pub(super) fn block_switch(&self) -> bool {
         self.busy || self.review.is_some()
     }
@@ -2109,6 +2114,11 @@ fn authorize(
 ) -> Result<Credentials> {
     active(cancel)?;
     let saved_login = login.is_none();
+    // Sync and comments may both need the same rotating MyAnimeList token.
+    // Read it after the other worker has finished renewing it.
+    static MAL_RENEWAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _renewal = (saved_login && provider == MAL)
+        .then(|| MAL_RENEWAL.lock().unwrap_or_else(|e| e.into_inner()));
     let mut auth = if let Some(login) = login {
         login.finish(cancel)?
     } else {
@@ -2116,18 +2126,25 @@ fn authorize(
     };
     active(cancel)?;
     if provider == MAL && auth.expires < now() + 60 {
-        let mut renewed = exchange(&[
+        let renewed = exchange(&[
             ("grant_type", "refresh_token"),
             ("refresh_token", &auth.refresh),
         ])?;
         active(cancel)?;
-        renewed.user = auth.user;
-        renewed.picture = auth.picture;
-        renewed.synced = auth.synced;
-        renewed.baseline = auth.baseline;
-        renewed.favorites = auth.favorites;
-        renewed.totals = auth.totals;
-        auth = renewed;
+        if saved_login {
+            // The user may have disconnected or replaced this account during the request.
+            let current = Credentials::read(path)?;
+            if current.user != auth.user
+                || current.refresh != auth.refresh
+                || current.token != auth.token
+            {
+                return Err("The linked account changed. Check it again.".into());
+            }
+            auth = current;
+        }
+        auth.token = renewed.token;
+        auth.refresh = renewed.refresh;
+        auth.expires = renewed.expires;
         // A renewal may invalidate the previous refresh token.
         if saved_login {
             auth.save(path)?;
@@ -2481,6 +2498,27 @@ impl ProfileLogin {
         }
         Ok(())
     }
+}
+
+// Use the active profile's saved accounts on the comments worker. Never
+// switch to a different commenter if one of the two accounts changes.
+pub(super) fn comment_access_tokens(
+    root: &Path,
+    profile: u32,
+    anilist: Option<&str>,
+    mal: Option<&str>,
+) -> Option<BTreeMap<&'static str, String>> {
+    let mut tokens = BTreeMap::new();
+    for (provider, key, user) in [(MAL, "mal", mal), (ANI, "anilist", anilist)] {
+        let Some(expected) = user else { continue };
+        let path = account_file(root, profile, provider);
+        let auth = authorize(&path, provider, None, &Cancel::default()).ok()?;
+        if auth.user != expected || expected.is_empty() || !valid_token(&auth.token) {
+            return None;
+        }
+        tokens.insert(key, auth.token);
+    }
+    (!tokens.is_empty()).then_some(tokens)
 }
 
 fn account_heading(ui: &mut Ui, label: &str) {

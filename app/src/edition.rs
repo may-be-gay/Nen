@@ -68,6 +68,7 @@ pub(super) fn download_label(id: u64, source: usize) -> String {
 enum RowAction {
     Watched(bool),
     Compare,
+    Comments,
     Note,
     Download(usize),
     Queue(personal::QueueAction),
@@ -109,7 +110,7 @@ fn download_menu(
         };
         downloads.add(RowAction::Download(i), icon, download_label(a.id, i));
     }
-    if on_row && (!app.lib.private || !edit.episodes.is_empty()) {
+    if on_row && (!app.lib.private || !edit.episodes.is_empty() || app.lib.show_comments(a.id)) {
         let mut menu = Menu::new();
         if !app.lib.private {
             let watched = app
@@ -125,6 +126,9 @@ fn download_menu(
             );
         }
         menu.panel("Download", "Download episode", downloads);
+        if app.lib.show_comments(a.id) {
+            menu.add(RowAction::Comments, "Contact", "Comments");
+        }
         let mut more = Menu::new();
         if !edit.episodes.is_empty() {
             more.add(RowAction::Compare, "Compare", "Compare versions");
@@ -631,6 +635,7 @@ impl App {
         let end = ((clip.bottom() - panel.top()) / height).ceil() as usize;
         // A click that dismisses the download menu must not also start playback.
         let popup_open = egui::Popup::is_any_open(ui.ctx());
+        let show_comments = self.lib.show_comments(a.id);
         for i in start..end.min(rows.len()) {
             let position = index(i);
             let listing = &rows[position];
@@ -641,14 +646,16 @@ impl App {
             // Keep the download button outside the play target.
             let download =
                 Rect::from_center_size(rect.right_center() - vec2(24., 0.), vec2(32., 32.));
+            let chat = download.translate(vec2(-36., 0.));
+            let actions = if show_comments { chat } else { download };
             let cut = listing.extended.is_some().then(|| {
                 let width = if width < 480. { 96. } else { 116. };
                 Rect::from_center_size(
-                    download.left_center() - vec2(width / 2. + 8., 0.),
+                    actions.left_center() - vec2(width / 2. + 8., 0.),
                     vec2(width, 30.),
                 )
             });
-            let play = rect.with_max_x(cut.map_or(download.left(), |r| r.left()) - 4.);
+            let play = rect.with_max_x(cut.map_or(actions.left(), |r| r.left()) - 4.);
             let response = ui.interact(
                 play.intersect(panel),
                 ui.id().with(("edit", a.id, &listing.id)),
@@ -665,6 +672,9 @@ impl App {
                 painter.rect_filled(rect, 0, ui.visuals().widgets.hovered.bg_fill);
             }
             if self.episodes_open && panel.contains_rect(download) {
+                if show_comments && comments::episode_button(ui, chat, &response, popup_open) {
+                    self.show_comments(ui.ctx(), a, comments::Scope::Edit(listing));
+                }
                 if let Some(area) = cut {
                     let mut picker = ui.new_child(
                         egui::UiBuilder::new()
@@ -713,6 +723,9 @@ impl App {
                         self.open_dialog(Dialog::Panel(Panel::Cuts));
                     }
                     Some(RowAction::Note) => self.open_edit_note(a, edit),
+                    Some(RowAction::Comments) => {
+                        self.show_comments(ui.ctx(), a, comments::Scope::Edit(listing))
+                    }
                     Some(RowAction::Download(source)) => self.download_edit(a.id, edit, source),
                     Some(RowAction::Queue(place)) => {
                         self.queue_from_menu(ui.ctx(), personal::Video::edited(a, edit), place)

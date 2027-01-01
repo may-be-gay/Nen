@@ -24,7 +24,7 @@ getrandom = "0.4"
 raw-window-handle = "0.6"
 socket2 = "0.6"
 tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock","Win32_NetworkManagement_Dns","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Graphics_Gdi","Win32_System_JobObjects","Win32_System_Threading","Win32_System_Pipes","Win32_Storage_FileSystem","Win32_Security_Cryptography","Win32_Foundation","Win32_System_SystemInformation","Win32_System_Time","Win32_UI_HiDpi","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices","Win32_Networking_WinSock","Win32_NetworkManagement_Dns","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Graphics_Gdi","Win32_System_JobObjects","Win32_System_Threading","Win32_System_Pipes","Win32_Storage_FileSystem","Win32_Security_Cryptography","Win32_Foundation","Win32_System_SystemInformation","Win32_System_Time","Win32_UI_HiDpi","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_UI_Input_KeyboardAndMouse"] }
 tungstenite = { version = "0.30.0", features = ["native-tls"] }
 sha2 = { version = "0.11.3", default-features = false }
 ed25519-dalek = { version = "3", default-features = false }

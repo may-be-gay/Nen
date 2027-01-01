@@ -33,6 +33,12 @@ const INDEX: &[Hit] = &[
     ("App", "Episode names", "show titles spoilers", "names"),
     (
         "App",
+        "Hide comments",
+        "discussion button anime episode",
+        "comments",
+    ),
+    (
+        "App",
         "Blur unwatched images",
         "thumbnails preview hide posters",
         "blur",
@@ -486,6 +492,7 @@ impl App {
                 "style" => choice.is_some_and(|c| c.custom_style.is_some()),
                 "intro" => choice.is_some_and(|c| c.skip_themes.is_some()),
                 "recap" => choice.is_some_and(|c| c.skip_recaps.is_some()),
+                "comments" => self.lib.hide_comments_by_anime.contains_key(&a.id),
                 "provider" => choice.is_some_and(|c| c.provider.is_some()),
                 "groups" => choice.is_some_and(|c| !c.groups.is_empty()),
                 "pair" => choice.is_some_and(|c| !c.audio_pairs.is_empty()),

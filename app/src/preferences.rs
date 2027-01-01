@@ -535,12 +535,17 @@ impl App {
             .round()
             .clamp(25., 10000.) as u16;
         let mut prefer_extended = self.lib.player.one_pace.extended;
+        let was_hidden = !self.lib.show_comments(id);
+        let mut hide_comments = was_hidden;
         let (speed_changed, skip_changed) = paired_settings(
             ui,
             |ui| {
                 let changed = stepper(ui, "Playback speed", &mut speed, 25..=10000, 5, "%").inner;
                 if id == edits::ONE_PIECE {
                     switch(ui, "Prefer One Pace extended cuts", &mut prefer_extended);
+                }
+                if id != 0 {
+                    switch(ui, "Hide comments", &mut hide_comments);
                 }
                 changed
             },
@@ -566,6 +571,14 @@ impl App {
         );
         if prefer_extended != self.lib.player.one_pace.extended {
             self.lib.player.one_pace.set_default(prefer_extended);
+            self.dirty = true;
+        }
+        if hide_comments != was_hidden {
+            if hide_comments == self.lib.hide_comments {
+                self.lib.hide_comments_by_anime.remove(&id);
+            } else {
+                self.lib.hide_comments_by_anime.insert(id, hide_comments);
+            }
             self.dirty = true;
         }
         if speed_changed {

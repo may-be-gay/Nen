@@ -2,6 +2,7 @@
 mod app;
 mod backup;
 mod catalog;
+mod diagnostics;
 mod edits;
 mod episodes;
 mod library;

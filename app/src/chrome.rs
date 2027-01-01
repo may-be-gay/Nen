@@ -611,6 +611,23 @@ pub(super) fn icon(ui: &Ui, key: &str, c: Pos2, color: Color32) {
                 p.circle_filled(knob, 2.5, color);
             }
         }
+        "Report" | "Feedback" => {
+            line(&[
+                (-5., 7.),
+                (-5., -6.),
+                (0., -6.),
+                (1., -4.5),
+                (6., -4.5),
+                (6., 2.),
+                (1., 2.),
+                (0., 0.5),
+                (-5., 0.5),
+            ]);
+        }
+        "Hide user" => {
+            p.circle_stroke(c, 6.6, pen);
+            line(&[(-4.5, -4.5), (4.5, 4.5)]);
+        }
         "Hide filler" | "Show filler" => {
             line(&[
                 (-7., -5.5),

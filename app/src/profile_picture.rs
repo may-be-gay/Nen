@@ -44,6 +44,21 @@ pub(super) fn myanimelist(photo: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(in crate::app) fn comment_avatar(url: &str) -> bool {
+    (allowed(ANI, url) || allowed(MAL, url))
+        && url
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":/._~-?&=".contains(&b))
+        && !url.split(['/', '?']).any(|part| matches!(part, "." | ".."))
+}
+
+pub(in crate::app) fn load_comment_avatar(ctx: &Context, url: &str) -> Option<TextureHandle> {
+    if !comment_avatar(url) {
+        return None;
+    }
+    Portrait::load(ctx, url)
+}
+
 // Keep textures with the sign-in. An outstanding request cannot populate a
 // different account after a disconnect, change of picture or profile switch.
 pub(super) struct Portrait {
@@ -185,6 +200,15 @@ impl Accounts {
 }
 
 impl App {
+    pub(in crate::app) fn comment_portrait(&mut self, ui: &mut Ui, size: f32) -> Response {
+        let choice = if self.lib.private || self.gate.is_guest() || self.gate.locked() {
+            ProfilePicture::UserIcon
+        } else {
+            self.profiles.picture(self.profiles.active)
+        };
+        self.accounts.portrait(ui, choice, size, false)
+    }
+
     pub(super) fn profile_picture(&mut self, ui: &mut Ui, id: u32, size: f32) -> Option<Response> {
         let active = self.profiles.active == id && !self.lib.private;
         let choice = if active {

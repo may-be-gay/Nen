@@ -22,6 +22,8 @@ mod action_menu;
 use action_menu::Menu;
 #[path = "changelog.rs"]
 mod changelog;
+#[path = "comments.rs"]
+mod comments;
 #[path = "detail.rs"]
 mod detail;
 #[path = "dialogs.rs"]
@@ -223,6 +225,9 @@ pub struct App {
     picks: picks::State,
     access: availability::Controls,
     credits: credits::State,
+    comments: comments::State,
+    feedback: comments::Feedback,
+    log: crate::diagnostics::Log,
     discord: discord::Discord,
     together: together::Together,
     group: companion::Group,
@@ -354,6 +359,9 @@ impl App {
         Self {
             discord: Default::default(),
             credits: Default::default(),
+            comments: Default::default(),
+            feedback: Default::default(),
+            log: Default::default(),
             access: Default::default(),
             picks: Default::default(),
             together: Default::default(),
@@ -489,6 +497,7 @@ impl App {
         a
     }
     fn start_profile(&mut self, ctx: &Context, initial: bool) {
+        self.reset_diagnostics();
         self.dirty |= self.lib.restore_pending_progress(&self.root);
         if initial
             && let Some(path) = std::env::args_os()
@@ -2096,12 +2105,46 @@ impl App {
         self.group.end_video();
         self.playing = None;
     }
+    fn reset_diagnostics(&mut self) {
+        self.feedback = Default::default();
+        self.log = Default::default();
+        if !self.lib.private && !self.gate.is_guest() {
+            self.log = crate::diagnostics::Log::open(&self.root, self.profiles.active);
+        }
+    }
+    fn log_result(&self, msg: &Msg) {
+        use crate::diagnostics::Event;
+        // Only record the result category. Errors can contain URLs, tokens and local paths.
+        self.log.record(match msg {
+            Msg::Home(_, Ok(_)) => Event::HomeReady,
+            Msg::Home(_, Err(_)) => Event::HomeFailed,
+            Msg::Catalog(_, Err(_)) => Event::CatalogFailed,
+            Msg::Details(_, _, Err(_)) => Event::DetailsFailed,
+            Msg::Releases(_, Ok(items)) if items.is_empty() => Event::NoSources,
+            Msg::Releases(_, Ok(_)) => Event::SourceReady,
+            Msg::Releases(_, Err(_)) => Event::SourceFailed,
+            Msg::Files(_, Err(_)) => Event::FilesFailed,
+            Msg::Ready(_, Ok(_)) => Event::StreamReady,
+            Msg::Ready(_, Err(_)) => Event::StreamFailed,
+            Msg::EditSource(_, _, Err(_)) => Event::EditSourceFailed,
+            Msg::EditFile(_, Err(_)) => Event::EditFileFailed,
+            Msg::Account(_, Ok(_)) => Event::SyncFinished,
+            Msg::Account(_, Err(_)) => Event::SyncFailed,
+            Msg::CacheCleared(Ok(_)) => Event::CacheCleared,
+            Msg::CacheCleared(Err(_)) => Event::CacheFailed,
+            _ => return,
+        });
+    }
     fn tick(&mut self, ctx: &Context) {
+        use crate::diagnostics::Event;
         if Instant::now() >= self.next_catalog_check {
             self.refresh_index();
         }
         self.transfer_tick(ctx);
         while let Ok(msg) = self.rx.try_recv() {
+            if !self.gate.locked() {
+                self.log_result(&msg);
+            }
             match msg {
                 Msg::StreamCleanup(Some(message))
                     if self.dialog.is_none() && self.notice.is_empty() =>
@@ -2556,7 +2599,13 @@ impl App {
                         }
                         self.playback.subtitle = Some(choice);
                     }
-                    Update::Buffering(v) => p.buffering = v,
+                    Update::Buffering(v) => {
+                        if !p.private && p.buffering != v {
+                            self.log
+                                .record(if v { Event::Buffering } else { Event::Resumed });
+                        }
+                        p.buffering = v;
+                    }
                     Update::Volume(v) => {
                         let v = v.min(self.lib.max_volume);
                         if self.lib.volume != v {
@@ -2567,13 +2616,26 @@ impl App {
                     Update::SourceBackdrop(image) => self.downloads.set_backdrop(ctx, image),
                     Update::WindowReady => p.window_ready = true,
                     Update::VideoReady => {
+                        if !p.private && !p.video_ready {
+                            self.log.record(Event::PlayerReady);
+                        }
                         p.video_ready = true;
                         actions.push("video-ready".into());
                     }
                     Update::Position(n) => p.position = n,
                     Update::Duration(n) => p.duration = n,
-                    Update::End => p.end = true,
-                    Update::Error(e) => self.notice = e,
+                    Update::End => {
+                        if !p.private && !p.end {
+                            self.log.record(Event::PlayerEnd);
+                        }
+                        p.end = true;
+                    }
+                    Update::Error(e) => {
+                        if !p.private {
+                            self.log.record(Event::PlayerFailed);
+                        }
+                        self.notice = e;
+                    }
                 }
             }
             p.request_markers();
@@ -3168,9 +3230,11 @@ impl App {
         self.accounts = Default::default();
         self.profile_sync = Default::default();
         self.credits = Default::default();
+        self.comments = Default::default();
         self.access = Default::default();
         self.picks = Default::default();
         self.lib = lib;
+        self.reset_diagnostics();
         self.downloads = Default::default();
         self.closing = Default::default();
         self.library_tools = Default::default();
@@ -3361,6 +3425,7 @@ impl eframe::App for App {
         self.tick(ctx);
         self.sample_watch_time();
         self.account_tick(ctx);
+        self.check_comment_profile();
         self.profile_sync_tick(ctx);
         self.update_tick(ctx);
         self.session_tick(ctx);

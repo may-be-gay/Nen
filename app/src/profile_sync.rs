@@ -258,7 +258,9 @@ impl App {
             && self.lib.entries.is_empty()
             && self.lib.notes.is_empty()
             && Profiles::files(&self.root, slot).into_iter().all(|file| {
-                file == Profiles::path(&self.root, slot) || !file.try_exists().unwrap_or(true)
+                file == Profiles::path(&self.root, slot)
+                    || Profiles::log_paths(&self.root, slot).contains(&file)
+                    || !file.try_exists().unwrap_or(true)
             })
             && serde_json::to_vec(&self.lib).is_ok_and(|v| {
                 // The system theme changes light mode without editing the profile.

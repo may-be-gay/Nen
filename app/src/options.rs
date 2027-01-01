@@ -134,6 +134,7 @@ impl Library {
         self.set_anime_audio(id, None);
         self.player.series.remove(&id);
         self.skip_filler.remove(&id);
+        self.hide_comments_by_anime.remove(&id);
         if id == crate::edits::ONE_PIECE {
             self.player.one_pace = Default::default();
         }

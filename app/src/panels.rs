@@ -13,6 +13,7 @@ pub(super) enum Panel {
     Year,
     Cuts,
     Credits,
+    Comments,
     Advisory,
 }
 impl Panel {
@@ -28,6 +29,7 @@ impl Panel {
             Self::Story => "Continue in story order",
             Self::Cuts => "Compare versions",
             Self::Credits => "Cast and extras",
+            Self::Comments => "Comments",
             Self::Advisory => "Content notes",
         }
     }
@@ -36,6 +38,7 @@ impl Panel {
             Self::Phone => vec2(448., 280.),
             Self::Group => vec2(520., 344.),
             Self::Cuts => vec2(646., 460.),
+            Self::Comments => vec2(800., 680.),
             Self::Recommend => vec2(488., 346.),
             Self::Story | Self::Advisory => vec2(510., 355.),
             _ => vec2(680., 555.),
@@ -455,6 +458,7 @@ impl App {
             Panel::Story => self.story_panel(ui),
             Panel::Cuts => self.compare_cuts(ui),
             Panel::Credits => self.credits_panel(ui),
+            Panel::Comments => self.comments_panel(ui),
             Panel::Advisory => self.advisory_panel(ui),
         }
     }

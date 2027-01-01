@@ -450,6 +450,11 @@ pub struct Library {
     pub hidden: Vec<String>,
     pub list_order: Vec<String>,
     pub hidden_lists: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hidden_commenters: BTreeMap<String, String>,
+    pub hide_comments: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hide_comments_by_anime: BTreeMap<u64, bool>,
     pub compact: bool,
     pub show_adult: bool,
     pub episode_names: bool,
@@ -550,6 +555,9 @@ impl Default for Library {
             hidden: HOME[7..].iter().map(|name| name.to_string()).collect(),
             list_order: vec![],
             hidden_lists: vec![],
+            hidden_commenters: BTreeMap::new(),
+            hide_comments: false,
+            hide_comments_by_anime: BTreeMap::new(),
             compact: false,
             show_adult: false,
             episode_names: true,
@@ -596,6 +604,15 @@ impl Default for Library {
     }
 }
 impl Library {
+    pub fn show_comments(&self, id: u64) -> bool {
+        id != 0
+            && !self
+                .hide_comments_by_anime
+                .get(&id)
+                .copied()
+                .unwrap_or(self.hide_comments)
+    }
+
     pub fn audio_for(&self, id: u64) -> &str {
         self.anime_audio(id).unwrap_or(&self.audio)
     }
@@ -843,7 +860,14 @@ impl Profiles {
     pub fn sync_path(root: &Path, id: u32) -> PathBuf {
         root.join(format!("sync-{id}.bin"))
     }
-    pub fn files(root: &Path, id: u32) -> [PathBuf; 7] {
+    pub fn log_paths(root: &Path, id: u32) -> [PathBuf; 2] {
+        [
+            root.join(format!("diagnostics-{id}.log")),
+            root.join(format!("diagnostics-{id}.previous.log")),
+        ]
+    }
+    pub fn files(root: &Path, id: u32) -> [PathBuf; 9] {
+        let [current, previous] = Self::log_paths(root, id);
         [
             Self::path(root, id),
             root.join(format!("AniList-{id}.bin")),
@@ -852,6 +876,8 @@ impl Profiles {
             root.join(format!("group-{id}.bin")),
             root.join(format!("pin-{id}.bin")),
             Self::sync_path(root, id),
+            current,
+            previous,
         ]
     }
     pub fn delete(&mut self, root: &Path, id: u32) -> io::Result<()> {

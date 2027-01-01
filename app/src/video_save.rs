@@ -719,6 +719,9 @@ impl App {
             }
             Ok(true) => {
                 let done = self.transfer.take().unwrap();
+                if !done.private {
+                    self.log.record(crate::diagnostics::Event::DownloadFinished);
+                }
                 let automatic = done.smart.is_some();
                 if automatic {
                     self.smart_saved(done);
@@ -763,6 +766,14 @@ impl App {
                     return;
                 }
                 let mut t = self.transfer.take().unwrap();
+                if !t.private {
+                    use crate::diagnostics::Event;
+                    self.log.record(match e.as_str() {
+                        MISSING_FOLDER => Event::FolderMissing,
+                        DRIVE_FULL => Event::DiskFull,
+                        _ => Event::DownloadFailed,
+                    });
+                }
                 if matches!(e.as_str(), MISSING_FOLDER | DRIVE_FULL | smart::LIMIT) {
                     // Don't open hundreds of sources while the same destination
                     // is offline or full. Keep the original order for Retry failed.
