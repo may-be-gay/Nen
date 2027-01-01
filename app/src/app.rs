@@ -2091,7 +2091,9 @@ impl App {
                     e.set_episode_title(*ep, row.title.clone());
                 }
                 e.record_episode(*ep, pos, p.duration, p.end);
-                if (p.end || pos / p.duration > 0.85) && e.is_watched(*ep) {
+                if (p.end || crate::library::past_watch_threshold(pos, p.duration))
+                    && e.is_watched(*ep)
+                {
                     self.check_filler_gap(a.id);
                 }
             }

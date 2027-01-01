@@ -95,6 +95,11 @@ pub struct EpisodeProgress {
     pub manual: bool,
     pub updated: u64,
 }
+
+pub(crate) fn past_watch_threshold(position: f64, duration: f64) -> bool {
+    duration > 0. && position > duration * 0.85
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Entry {
@@ -318,7 +323,7 @@ impl Entry {
         if self.status.is_empty() || self.status == "PLANNING" {
             self.status = "CURRENT".into();
         }
-        if !self.manual.contains(&n) && (ended || duration > 0. && position / duration > 0.85) {
+        if !self.manual.contains(&n) && (ended || past_watch_threshold(position, duration)) {
             if !self.is_watched(n) {
                 self.watched_at.insert(n, at);
             }
@@ -396,7 +401,7 @@ impl Entry {
         while let Some(next) = self.progress.checked_add(1) {
             if self.watched.remove(&next) {
                 self.progress = next;
-            } else if let Some(target) = self.completed_after_filler(next) {
+            } else if let Some(target) = self.completed_after_gap(next) {
                 self.progress = target;
                 self.watched.retain(|&n| n > target);
             } else {

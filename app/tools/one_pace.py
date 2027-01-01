@@ -54,7 +54,7 @@ IMPEL_DOWN_CRCS = {
 }
 
 # Remove borrowed scenes and intros, including references to much later
-# episodes. A number left in multiple edits requires ALL of them in Nen.
+# episodes. Nen groups nearby references into one TV episode for tracking.
 CLIPS = {
     "romance-dawn-03": {19},
     "baratie-03": {29, 135},

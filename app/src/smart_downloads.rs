@@ -563,7 +563,9 @@ impl App {
             return;
         }
         let complete = match &p.item {
-            Item::Series(_, _) => p.end || p.position / p.duration > 0.85,
+            Item::Series(_, _) => {
+                p.end || crate::library::past_watch_threshold(p.position, p.duration)
+            }
             Item::Edit(_, edit, _) => {
                 p.end && p.position >= p.duration - 5. && edit.matches_duration(p.duration)
             }

@@ -133,8 +133,10 @@ fn convert(backup: Backup, mut saved: BTreeMap<u64, BTreeMap<u32, Value>>) -> io
                     }
                     // A manual mark in the current run wins over the player's last position.
                     if let Ok(mut progress) = serde_json::from_value::<EpisodeProgress>(p) {
-                        progress.watched |=
-                            progress.duration > 0. && progress.position > progress.duration * 0.85;
+                        progress.watched |= crate::library::past_watch_threshold(
+                            progress.position,
+                            progress.duration,
+                        );
                         run.episodes.entry(n).or_insert(progress);
                     }
                 }

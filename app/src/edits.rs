@@ -1,5 +1,5 @@
 //! Each edition keeps its own playhead and shares the TV list entry.
-use crate::library::{Entry, EpisodeProgress};
+use crate::library::{Entry, EpisodeProgress, past_watch_threshold};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,48 +9,53 @@ use std::{
 pub const ONE_PIECE: u64 = 21;
 pub const BLEACH: u64 = 269;
 
-// Inclusive TV ranges, reviewed against the edition guides, AnimeFillerList
-// and AniFillerPedia. A gap alone does not identify filler.
-// Leave anime canon, mixed episodes and gaps between unfinished arcs out.
-fn omitted_filler(id: u64) -> &'static [(u32, u32)] {
-    match id {
-        ONE_PIECE => &[
-            (54, 54),
-            (56, 60),
-            (99, 99),
-            (102, 102),
-            (131, 143),
-            (196, 206),
-            (220, 225),
-            (279, 283),
-            (291, 292),
-            (303, 303),
-            (317, 319),
-            (326, 336),
-            (382, 384),
-            (406, 407),
-            (426, 429),
-            (457, 458),
-            (492, 492),
-            (542, 542),
-            (575, 578),
-            (590, 590),
-            (627, 627),
-            (747, 750),
-            (780, 782),
-            (895, 896),
-            (907, 907),
-            (1029, 1030),
-        ],
-        BLEACH => &[(33, 33), (50, 50), (64, 108), (128, 137), (147, 149)],
-        _ => &[],
-    }
+struct PaceEpisode {
+    first: usize,
+    last: usize,
+    section_start: u32,
 }
 
-// Return the first required episode after a verified gap. A future catalog
-// that adds coverage inside the gap must stop automatic credit there.
-fn after_filler(id: u64, next: u32) -> Option<u32> {
-    let &(_, end) = omitted_filler(id)
+// One Pace sometimes moves part of a TV episode a few cuts later. A distant
+// flashback is not another required part. Standard and extended share one row.
+fn pace_guide() -> &'static BTreeMap<u32, PaceEpisode> {
+    // Impel Down splits TV 446 across cuts 05, 08 and 09.
+    const NEARBY_CUTS: usize = 3;
+    static GUIDE: OnceLock<BTreeMap<u32, PaceEpisode>> = OnceLock::new();
+    GUIDE.get_or_init(|| {
+        let mut guide = BTreeMap::new();
+        let mut start = None;
+        for (i, row) in catalog(ONE_PIECE).iter().enumerate() {
+            for &n in &row.episodes {
+                let section_start = *start.get_or_insert(n);
+                let tv = guide.entry(n).or_insert(PaceEpisode {
+                    first: i,
+                    last: i,
+                    section_start,
+                });
+                if tv.section_start == section_start && i - tv.last <= NEARBY_CUTS {
+                    tv.last = i;
+                }
+            }
+            // A gap between unfinished arcs is not an editorial omission.
+            if row.pause_after {
+                start = None;
+            }
+        }
+        guide
+    })
+}
+
+fn after_gap(id: u64, next: u32) -> Option<u32> {
+    if id == ONE_PIECE {
+        let (&n, tv) = pace_guide().range(next..).next()?;
+        return (tv.section_start <= next && n > next).then_some(n);
+    }
+    if id != BLEACH {
+        return None;
+    }
+    // Concentrated Bleach skips only reviewed filler ranges. A future
+    // catalog that adds coverage inside a gap must stop credit there.
+    let &(_, end) = [(33, 33), (50, 50), (64, 108), (128, 137), (147, 149)]
         .iter()
         .find(|&&(a, b)| (a..=b).contains(&next))?;
     let gap = next..=end;
@@ -78,7 +83,7 @@ pub struct Edit {
     pub number: String,
     pub title: String,
     pub seconds: u32,
-    // An episode is complete only after ALL rows listing it have finished.
+    // TV footage in this cut, in ascending episode order.
     pub episodes: Vec<u32>,
     pub still: Option<String>,
     pub sources: Vec<String>,
@@ -340,8 +345,8 @@ impl Edit {
 #[serde(default)]
 pub struct History {
     pub records: BTreeMap<String, EpisodeProgress>,
-    // Local badges only. Keep the original watched flag for fully finished
-    // files so an older build cannot count a partial cut towards TV progress.
+    // Watched past the playback threshold. Keep the playhead and distinguish
+    // this from reaching the end of the file for resume and downloads.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     seen: BTreeSet<String>,
     // TV credits waiting for a gap, backed by an edit alone.
@@ -370,11 +375,37 @@ impl History {
     pub fn finished(&self, edit: &Edit) -> bool {
         self.finished_at(edit).is_some()
     }
-    // Credit requires every part. No matching parts means no coverage.
+    // A One Pace badge can be earned before the credits end. Check the
+    // actual cut's saved position so a replay or an invalid file can't
+    // restore a count that the viewer has reset.
+    fn credit_at(&self, id: u64, edit: &Edit) -> Option<u64> {
+        edit.cut_ids()
+            .filter_map(|key| {
+                let row = self.records.get(key)?;
+                let complete = row.watched && row.position == 0.;
+                let seen = id == ONE_PIECE
+                    && self.watched_cut(key)
+                    && row.position <= row.duration
+                    && past_watch_threshold(row.position, row.duration)
+                    && edit.version(key)?.matches_duration(row.duration);
+                (complete || seen).then_some(row.updated)
+            })
+            .max()
+    }
+
     fn covered_at(&self, id: u64, episode: u32) -> Option<u64> {
+        let range = if id == ONE_PIECE {
+            let tv = pace_guide().get(&episode)?;
+            &catalog(id)[tv.first..=tv.last]
+        } else {
+            catalog(id)
+        };
         let mut at = None;
-        for part in catalog(id).iter().filter(|e| e.episodes.contains(&episode)) {
-            at = Some(self.finished_at(part)?.max(at.unwrap_or_default()));
+        for part in range.iter().filter(|e| e.episodes.contains(&episode)) {
+            let time = self
+                .credit_at(id, part)
+                .or_else(|| self.finished_at(part))?;
+            at = Some(time.max(at.unwrap_or_default()));
         }
         at
     }
@@ -388,19 +419,38 @@ impl Entry {
         let next = self.progress.saturating_add(1);
         // If the viewer only watched the original after the gap, suggest
         // the first missing TV episode. Replaying the original cannot help.
-        after_filler(self.anime.id, next)
+        after_gap(self.anime.id, next)
             .filter(|target| !self.watched.contains(target))
             .unwrap_or(next)
     }
 
-    // Only completed edits can use this guide. For regular playback use
-    // the episode labels for that series and its numbering.
-    pub(crate) fn completed_after_filler(&self, next: u32) -> Option<u32> {
+    pub(crate) fn completed_after_gap(&self, next: u32) -> Option<u32> {
         if !self.edits.protected || self.watched.is_empty() {
             return None;
         }
         let id = self.anime.id;
-        let target = after_filler(id, next)?;
+        if id == ONE_PIECE {
+            // A finished cut establishes a TV story position. Backfill
+            // earlier episodes without inventing playback times. Wait for
+            // reordered material (e.g. TV 45 follows 46–47 in One Pace).
+            let guide = pace_guide();
+            // Older libraries have watched rows without a pending marker.
+            // Require the actual cut records even when a TV badge exists.
+            return self.watched.range(next..).rev().copied().find(|&n| {
+                let Some(tv) = guide.get(&n) else {
+                    return false;
+                };
+                tv.section_start <= next
+                    && self
+                        .edits
+                        .covered_at(id, n)
+                        .is_some_and(|at| self.count_updated == 0 || at > self.count_updated)
+                    && !guide.range(next..n).any(|(&earlier, part)| {
+                        part.last > tv.last && !self.watched.contains(&earlier)
+                    })
+            });
+        }
+        let target = after_gap(id, next)?;
         (self.watched.contains(&target) && self.edits.covers(id, target)).then_some(target)
     }
 
@@ -424,7 +474,7 @@ impl Entry {
                 row.position = 0.;
                 row.watched = true;
                 changed = true;
-            } else if row.position / row.duration > 0.85 {
+            } else if past_watch_threshold(row.position, row.duration) {
                 changed |= self.edits.seen.insert(key.clone());
             }
         }
@@ -446,22 +496,20 @@ impl Entry {
         let previous = self.progress;
         let id = self.anime.id;
         for edit in catalog(id) {
-            // A local badge, a replay in progress or a record from before
-            // a manual reset cannot create new credit.
-            if !edit.cut_ids().any(|key| {
-                self.edits.records.get(key).is_some_and(|row| {
-                    row.watched
-                        && row.position == 0.
-                        && (self.count_updated == 0 || row.updated > self.count_updated)
-                })
-            }) {
+            if !self
+                .edits
+                .credit_at(id, edit)
+                .is_some_and(|at| self.count_updated == 0 || at > self.count_updated)
+            {
                 continue;
             }
             for &n in &edit.episodes {
                 if self.is_watched(n) || self.manual.contains(&n) {
                     continue;
                 }
-                if let Some(at) = self.edits.covered_at(id, n) {
+                if let Some(at) = self.edits.covered_at(id, n)
+                    && (self.count_updated == 0 || at > self.count_updated)
+                {
                     self.watched.insert(n);
                     self.edits.pending.insert(n);
                     self.watched_at.insert(n, at);
@@ -574,14 +622,19 @@ impl Entry {
     }
     pub fn record_edit(&mut self, edit: &Edit, position: f64, duration: f64, ended: bool) {
         let id = self.anime.id;
-        if !edit.matches_duration(duration) || !position.is_finite() || edit.index(id).is_none() {
+        // Opening a previously watched cut at zero must not undo a manual progress reset.
+        if !edit.matches_duration(duration)
+            || !position.is_finite()
+            || position <= 0.
+            || edit.index(id).is_none()
+        {
             return;
         }
         self.edits.last = Some(edit.id.clone());
         let state = self.touch_edit(edit);
+        let was_past = past_watch_threshold(state.position, state.duration);
         state.duration = duration;
-        // An edit may contain material from another episode in its last
-        // minutes. A paused seek or premature end of stream is not completion.
+        // Keep the resume point unless playback reached the end of the file.
         let finished = ended && position >= duration - 5.;
         state.position = if finished {
             0.
@@ -589,8 +642,11 @@ impl Entry {
             position.clamp(0., duration)
         };
         if !finished {
-            if !state.watched && state.position / duration > 0.85 {
-                self.edits.seen.insert(edit.id.clone());
+            if past_watch_threshold(state.position, duration) {
+                let new_badge = !state.watched && self.edits.seen.insert(edit.id.clone());
+                if id == ONE_PIECE && (new_badge || !was_past) {
+                    self.reconcile_edit_credits();
+                }
             }
             return;
         }

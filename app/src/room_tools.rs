@@ -726,8 +726,8 @@ impl App {
         let Some(entry) = self.lib.entries.get(&id) else {
             return true;
         };
-        // TV episodes count as watched at 85%. Keep saving through the end
-        // only for the player that reached that point in this room.
+        // After the watched threshold, only the same player can keep
+        // updating the resume point through the end of the episode.
         let current = self
             .playing
             .as_ref()
@@ -751,7 +751,8 @@ impl App {
                     .or_else(|| edit.preview_episode())
                     .unwrap_or(0);
                 !entry.edits.finished(edit)
-                    && (covered == 0 && entry.progress == 0 || covered > entry.progress)
+                    && (covered > entry.progress
+                        || covered == entry.progress && (current || covered == 0))
                     && entry.last_edit().map_or_else(
                         || entry.episode <= covered.max(1),
                         |last| last.id == edit.id || last.index(id) < edit.index(id),
@@ -780,7 +781,6 @@ impl App {
             return;
         }
         if self.together.saved_player != Some(p.started)
-            && matches!(p.item, Item::Series(..))
             && self.can_record_shared(&p.item, p.position, p.end)
         {
             self.together.saved_player = Some(p.started);
